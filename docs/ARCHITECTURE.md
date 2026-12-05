@@ -170,6 +170,10 @@ addresses those directly. AI-driven cryptanalysis is a threat to
     multiplying threads. PoW memory is at most cores × 8 MiB and PoW threads
     at most one per core, however many peers sync at once. Previously both
     were peers × cores.
+    A batch counts as verified only if *every* header produced a passing
+    result. A missing result (a job that failed internally) is an internal
+    error: nothing is cached or downloaded, and the peer is not blamed.
+    Workers catch a panicking job, so the pool never shrinks.
   * **Lower-work branches.** A peer's headers are pre-checked and buffered,
     and their PoW is evaluated, and blocks fetched, only once the branch's
     *claimed* work (from its pre-checked targets) exceeds our tip's. A
@@ -180,6 +184,12 @@ addresses those directly. AI-driven cryptanalysis is a threat to
     work is added to a running total, so a branch costs one check per
     header whatever the page size. The previous version re-checked the
     whole buffer for every page, which was quadratic.
+  * **No duplicate work.** Each peer keeps a record of headers whose bodies
+    are queued or in flight. Re-announcing one of them is neither new nor
+    re-verified, and pages that extend one are checked against it instead
+    of triggering a re-fetch. PoW is skipped for headers already verified,
+    including by another peer's sync. At most 4,000 downloads may be
+    outstanding per peer, and a peer exceeding that is disconnected.
   * **Only requested blocks.** A block body is processed only if we asked
     this peer for it, which happens only after the header gate and PoW
     verification. An unsolicited body is ignored, so it can't bypass the

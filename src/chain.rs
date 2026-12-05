@@ -582,6 +582,12 @@ impl Chain {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Whether this header's PoW has already been verified (and not yet
+    /// consumed by block submission).
+    pub fn is_pow_verified(&self, hash: &Hash512) -> bool {
+        self.pow_verified.contains(hash)
+    }
+
     /// Record headers whose PoW the caller has verified.
     pub fn mark_pow_verified(&mut self, hashes: impl IntoIterator<Item = Hash512>) {
         if self.pow_verified.len() > 100_000 {

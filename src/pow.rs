@@ -247,7 +247,13 @@ fn workers() -> &'static Workers {
                     loop {
                         let job = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
                         match job {
-                            Ok(job) => job(),
+                            // A panicking job loses only its own result (its
+                            // result sender is dropped while unwinding, which
+                            // the caller sees as a missing result), never the
+                            // worker: the pool must not shrink.
+                            Ok(job) => {
+                                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                            }
                             Err(_) => break,
                         }
                     }
@@ -270,11 +276,49 @@ pub fn worker_stats() -> (usize, usize) {
     (w.size, w.peak.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+/// Why a batch of headers was not verified.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerifyError {
+    /// The header at this index fails its proof-of-work: the sender's fault.
+    Invalid(usize),
+    /// A verification job produced no result (it failed internally). Nothing
+    /// may be treated as verified, and the sender is not to blame.
+    Internal,
+}
+
+// Test hook: make verification of specific headers fail internally (the
+// job panics before reporting). Keyed by header hash, so tests running in
+// parallel are unaffected; a single atomic load when unused.
+static FAULT_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static FAULTS: Mutex<Vec<Hash512>> = Mutex::new(Vec::new());
+
+/// Inject (or clear) an internal verification failure for one header.
+#[doc(hidden)]
+pub fn inject_verification_fault(header_hash: Hash512, on: bool) {
+    let mut f = FAULTS.lock().unwrap_or_else(|e| e.into_inner());
+    f.retain(|h| *h != header_hash);
+    if on {
+        f.push(header_hash);
+    }
+    FAULT_ACTIVE.store(!f.is_empty(), std::sync::atomic::Ordering::Relaxed);
+}
+
+fn fault_injected(h: &BlockHeader) -> bool {
+    FAULT_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+        && FAULTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&h.hash())
+}
+
 /// Verify the PoW of many headers on the shared worker set. Work proceeds
 /// in batches of one header per worker and stops at the first failure, so
 /// a peer sending invalid headers wastes at most one batch of our time.
-/// Returns the index of the first invalid header.
-pub fn verify_headers(headers: &[BlockHeader], p: &PowParams) -> Result<(), usize> {
+///
+/// Succeeds only if *every* header produced a passing result. A header that
+/// fails its PoW gives `Invalid(index)`; a missing result (a job that
+/// failed internally) gives `Internal`, never success.
+pub fn verify_headers(headers: &[BlockHeader], p: &PowParams) -> Result<(), VerifyError> {
     use std::sync::atomic::Ordering::Relaxed;
     let w = workers();
     for (b, batch) in headers.chunks(w.size).enumerate() {
@@ -285,8 +329,17 @@ pub fn verify_headers(headers: &[BlockHeader], p: &PowParams) -> Result<(), usiz
                 let w = workers();
                 let now = w.active.fetch_add(1, Relaxed) + 1;
                 w.peak.fetch_max(now, Relaxed);
+                struct Active;
+                impl Drop for Active {
+                    fn drop(&mut self) {
+                        workers().active.fetch_sub(1, Relaxed);
+                    }
+                }
+                let _active = Active;
+                if fault_injected(&h) {
+                    panic!("injected verification fault");
+                }
                 let ok = meets_target(&h, &p);
-                w.active.fetch_sub(1, Relaxed);
                 let _ = rtx.send((i, ok));
             });
             w.tx.lock()
@@ -295,9 +348,15 @@ pub fn verify_headers(headers: &[BlockHeader], p: &PowParams) -> Result<(), usiz
                 .expect("PoW workers alive");
         }
         drop(rtx);
-        let first_bad = rrx.iter().filter(|(_, ok)| !ok).map(|(i, _)| i).min();
-        if let Some(i) = first_bad {
-            return Err(b * w.size + i);
+        let mut results: Vec<Option<bool>> = vec![None; batch.len()];
+        for (i, ok) in rrx {
+            results[i] = Some(ok);
+        }
+        if let Some(i) = results.iter().position(|r| *r == Some(false)) {
+            return Err(VerifyError::Invalid(b * w.size + i));
+        }
+        if results.iter().any(|r| r.is_none()) {
+            return Err(VerifyError::Internal);
         }
     }
     Ok(())
@@ -369,7 +428,7 @@ mod tests {
         while meets_target(&hs[7], &P) {
             hs[7].nonce += 1;
         }
-        assert_eq!(verify_headers(&hs, &P), Err(7));
+        assert_eq!(verify_headers(&hs, &P), Err(VerifyError::Invalid(7)));
     }
 
     /// However many threads verify at once (e.g. many syncing peers), at
@@ -418,6 +477,30 @@ mod tests {
         });
         let (_, peak) = worker_stats();
         assert!(peak <= size, "peak running jobs {peak} > workers {size}");
+    }
+
+    /// A job that fails without reporting makes the batch fail with
+    /// `Internal`, never `Ok`; and the panicking job doesn't take its worker
+    /// down: many such failures later, verification still works.
+    #[test]
+    fn missing_result_is_internal_failure_and_workers_survive() {
+        let (size, _) = worker_stats();
+        let mut hs = vec![];
+        for n in 0..3 {
+            let mut h = header(77_000 + n * 1000);
+            mine_header(&mut h, &P, 1000).unwrap();
+            hs.push(h);
+        }
+        inject_verification_fault(hs[1].hash(), true);
+        for _ in 0..size * 3 {
+            assert_eq!(verify_headers(&hs, &P), Err(VerifyError::Internal));
+        }
+        inject_verification_fault(hs[1].hash(), false);
+        assert_eq!(
+            verify_headers(&hs, &P),
+            Ok(()),
+            "workers survived the panics"
+        );
     }
 
     #[test]

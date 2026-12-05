@@ -918,3 +918,95 @@ fn buffered_branch_is_checked_in_linear_work() {
         assert!(a.with_state(|s| !s.chain.contains(&headers[0].hash())));
     }
 }
+
+/// Like `send_and_sync`, but returns every message the node sent meanwhile.
+fn send_and_collect(
+    s: &mut TcpStream,
+    est: &mut bqpcoin::net::handshake::Established,
+    msgs: Vec<Message>,
+    nonce: u64,
+) -> Vec<Message> {
+    for m in msgs {
+        est.send.write_record(s, &m.encode()).unwrap();
+    }
+    est.send
+        .write_record(s, &Message::Ping(nonce).encode())
+        .unwrap();
+    let mut seen = vec![];
+    loop {
+        let m = Message::decode(&est.recv.read_record(s).unwrap()).unwrap();
+        if m == Message::Pong(nonce) {
+            return seen;
+        }
+        seen.push(m);
+    }
+}
+
+fn block_requests(msgs: &[Message], hash: &Hash512) -> usize {
+    msgs.iter()
+        .filter(|m| matches!(m, Message::GetBlocks(hs) if hs.contains(hash)))
+        .count()
+}
+
+/// If a verification job fails internally (no result), the batch is not
+/// verified: nothing is cached as PoW-verified, nothing is downloaded, and
+/// the peer isn't blamed. Once verification works again, it recovers.
+#[test]
+fn internal_verification_failure_caches_nothing_and_blames_no_one() {
+    let a = node("a-fault");
+    let other = node("other-fault");
+    mine(&other, 1, identity("rb-fault").address());
+    let b1 = other.with_state(|s| s.chain.block_at(1).unwrap().header);
+    let h = b1.hash();
+    let (mut s, mut est) = raw_client(&a, "fault-feeder");
+
+    bqpcoin::pow::inject_verification_fault(h, true);
+    let seen = send_and_collect(
+        &mut s,
+        &mut est,
+        vec![Message::Headers(vec![b1.clone()])],
+        1,
+    );
+    bqpcoin::pow::inject_verification_fault(h, false);
+    assert!(
+        a.with_state(|st| !st.chain.is_pow_verified(&h)),
+        "not marked verified"
+    );
+    assert_eq!(block_requests(&seen, &h), 0, "nothing scheduled");
+    assert_eq!(a.peers().len(), 1, "peer not blamed");
+
+    let seen = send_and_collect(&mut s, &mut est, vec![Message::Headers(vec![b1])], 2);
+    assert!(a.with_state(|st| st.chain.is_pow_verified(&h)));
+    assert_eq!(
+        block_requests(&seen, &h),
+        1,
+        "recovers once verification works"
+    );
+}
+
+/// Announcing the same valid header twice before its body arrives costs one
+/// PoW verification and one body request.
+#[test]
+fn repeated_announcement_is_verified_and_requested_once() {
+    let a = node("a-dup");
+    let other = node("other-dup");
+    mine(&other, 1, identity("rb-dup").address());
+    let block = other.with_state(|s| s.chain.block_at(1).unwrap());
+    let h = block.hash();
+    let (mut s, mut est) = raw_client(&a, "dup-feeder");
+    let before = a.pow_headers_verified();
+    let seen = send_and_collect(
+        &mut s,
+        &mut est,
+        vec![
+            Message::Headers(vec![block.header.clone()]),
+            Message::Headers(vec![block.header.clone()]),
+        ],
+        1,
+    );
+    assert_eq!(a.pow_headers_verified() - before, 1, "one PoW verification");
+    assert_eq!(block_requests(&seen, &h), 1, "one body request");
+    // Delivering the body completes it.
+    send_and_collect(&mut s, &mut est, vec![Message::Block(block)], 2);
+    assert!(a.with_state(|st| st.chain.contains(&h)));
+}

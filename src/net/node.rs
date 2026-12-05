@@ -88,6 +88,11 @@ pub fn load_or_create_identity(dir: &Path, params: &Params) -> io::Result<KeyPai
 /// many headers is abandoned.
 pub const MAX_PENDING_HEADERS: usize = 10_000;
 
+/// Most block bodies queued or in flight per peer. Header-first sync
+/// schedules at most one page at a time, so only a peer pushing
+/// unrequested announcements can reach this; it is disconnected.
+const MAX_SCHEDULED_BLOCKS: usize = 2 * MAX_HEADERS;
+
 /// Outbound queue depth per peer. A peer that can't keep up is dropped.
 const SEND_QUEUE: usize = 1024;
 const BAN_DURATION: Duration = Duration::from_secs(24 * 60 * 60);
@@ -220,6 +225,8 @@ struct Shared {
     next_id: AtomicU64,
     handshakes: AtomicUsize,
     shutdown: AtomicBool,
+    /// Headers submitted for PoW verification (for tests).
+    pow_headers: AtomicU64,
     addrs: Mutex<AddrBook>,
     /// Outbound dials in progress.
     dialing: Mutex<HashSet<SocketAddr>>,
@@ -431,6 +438,17 @@ struct SyncState {
     /// summed on its own, not together with everything already buffered.
     pending_tip_height: u32,
     pending_work: u128,
+    /// Every header whose body is queued or in flight from this peer, with
+    /// its height and claimed cumulative work. A header in here is neither
+    /// new nor re-verified when announced again, and later pages may extend
+    /// it before its body arrives.
+    scheduled: HashMap<Hash512, Scheduled>,
+}
+
+struct Scheduled {
+    header: crate::block::BlockHeader,
+    height: u32,
+    work: u128,
 }
 
 enum Verdict {
@@ -468,7 +486,9 @@ impl PeerCtx {
                 let Some(h) = self.sync.queue.pop_front() else {
                     break;
                 };
-                if !st.chain.contains(&h) {
+                if st.chain.contains(&h) {
+                    self.sync.scheduled.remove(&h); // arrived via another peer
+                } else {
                     want.push(h);
                 }
             }
@@ -540,7 +560,9 @@ impl PeerCtx {
             Message::Block(b) => return self.on_block(b),
             Message::NotFound(hs) => {
                 for h in hs {
-                    self.sync.in_flight.remove(&h);
+                    if self.sync.in_flight.remove(&h) {
+                        self.sync.scheduled.remove(&h);
+                    }
                 }
                 self.pump();
             }
@@ -677,7 +699,11 @@ impl PeerCtx {
         };
         let new: Vec<_> = {
             let st = sh.lock();
-            let first_new = hs.iter().position(|h| !st.chain.contains(&h.hash()));
+            // New = neither stored nor already scheduled for download.
+            let first_new = hs.iter().position(|h| {
+                let hash = h.hash();
+                !st.chain.contains(&hash) && !self.sync.scheduled.contains_key(&hash)
+            });
             match first_new {
                 Some(i) => hs[i..].to_vec(),
                 None => vec![],
@@ -717,6 +743,16 @@ impl PeerCtx {
                         .precheck_extension(prev, self.sync.pending_tip_height, &new),
                     self.sync.pending_tip_height,
                     self.sync.pending_work,
+                    st.chain.tip_work(),
+                )
+            } else if let Some(sc) = self.sync.scheduled.get(&new[0].prev) {
+                // Extends a header whose body is still on its way: check
+                // against it rather than treating the page as an orphan
+                // (which would re-fetch, and re-verify, what's scheduled).
+                (
+                    st.chain.precheck_extension(&sc.header, sc.height, &new),
+                    sc.height,
+                    sc.work,
                     st.chain.tip_work(),
                 )
             } else {
@@ -766,16 +802,70 @@ impl PeerCtx {
             self.pump();
             return Verdict::Ok;
         }
+        let new_len = new.len();
         let mut run = std::mem::take(&mut self.sync.pending);
         run.extend(new);
-        // Expensive part, done without holding the state lock.
-        if let Err(i) = pow::verify_headers(&run, &sh.config.params.pow) {
-            return Verdict::Misbehaved(format!("header {i} fails proof-of-work"));
+        if self.sync.scheduled.len() + run.len() > MAX_SCHEDULED_BLOCKS {
+            return Verdict::Disconnect(format!(
+                "{} block downloads outstanding",
+                self.sync.scheduled.len() + run.len()
+            ));
+        }
+        // Heights and cumulative claimed work of each header in the run:
+        // the run ends at base_height + new_len with total `claimed`.
+        let end_height = base_height + new_len as u32;
+        let start_height = end_height + 1 - run.len() as u32;
+        let mut works = vec![0u128; run.len()];
+        let mut w = claimed;
+        for (k, h) in run.iter().enumerate().rev() {
+            works[k] = w;
+            w = w.saturating_sub(crate::block::work_for_target(h.target));
+        }
+        // PoW only for headers not already verified (e.g. by another peer's
+        // sync). Expensive part, done without holding the state lock.
+        let need: Vec<crate::block::BlockHeader> = {
+            let st = sh.lock();
+            run.iter()
+                .filter(|h| !st.chain.is_pow_verified(&h.hash()))
+                .cloned()
+                .collect()
+        };
+        sh.pow_headers
+            .fetch_add(need.len() as u64, Ordering::Relaxed);
+        match pow::verify_headers(&need, &sh.config.params.pow) {
+            Ok(()) => {}
+            Err(pow::VerifyError::Invalid(i)) => {
+                return Verdict::Misbehaved(format!("header {i} fails proof-of-work"));
+            }
+            Err(pow::VerifyError::Internal) => {
+                // Our verifier failed, not the peer: cache and schedule
+                // nothing, keep the connection, and ask again later.
+                eprintln!(
+                    "PoW verification failed internally; dropping {} header(s) from peer {}",
+                    run.len(),
+                    self.info.id
+                );
+                self.sync.continue_from = None;
+                self.sync.more_headers = true;
+                self.pump();
+                return Verdict::Ok;
+            }
         }
         let hashes: Vec<_> = run.iter().map(|h| h.hash()).collect();
         sh.lock().chain.mark_pow_verified(hashes.iter().copied());
         log!(sh, "peer {}: {} new header(s)", self.info.id, hashes.len());
-        self.sync.queue.extend(hashes);
+        for (k, h) in run.into_iter().enumerate() {
+            let hash = hashes[k];
+            self.sync.scheduled.insert(
+                hash,
+                Scheduled {
+                    header: h,
+                    height: start_height + k as u32,
+                    work: works[k],
+                },
+            );
+            self.sync.queue.push_back(hash);
+        }
         self.sync.continue_from = Some(last);
         self.sync.more_headers = true;
         self.pump();
@@ -789,7 +879,9 @@ impl PeerCtx {
         // through the header-first path, which has already applied the
         // claimed-work gate and verified the PoW; an unsolicited body would
         // bypass both (PoW evaluation under the chain lock, then storage).
-        if !self.sync.in_flight.remove(&hash) {
+        if self.sync.in_flight.remove(&hash) {
+            self.sync.scheduled.remove(&hash);
+        } else {
             log!(
                 sh,
                 "peer {}: ignoring unrequested block {}…",
@@ -1244,6 +1336,7 @@ impl Node {
             next_id: AtomicU64::new(1),
             handshakes: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
+            pow_headers: AtomicU64::new(0),
             addrs: Mutex::new(book),
             dialing: Mutex::new(HashSet::new()),
             anchors: Mutex::new(anchors),
@@ -1288,6 +1381,12 @@ impl Node {
         expected: Option<Address>,
     ) -> Result<PeerInfo, NodeError> {
         connect_outbound(&self.shared, addr, Requested::Explicit(expected))
+    }
+
+    /// Headers this node has submitted for PoW verification.
+    #[doc(hidden)]
+    pub fn pow_headers_verified(&self) -> u64 {
+        self.shared.pow_headers.load(Ordering::Relaxed)
     }
 
     /// Number of addresses in the address book.
