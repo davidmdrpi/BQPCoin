@@ -945,13 +945,15 @@ fn connect_outbound(
     stream.set_write_timeout(t)?;
     let est = handshake::initiate(&mut stream, &shared.handshake_config(), expected.as_ref())
         .map_err(NodeError::Handshake)?;
-    let info = run_peer(shared.clone(), stream, est, false)?;
+    // The handshake has proven this identity at this address: record it
+    // before the peer becomes visible, so nothing that observes the
+    // connection (e.g. a shutdown saving peers.dat) can miss it.
     shared
         .addrs
         .lock()
         .unwrap()
-        .mark_good(&addr, info.identity, now_secs());
-    Ok(info)
+        .mark_good(&addr, est.peer_address(), now_secs());
+    run_peer(shared.clone(), stream, est, false)
 }
 
 /// Pick the next address to dial, if the outbound count is below target.
