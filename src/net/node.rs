@@ -255,9 +255,10 @@ struct PeerHandle {
     connected_at: Instant,
     last_block: Option<Instant>,
     last_tx: Option<Instant>,
-    /// Whether we send transaction and address gossip to this peer: not on
-    /// a block-relay-only link, nor to an outbound peer whose `Version`
-    /// asked for none. Separate from `info.block_relay_only`, so a peer's
+    /// Whether we send transaction and address gossip to this peer: never
+    /// on a block-relay-only link, and to an outbound peer only once its
+    /// first `Version` has asked for it (until then its preference is
+    /// unknown). Separate from `info.block_relay_only`, so a peer's
     /// preference never changes our slot accounting.
     relay_gossip: bool,
 }
@@ -713,10 +714,10 @@ impl PeerCtx {
                 self.got_version = true;
                 // An inbound peer's declaration was applied when it was
                 // registered. An outbound link's type is ours (the slot we
-                // dialled it for); a responder asking for no gossip is
-                // honoured as a preference only.
-                if block_relay_only && !self.info.inbound {
-                    sh.touch_peer(self.info.id, |p| p.relay_gossip = false);
+                // dialled it for); gossip on a full-relay one starts only
+                // now, and only if the responder didn't ask for none.
+                if !self.info.inbound && !self.info.block_relay_only && !block_relay_only {
+                    sh.touch_peer(self.info.id, |p| p.relay_gossip = true);
                 }
                 log!(
                     sh,
@@ -1254,7 +1255,9 @@ fn run_peer(
                 connected_at: Instant::now(),
                 last_block: None,
                 last_tx: None,
-                relay_gossip: !block_relay_only,
+                // Inbound: the peer's Version is already known. Outbound:
+                // off until the responder's Version allows it.
+                relay_gossip: inbound && !block_relay_only,
             },
         );
     }

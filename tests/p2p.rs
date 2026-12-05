@@ -1106,6 +1106,33 @@ fn heavier_fork_longer_than_download_window_drains() {
 // Eclipse resistance: claim correction, block-relay-only, feelers, eviction
 // ---------------------------------------------------------------------------
 
+/// Connect fresh nodes to `target` until one's announced address is stored
+/// (and therefore relayed). On loopback every address shares one
+/// address-book bucket, so a later newcomer can land on an occupied slot
+/// and be dropped. That is correct behaviour, but a test must not depend
+/// on it. A newcomer that wasn't stored is disconnected before the next
+/// try, so `target`'s peer set (and so its relay choices) ends up as if the
+/// first one had been stored. Returns that node (keep it alive) and its
+/// address.
+fn announce_newcomer(target: &Node, tag: &str) -> (Node, std::net::SocketAddr) {
+    for i in 0..16 {
+        let n = node(&format!("{tag}-{i}"));
+        connect(&n, target);
+        let at = n.local_addr().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if target.known_address(&at).is_some() {
+                return (n, at);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let id = n.node_id();
+        drop(n);
+        assert!(eventually(|| !has_peer(target, id)));
+    }
+    panic!("no newcomer address was stored");
+}
+
 /// Start a node with a data dir whose address book is pre-seeded with
 /// `entries` (as if learned from gossip).
 fn node_with_book(
@@ -1244,14 +1271,11 @@ fn block_relay_only_peer_gets_no_address_or_tx_gossip() {
         .filter(|p| p.block_relay_only)
         .count()
         == 1));
-    let e = node("e-br2");
-    connect(&e, &a);
+    let (_es, e_addr) = announce_newcomer(&a, "e-br2");
     let tx2 = a
         .with_state(|s| bob.pay(&s.chain, identity("payee3").address(), COIN, 0))
         .unwrap();
     let txid2 = a.submit_tx(tx2).unwrap();
-    let e_addr = e.local_addr().unwrap();
-    assert!(eventually(|| a.known_address(&e_addr).is_some()));
     let full_seen: Vec<Message> = full_seen
         .into_iter()
         .chain(send_and_collect(&mut sf, &mut ef, vec![], 3))
@@ -1285,24 +1309,31 @@ fn block_relay_only_peer_gets_no_address_or_tx_gossip() {
     );
 }
 
-/// The slot an outbound connection fills is ours: a responder that
-/// declares block-relay-only in its `Version` doesn't turn our full-relay
-/// slot into a block-relay one (which would make us dial another full-relay
-/// peer). Its preference is honoured: we send it no transaction gossip.
-#[test]
-fn responder_cannot_change_outbound_slot_type() {
+/// We dial a full-relay outbound connection to a raw responder that
+/// declares `wants_no_gossip` in its `Version`, after both kinds of gossip
+/// have been triggered while its `Version` is still pending, then once
+/// more after it. Returns (messages before its `Version`, after it).
+fn outbound_gossip_with_responder(
+    tag: &str,
+    wants_no_gossip: bool,
+) -> (Vec<Message>, Vec<Message>) {
     use std::net::TcpListener;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let raw_addr = listener.local_addr().unwrap();
-    let raw_id = identity("raw-responder");
-    let c = node("c-slot");
-    let b = node_with("b-slot", |cfg| {
+    let raw_id = identity(&format!("raw-responder-{tag}"));
+    let c = node(&format!("c-{tag}"));
+    let b = node_with(&format!("b-{tag}"), |cfg| {
         cfg.target_outbound = 1;
         cfg.seeds = vec![
             (raw_addr, Some(raw_id.address())),
             (c.local_addr().unwrap(), Some(c.node_id())),
         ];
     });
+    let alice = Wallet::from_seed([4; 64], SigScheme::SlhDsaShake128f);
+    let bob = Wallet::from_seed([6; 64], SigScheme::SlhDsaShake128f);
+    mine(&b, 1, bob.primary_address());
+    mine(&b, 3, alice.primary_address());
+
     let (mut s, _) = listener.accept().unwrap();
     s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
     let params = Params::regtest();
@@ -1314,34 +1345,91 @@ fn responder_cannot_change_outbound_slot_type() {
         admission: None,
     };
     let mut est = handshake::respond(&mut s, &cfg).unwrap();
-    let first = Message::decode(&est.recv.read_record(&mut s).unwrap()).unwrap();
-    assert!(matches!(
-        first,
-        Message::Version {
-            block_relay_only: false,
-            ..
-        }
-    ));
-    send_and_collect(&mut s, &mut est, vec![raw_version(true)], 1);
+    assert!(eventually(|| has_peer(&b, raw_id.address())));
 
-    std::thread::sleep(Duration::from_millis(1500)); // many dial rounds
-    let peers = b.peers();
-    assert_eq!(peers.len(), 1, "no extra full-relay dial: {peers:?}");
-    assert_eq!(peers[0].identity, raw_id.address());
-    assert!(!peers[0].block_relay_only, "still our full-relay slot");
-    assert!(!has_peer(&b, c.node_id()));
-
-    let alice = Wallet::from_seed([4; 64], SigScheme::SlhDsaShake128f);
-    mine(&b, 3, alice.primary_address());
+    // Our Version is still pending: an inbound newcomer's address is
+    // relayed, and a transaction is announced.
+    let d = node(&format!("d-{tag}"));
+    connect(&d, &b);
+    let d_addr = d.local_addr().unwrap();
+    assert!(eventually(|| b.known_address(&d_addr).is_some()));
     let tx = b
         .with_state(|st| alice.pay(&st.chain, identity("payee4").address(), COIN, 0))
         .unwrap();
     b.submit_tx(tx).unwrap();
-    let seen = send_and_collect(&mut s, &mut est, vec![], 2);
+    std::thread::sleep(Duration::from_millis(300));
+
+    // Now declare our preference (Version must come first, so this is also
+    // our first message). Everything b queued for us before processing it
+    // arrives before the Pong.
+    let before = send_and_collect(&mut s, &mut est, vec![raw_version(wants_no_gossip)], 1);
     assert!(
-        !seen.iter().any(|m| matches!(m, Message::InvTx(_))),
-        "its no-gossip preference is honoured"
+        matches!(
+            before.first(),
+            Some(Message::Version {
+                block_relay_only: false,
+                ..
+            })
+        ),
+        "b opened a full-relay link"
     );
+
+    // Both kinds of gossip again, after the declaration.
+    let _es = announce_newcomer(&b, &format!("e-{tag}"));
+    let tx2 = b
+        .with_state(|st| bob.pay(&st.chain, identity("payee5").address(), COIN, 0))
+        .unwrap();
+    b.submit_tx(tx2).unwrap();
+    let after = send_and_collect(&mut s, &mut est, vec![], 3);
+
+    // Either way the slot stays our full-relay one: no extra dial.
+    std::thread::sleep(Duration::from_millis(1000));
+    let out: Vec<_> = b.peers().into_iter().filter(|p| !p.inbound).collect();
+    assert_eq!(out.len(), 1, "no extra full-relay dial: {out:?}");
+    assert_eq!(out[0].identity, raw_id.address());
+    assert!(!out[0].block_relay_only, "still our full-relay slot");
+    assert!(!has_peer(&b, c.node_id()));
+    (before, after)
+}
+
+fn has_gossip(msgs: &[Message]) -> (bool, bool) {
+    (
+        msgs.iter().any(|m| matches!(m, Message::Addr(_))),
+        msgs.iter().any(|m| matches!(m, Message::InvTx(_))),
+    )
+}
+
+/// The slot an outbound connection fills is ours: a responder that
+/// declares block-relay-only doesn't turn our full-relay slot into a
+/// block-relay one (which would make us dial another full-relay peer). Its
+/// preference is honoured: it gets no address or transaction gossip,
+/// neither while its `Version` is pending nor after it.
+#[test]
+fn responder_cannot_change_outbound_slot_type() {
+    let (before, after) = outbound_gossip_with_responder("slot-nogossip", true);
+    assert_eq!(
+        has_gossip(&before),
+        (false, false),
+        "nothing before its Version"
+    );
+    assert_eq!(
+        has_gossip(&after),
+        (false, false),
+        "nor after it asked for none"
+    );
+}
+
+/// Control: outbound gossip waits for the responder's `Version`, and then
+/// starts if the responder wants it.
+#[test]
+fn outbound_gossip_starts_after_responder_version() {
+    let (before, after) = outbound_gossip_with_responder("slot-gossip", false);
+    assert_eq!(
+        has_gossip(&before),
+        (false, false),
+        "nothing before its Version"
+    );
+    assert_eq!(has_gossip(&after), (true, true), "both kinds once it asked");
 }
 
 /// A feeler tests an unverified address, promotes it to the tried table,

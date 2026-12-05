@@ -533,7 +533,9 @@ counts. The link's type belongs to whoever opened it:
 * **Outbound:** the type is the slot we dialled. A responder that sets the
   flag can't turn our full-relay slot into a block-relay one, which would
   make us dial another full-relay peer. Its preference is honoured only
-  as "send me no gossip".
+  as "send me no gossip". Gossip on a full-relay outbound link starts
+  only once the responder's `Version` has arrived without the flag, so
+  nothing is sent while its preference is still unknown.
 
 An attacker watching address and transaction propagation therefore can't
 discover these links, so it can't target them for eclipse. They also
