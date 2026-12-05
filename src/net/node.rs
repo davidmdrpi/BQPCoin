@@ -115,6 +115,8 @@ const ADDR_RELAY_FRESH_SECS: u64 = 10 * 60;
 /// …and only to this many random peers.
 const ADDR_RELAY_FANOUT: usize = 2;
 const MAX_CONCURRENT_DIALS: usize = 2;
+/// Default block-relay-only outbound connections (on top of full-relay).
+pub const DEFAULT_BLOCK_RELAY: usize = 2;
 const MAX_ANCHORS: usize = 2;
 const PEERS_SAVE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const SEED_RETRY: Duration = Duration::from_secs(60);
@@ -177,8 +179,21 @@ impl NodeConfig {
             outbound_netgroup_diversity: !local,
             max_pending_headers: MAX_PENDING_HEADERS,
             download_window: DOWNLOAD_WINDOW,
-            target_block_relay: 2,
+            target_block_relay: DEFAULT_BLOCK_RELAY,
             feeler_interval: Some(FEELER_INTERVAL),
+        }
+    }
+
+    /// Cap every connection the node opens by itself at `n` (the operator's
+    /// `--max-outbound`). The persistent slots are split between
+    /// full-relay and block-relay-only: up to [`DEFAULT_BLOCK_RELAY`]
+    /// block-relay-only, but never more than half. `0` disables automatic
+    /// connections entirely, feelers included. Manual `connect` still works.
+    pub fn set_max_outbound(&mut self, n: usize) {
+        self.target_block_relay = DEFAULT_BLOCK_RELAY.min(n / 2);
+        self.target_outbound = n - self.target_block_relay;
+        if n == 0 {
+            self.feeler_interval = None;
         }
     }
 }
@@ -198,6 +213,8 @@ pub enum NodeError {
     },
     TooManyPeers,
     ShuttingDown,
+    /// The peer broke the message protocol before it was registered.
+    Protocol(String),
 }
 
 impl std::fmt::Display for NodeError {
@@ -222,8 +239,10 @@ pub struct PeerInfo {
     pub inbound: bool,
     /// Where the peer accepts connections, once its `Version` arrives.
     pub listen_addr: Option<SocketAddr>,
-    /// A block-relay-only connection (opened as one by us, or declared by
-    /// the peer in its `Version`): no transaction or address relay.
+    /// A block-relay-only connection: no transaction or address relay in
+    /// either direction. Fixed when the peer is registered, by whoever
+    /// opened the link: our dial for outbound, the peer's first `Version`
+    /// for inbound. It decides which outbound slot a connection fills.
     pub block_relay_only: bool,
 }
 
@@ -236,6 +255,11 @@ struct PeerHandle {
     connected_at: Instant,
     last_block: Option<Instant>,
     last_tx: Option<Instant>,
+    /// Whether we send transaction and address gossip to this peer: not on
+    /// a block-relay-only link, nor to an outbound peer whose `Version`
+    /// asked for none. Separate from `info.block_relay_only`, so a peer's
+    /// preference never changes our slot accounting.
+    relay_gossip: bool,
 }
 
 /// What inbound eviction knows about each inbound peer.
@@ -484,7 +508,7 @@ impl Shared {
             .lock()
             .unwrap()
             .values()
-            .filter(|p| !p.info.block_relay_only && Some(p.info.id) != except)
+            .filter(|p| p.relay_gossip && Some(p.info.id) != except)
             .map(|p| p.info.id)
             .collect();
         for id in ids {
@@ -505,7 +529,7 @@ impl Shared {
             .lock()
             .unwrap()
             .values()
-            .filter(|p| !p.info.block_relay_only && p.info.id != except)
+            .filter(|p| p.relay_gossip && p.info.id != except)
             .map(|p| p.info.id)
             .collect();
         for i in 0..ids.len().min(n) {
@@ -610,6 +634,8 @@ struct PeerCtx {
     addr_tokens: f64,
     addr_refill: Instant,
     getaddr_answered: bool,
+    /// The peer's `Version` has been processed (it must come first, once).
+    got_version: bool,
 }
 
 impl PeerCtx {
@@ -668,6 +694,9 @@ impl PeerCtx {
 
     fn handle(&mut self, msg: Message) -> Verdict {
         let sh = self.shared.clone();
+        if !self.got_version && !matches!(msg, Message::Version { .. }) {
+            return Verdict::Disconnect("first message was not Version".into());
+        }
         match msg {
             Message::Version {
                 best_height,
@@ -676,10 +705,18 @@ impl PeerCtx {
                 block_relay_only,
                 ..
             } => {
-                if block_relay_only && !self.info.block_relay_only {
-                    // The peer opened this as block-relay-only.
-                    self.info.block_relay_only = true;
-                    sh.touch_peer(self.info.id, |p| p.info.block_relay_only = true);
+                if self.got_version {
+                    // The link's terms are set once; a repeat changes nothing.
+                    log!(sh, "peer {} repeated Version; ignored", self.info.id);
+                    return Verdict::Ok;
+                }
+                self.got_version = true;
+                // An inbound peer's declaration was applied when it was
+                // registered. An outbound link's type is ours (the slot we
+                // dialled it for); a responder asking for no gossip is
+                // honoured as a preference only.
+                if block_relay_only && !self.info.inbound {
+                    sh.touch_peer(self.info.id, |p| p.relay_gossip = false);
                 }
                 log!(
                     sh,
@@ -1140,12 +1177,18 @@ fn writer_loop(
 }
 
 /// Register an established connection and run its reader loop.
+///
+/// An inbound peer is only registered once its first message, a `Version`,
+/// has arrived (`version`): that declares the link's relay mode, so it is
+/// known before any gossip is sent, and only a peer that wants a lasting
+/// connection can claim an inbound slot (and evict for one).
 fn run_peer(
     shared: Arc<Shared>,
     stream: TcpStream,
     est: Established,
     inbound: bool,
     block_relay_only: bool,
+    version: Option<Message>,
 ) -> Result<PeerInfo, NodeError> {
     let addr = canonical_endpoint(stream.peer_addr()?);
     let identity = est.peer_address();
@@ -1159,6 +1202,9 @@ fn run_peer(
         block_relay_only,
     };
     let (tx, rx) = sync_channel(SEND_QUEUE);
+    // Our Version is queued before the peer is visible to any broadcast, so
+    // it is always the first message on the link.
+    let _ = tx.try_send(shared.version_message(block_relay_only && !inbound));
     {
         let mut peers = shared.peers.lock().unwrap();
         if shared.shutdown.load(Ordering::Relaxed) {
@@ -1208,6 +1254,7 @@ fn run_peer(
                 connected_at: Instant::now(),
                 last_block: None,
                 last_tx: None,
+                relay_gossip: !block_relay_only,
             },
         );
     }
@@ -1222,7 +1269,6 @@ fn run_peer(
     let wstream = stream.try_clone()?;
     let sh = shared.clone();
     thread::spawn(move || writer_loop(sh, id, wstream, send, rx));
-    shared.send(id, shared.version_message(block_relay_only));
 
     let sh = shared.clone();
     let info2 = info.clone();
@@ -1236,20 +1282,26 @@ fn run_peer(
             addr_tokens: ADDR_BURST,
             addr_refill: Instant::now(),
             getaddr_answered: false,
+            got_version: false,
         };
+        let mut first = version;
         loop {
-            let rec = match recv.read_record(&mut rstream) {
-                Ok(r) => r,
-                Err(e) => {
-                    log!(sh, "peer {} closed: {e}", info2.id);
-                    break;
-                }
-            };
-            let msg = match Message::decode(&rec) {
-                Ok(m) => m,
-                Err(e) => {
-                    sh.ban(&info2, &format!("undecodable message: {e}"));
-                    break;
+            let msg = if let Some(m) = first.take() {
+                m
+            } else {
+                let rec = match recv.read_record(&mut rstream) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        log!(sh, "peer {} closed: {e}", info2.id);
+                        break;
+                    }
+                };
+                match Message::decode(&rec) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        sh.ban(&info2, &format!("undecodable message: {e}"));
+                        break;
+                    }
                 }
             };
             match ctx.handle(msg) {
@@ -1287,15 +1339,44 @@ fn accept_loop(shared: Arc<Shared>, listener: TcpListener) {
                 let sh = shared.clone();
                 thread::spawn(move || {
                     let mut stream = stream;
-                    let hs = (|| -> Result<Established, NodeError> {
+                    let hs = (|| -> Result<(Established, Message, bool), NodeError> {
                         stream.set_nonblocking(false)?;
                         stream.set_read_timeout(Some(sh.config.handshake_timeout))?;
                         stream.set_write_timeout(Some(sh.config.handshake_timeout))?;
-                        handshake::respond(&mut stream, &sh.handshake_config())
-                            .map_err(NodeError::Handshake)
+                        let mut est = handshake::respond(&mut stream, &sh.handshake_config())
+                            .map_err(NodeError::Handshake)?;
+                        // Wait for the dialler's Version, within the handshake
+                        // timeout and still holding a handshake slot. Until
+                        // then the peer isn't registered: it gets no gossip
+                        // and can't evict anyone. A feeler, which hangs up
+                        // after the handshake, never gets past this point.
+                        let rec = est
+                            .recv
+                            .read_record(&mut stream)
+                            .map_err(|e| NodeError::Protocol(format!("no Version: {e}")))?;
+                        match Message::decode(&rec) {
+                            Ok(
+                                m @ Message::Version {
+                                    block_relay_only, ..
+                                },
+                            ) => Ok((est, m, block_relay_only)),
+                            Ok(_) => {
+                                Err(NodeError::Protocol("first message was not Version".into()))
+                            }
+                            Err(e) => Err(NodeError::Protocol(format!("undecodable Version: {e}"))),
+                        }
                     })();
                     sh.handshakes.fetch_sub(1, Ordering::Relaxed);
-                    let res = hs.and_then(|est| run_peer(sh.clone(), stream, est, true, false));
+                    let res = hs.and_then(|(est, version, block_relay_only)| {
+                        run_peer(
+                            sh.clone(),
+                            stream,
+                            est,
+                            true,
+                            block_relay_only,
+                            Some(version),
+                        )
+                    });
                     if let Err(e) = res {
                         log!(sh, "inbound {addr} failed: {e}");
                     }
@@ -1351,6 +1432,7 @@ fn connect_outbound(
         est,
         false,
         kind == ConnKind::BlockRelay,
+        None,
     )
 }
 
@@ -1911,7 +1993,7 @@ mod tests {
         let id = KeyPair::from_seed(SigScheme::SlhDsaShake128f, tag.as_bytes());
         let mut c = NodeConfig::new(params, id);
         c.listen = Some("127.0.0.1:0".parse().unwrap());
-        c.target_outbound = 0;
+        c.set_max_outbound(0);
         c.seeds = seeds;
         Node::start(c).unwrap()
     }
@@ -2034,5 +2116,29 @@ mod tests {
         let c = vec![cand(1, 10, 1), cand(2, 20, 2)];
         assert_eq!(select_eviction(c, &[0; 32]), None);
         assert_eq!(select_eviction(vec![], &[0; 32]), None);
+    }
+
+    /// `--max-outbound` caps every persistent outbound slot, block-relay
+    /// ones included, and zero also turns feelers off.
+    #[test]
+    fn max_outbound_caps_all_automatic_connections() {
+        let id = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"cap");
+        let mut c = NodeConfig::new(Params::regtest(), id);
+        let split = |c: &NodeConfig| (c.target_outbound, c.target_block_relay);
+        assert_eq!(split(&c), (8, 2), "default: 10 persistent slots");
+        for (n, want) in [
+            (10, (8, 2)),
+            (4, (2, 2)),
+            (3, (2, 1)),
+            (2, (1, 1)),
+            (1, (1, 0)),
+        ] {
+            c.set_max_outbound(n);
+            assert_eq!(split(&c), want, "--max-outbound {n}");
+            assert!(c.feeler_interval.is_some());
+        }
+        c.set_max_outbound(0);
+        assert_eq!(split(&c), (0, 0));
+        assert!(c.feeler_interval.is_none(), "no feelers at zero");
     }
 }

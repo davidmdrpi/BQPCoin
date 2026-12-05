@@ -26,9 +26,7 @@ fn node_with(tag: &str, f: impl FnOnce(&mut NodeConfig)) -> Node {
     c.verbose = std::env::var("BQP_VERBOSE").is_ok();
     // Automatic outbound connections are off unless a test turns them on,
     // so that peer sets in the other tests stay deterministic.
-    c.target_outbound = 0;
-    c.target_block_relay = 0;
-    c.feeler_interval = None;
+    c.set_max_outbound(0);
     f(&mut c);
     Node::start(c).unwrap()
 }
@@ -174,6 +172,9 @@ fn peer_sending_bad_pow_is_banned() {
         admission: None,
     };
     let mut est = handshake::initiate(&mut s, &cfg, Some(&a.node_id())).unwrap();
+    est.send
+        .write_record(&mut s, &raw_version(false).encode())
+        .unwrap();
 
     let g = genesis_block(&params);
     let cb = Transaction::coinbase(
@@ -424,8 +425,30 @@ fn reconnects_to_anchors_after_restart() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A raw client, after completing the handshake with `n`.
+/// A raw client, after completing the handshake with `n` and sending the
+/// `Version` that must open every link.
 fn raw_client(n: &Node, tag: &str) -> (TcpStream, bqpcoin::net::handshake::Established) {
+    raw_client_mode(n, tag, Some(false))
+}
+
+/// A raw `Version` message. `listen_port: 0` means "not listening".
+fn raw_version(block_relay_only: bool) -> Message {
+    Message::Version {
+        best_height: 0,
+        best_hash: genesis_block(&Params::regtest()).hash(),
+        user_agent: "raw".into(),
+        listen_port: 0,
+        block_relay_only,
+    }
+}
+
+/// A raw client after the handshake, then a `Version` declaring the given
+/// relay mode (`None`: no `Version` yet).
+fn raw_client_mode(
+    n: &Node,
+    tag: &str,
+    version: Option<bool>,
+) -> (TcpStream, bqpcoin::net::handshake::Established) {
     let params = Params::regtest();
     let mut s = TcpStream::connect(n.local_addr().unwrap()).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
@@ -437,7 +460,12 @@ fn raw_client(n: &Node, tag: &str) -> (TcpStream, bqpcoin::net::handshake::Estab
         puzzle_bits: params.p2p_puzzle_bits,
         admission: None,
     };
-    let est = handshake::initiate(&mut s, &cfg, Some(&n.node_id())).unwrap();
+    let mut est = handshake::initiate(&mut s, &cfg, Some(&n.node_id())).unwrap();
+    if let Some(block_relay_only) = version {
+        est.send
+            .write_record(&mut s, &raw_version(block_relay_only).encode())
+            .unwrap();
+    }
     (s, est)
 }
 
@@ -607,7 +635,7 @@ fn mixed_protocol_versions_part_without_ban() {
     // Same IP, current version: accepted, so nothing was banned.
     let b = node("b-mixed");
     connect(&b, &a);
-    assert!(has_peer(&a, b.node_id()));
+    assert!(eventually(|| has_peer(&a, b.node_id())));
 }
 
 /// A gossiped timestamp at u64::MAX must not panic (debug overflow
@@ -1172,65 +1200,147 @@ fn block_relay_only_links_carry_blocks_not_transactions() {
 }
 
 /// Address and transaction gossip skip a peer that declared its link
-/// block-relay-only. Raw clients advertise no listening address, so the
-/// node's address book is empty when `d` arrives and `d` is always stored
-/// fresh: the relay decision is deterministic.
+/// block-relay-only, including gossip that happens *before* its `Version`
+/// arrives: an inbound peer isn't registered for any broadcast until it has
+/// declared its relay mode. Raw clients advertise no listening address, so
+/// the node's address book is empty when `d` arrives and `d` is always
+/// stored fresh: the relay decision is deterministic.
 #[test]
 fn block_relay_only_peer_gets_no_address_or_tx_gossip() {
     let a = node("a-br2");
-    let version = |block_relay_only| Message::Version {
-        best_height: 0,
-        best_hash: bqpcoin::chain::genesis_block(&Params::regtest()).hash(),
-        user_agent: "raw".into(),
-        listen_port: 0,
-        block_relay_only,
-    };
-    let (mut sb, mut eb) = raw_client(&a, "raw-block-relay");
+    // Handshake done, relay mode not yet declared.
+    let (mut sb, mut eb) = raw_client_mode(&a, "raw-block-relay", None);
     let (mut sf, mut ef) = raw_client(&a, "raw-full-relay");
-    send_and_collect(&mut sb, &mut eb, vec![version(true)], 1);
-    send_and_collect(&mut sf, &mut ef, vec![version(false)], 1);
+    assert!(
+        eventually(|| a.peers().len() == 1),
+        "only the declared peer is registered"
+    );
+
+    // Both broadcast paths run before the block-relay peer declares itself:
+    // a newcomer announces its address, and a transaction is announced.
+    let d = node("d-br2");
+    connect(&d, &a);
+    let d_addr = d.local_addr().unwrap();
+    assert!(eventually(|| a.known_address(&d_addr).is_some()));
+    let alice = Wallet::from_seed([3; 64], SigScheme::SlhDsaShake128f);
+    let bob = Wallet::from_seed([5; 64], SigScheme::SlhDsaShake128f);
+    mine(&a, 1, bob.primary_address());
+    mine(&a, 3, alice.primary_address());
+    let tx = a
+        .with_state(|s| alice.pay(&s.chain, identity("payee2").address(), COIN, 0))
+        .unwrap();
+    let txid = a.submit_tx(tx).unwrap();
+    let full_seen = send_and_collect(&mut sf, &mut ef, vec![], 2);
+
+    // Now it declares block-relay-only, and more gossip follows.
+    let before = send_and_collect(&mut sb, &mut eb, vec![raw_version(true)], 1);
+    assert!(
+        matches!(before.first(), Some(Message::Version { .. })),
+        "our Version comes first"
+    );
     assert!(eventually(|| a
         .peers()
         .iter()
         .filter(|p| p.block_relay_only)
         .count()
         == 1));
-
-    // A newcomer announces itself; a transaction is announced too.
-    let d = node("d-br2");
-    connect(&d, &a);
-    let d_addr = d.local_addr().unwrap();
-    assert!(eventually(|| a.known_address(&d_addr).is_some()));
-    let alice = Wallet::from_seed([3; 64], SigScheme::SlhDsaShake128f);
-    mine(&a, 3, alice.primary_address());
-    let tx = a
-        .with_state(|s| alice.pay(&s.chain, identity("payee2").address(), COIN, 0))
+    let e = node("e-br2");
+    connect(&e, &a);
+    let tx2 = a
+        .with_state(|s| bob.pay(&s.chain, identity("payee3").address(), COIN, 0))
         .unwrap();
-    let txid = a.submit_tx(tx).unwrap();
+    let txid2 = a.submit_tx(tx2).unwrap();
+    let e_addr = e.local_addr().unwrap();
+    assert!(eventually(|| a.known_address(&e_addr).is_some()));
+    let full_seen: Vec<Message> = full_seen
+        .into_iter()
+        .chain(send_and_collect(&mut sf, &mut ef, vec![], 3))
+        .collect();
+    let block_seen: Vec<Message> = before
+        .into_iter()
+        .chain(send_and_collect(&mut sb, &mut eb, vec![], 2))
+        .collect();
 
-    let got_addr = |msgs: &[Message]| {
+    let got_addr = |msgs: &[Message], at| {
         msgs.iter()
-            .any(|m| matches!(m, Message::Addr(l) if l.iter().any(|p| p.addr == d_addr)))
+            .any(|m| matches!(m, Message::Addr(l) if l.iter().any(|p| p.addr == at)))
     };
-    let got_inv = |msgs: &[Message]| {
+    let got_inv = |msgs: &[Message], id| {
         msgs.iter()
-            .any(|m| matches!(m, Message::InvTx(ids) if ids.contains(&txid)))
+            .any(|m| matches!(m, Message::InvTx(ids) if ids.contains(&id)))
     };
-    let full_seen = send_and_collect(&mut sf, &mut ef, vec![], 2);
-    let block_seen = send_and_collect(&mut sb, &mut eb, vec![], 2);
     assert!(
-        got_addr(&full_seen) && got_inv(&full_seen),
-        "full-relay peer gets both"
+        got_addr(&full_seen, d_addr) && got_inv(&full_seen, txid),
+        "full-relay peer gets gossip"
+    );
+    assert!(
+        got_addr(&full_seen, e_addr) && got_inv(&full_seen, txid2),
+        "full-relay peer gets later gossip too"
     );
     assert!(
         !block_seen
             .iter()
             .any(|m| matches!(m, Message::Addr(_) | Message::InvTx(_))),
-        "block-relay peer gets neither"
+        "block-relay peer gets no gossip, before or after declaring"
     );
+}
+
+/// The slot an outbound connection fills is ours: a responder that
+/// declares block-relay-only in its `Version` doesn't turn our full-relay
+/// slot into a block-relay one (which would make us dial another full-relay
+/// peer). Its preference is honoured: we send it no transaction gossip.
+#[test]
+fn responder_cannot_change_outbound_slot_type() {
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let raw_addr = listener.local_addr().unwrap();
+    let raw_id = identity("raw-responder");
+    let c = node("c-slot");
+    let b = node_with("b-slot", |cfg| {
+        cfg.target_outbound = 1;
+        cfg.seeds = vec![
+            (raw_addr, Some(raw_id.address())),
+            (c.local_addr().unwrap(), Some(c.node_id())),
+        ];
+    });
+    let (mut s, _) = listener.accept().unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let params = Params::regtest();
+    let cfg = HandshakeConfig {
+        identity: &raw_id,
+        chain_id: params.chain_id(),
+        identity_scheme: params.p2p_identity_scheme,
+        puzzle_bits: params.p2p_puzzle_bits,
+        admission: None,
+    };
+    let mut est = handshake::respond(&mut s, &cfg).unwrap();
+    let first = Message::decode(&est.recv.read_record(&mut s).unwrap()).unwrap();
+    assert!(matches!(
+        first,
+        Message::Version {
+            block_relay_only: false,
+            ..
+        }
+    ));
+    send_and_collect(&mut s, &mut est, vec![raw_version(true)], 1);
+
+    std::thread::sleep(Duration::from_millis(1500)); // many dial rounds
+    let peers = b.peers();
+    assert_eq!(peers.len(), 1, "no extra full-relay dial: {peers:?}");
+    assert_eq!(peers[0].identity, raw_id.address());
+    assert!(!peers[0].block_relay_only, "still our full-relay slot");
+    assert!(!has_peer(&b, c.node_id()));
+
+    let alice = Wallet::from_seed([4; 64], SigScheme::SlhDsaShake128f);
+    mine(&b, 3, alice.primary_address());
+    let tx = b
+        .with_state(|st| alice.pay(&st.chain, identity("payee4").address(), COIN, 0))
+        .unwrap();
+    b.submit_tx(tx).unwrap();
+    let seen = send_and_collect(&mut s, &mut est, vec![], 2);
     assert!(
-        block_seen.iter().any(|m| matches!(m, Message::Headers(_))),
-        "but does get block announcements"
+        !seen.iter().any(|m| matches!(m, Message::InvTx(_))),
+        "its no-gossip preference is honoured"
     );
 }
 
@@ -1286,6 +1396,67 @@ fn full_node_evicts_for_newcomer() {
         || has_peer(&a, p5.node_id()) && !has_peer(&a, ps[3].node_id())
     ));
     assert_eq!(a.peers().len(), 4);
+}
+
+/// A feeler (or any client that hangs up after the handshake, or never
+/// sends `Version`) never takes an inbound slot, so it can't evict an
+/// established peer from a full node.
+#[test]
+fn feeler_never_evicts_established_inbound_peers() {
+    use bqpcoin::net::addrman::PeerAddr;
+    let a = node_with("a-feel-evict", |c| c.max_inbound = 2);
+    let ps = connect_in_order(&a, &["r1-fe", "r2-fe"]);
+    let ep = a.local_addr().unwrap();
+    let entry = PeerAddr {
+        addr: ep,
+        node_id: Some(a.node_id()),
+        last_seen: now_secs(),
+    };
+    let (f, dir) = node_with_book("feeler-evict", vec![entry], |c| {
+        c.feeler_interval = Some(Duration::from_millis(100));
+    });
+    assert!(
+        eventually(|| f.address_status(&ep).is_some_and(|(_, v, t)| v && t)),
+        "the feeler completed its handshake"
+    );
+    // Also a client that completes the handshake and then says nothing.
+    let silent = raw_client_mode(&a, "silent-fe", None);
+    std::thread::sleep(Duration::from_millis(500));
+    let ids: Vec<_> = a.peers().iter().map(|p| p.identity).collect();
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    for p in &ps {
+        assert!(has_peer(&a, p.node_id()), "established peer kept");
+    }
+    drop(silent);
+    drop(f);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `--max-outbound 0` means no automatic connections at all: not from the
+/// address book, seeds, block-relay-only slots or feelers.
+#[test]
+fn max_outbound_zero_dials_nothing() {
+    use bqpcoin::net::addrman::PeerAddr;
+    let h = node("h-zero");
+    let ep = h.local_addr().unwrap();
+    let entry = PeerAddr {
+        addr: ep,
+        node_id: Some(h.node_id()),
+        last_seen: now_secs(),
+    };
+    let (a, dir) = node_with_book("zero", vec![entry], |c| {
+        // Everything on, as by default, then the operator's limit.
+        c.target_outbound = 8;
+        c.target_block_relay = 2;
+        c.feeler_interval = Some(Duration::from_millis(100));
+        c.seeds = vec![(ep, Some(h.node_id()))];
+        c.set_max_outbound(0);
+    });
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(a.peers().is_empty() && h.peers().is_empty());
+    assert!(!a.address_status(&ep).unwrap().1, "never dialled");
+    drop(a);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A peer that recently gave us a new block is protected from eviction.

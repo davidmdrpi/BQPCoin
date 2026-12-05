@@ -511,12 +511,29 @@ Sources, in order:
 It keeps **at most one outbound connection per network group** and never
 dials an address or identity it is already connected to, or itself.
 
+The operator's `--max-outbound N` (default 10) caps all of these
+persistent connections together: up to 2 of the N are block-relay-only,
+never more than half, and the rest are full-relay. With `--max-outbound 0`
+the node makes no automatic connections at all, feelers included; manual
+`--connect` still works.
+
 **Block-relay-only connections.** The dialler sets a flag in its `Version`
 message, and both ends then treat the link as carrying headers and blocks
 only:
 * no `GetAddr`, `Addr` or transaction messages are sent over it, and any
   received are ignored;
 * the peer's listening address is not recorded or relayed.
+
+`Version` must be the first message on every link, and only the first
+counts. The link's type belongs to whoever opened it:
+* **Inbound:** the node doesn't register an inbound peer until its
+  `Version` has arrived (within the handshake timeout, while it still
+  holds a handshake slot). The relay mode is therefore known before any
+  gossip could reach the peer.
+* **Outbound:** the type is the slot we dialled. A responder that sets the
+  flag can't turn our full-relay slot into a block-relay one, which would
+  make us dial another full-relay peer. Its preference is honoured only
+  as "send me no gossip".
 
 An attacker watching address and transaction propagation therefore can't
 discover these links, so it can't target them for eclipse. They also
@@ -532,9 +549,11 @@ about. Feelers don't count against the outbound targets or network-group
 limits.
 
 **Inbound eviction.** When all 32 inbound slots are full, a newcomer that
-passes the handshake doesn't get turned away. Instead one inbound peer is
-picked for eviction, in the manner of Bitcoin Core. Protected from
-eviction, in order:
+passes the handshake and sends its `Version` doesn't get turned away.
+Instead one inbound peer is picked for eviction, in the manner of Bitcoin
+Core. A feeler hangs up after the handshake and never sends a `Version`,
+so it can never cost a node an established peer. Protected from eviction,
+in order:
 1. the longest-connected peer in each of up to 4 network groups, picked by
    a keyed hash an attacker can't predict;
 2. the 4 peers that most recently gave us a new block;
