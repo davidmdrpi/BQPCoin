@@ -82,6 +82,12 @@ pub fn load_or_create_identity(dir: &Path, params: &Params) -> io::Result<KeyPai
     Ok(KeyPair::from_seed(params.p2p_identity_scheme, &seed))
 }
 
+/// Default for [`NodeConfig::max_pending_headers`]: lower-work headers
+/// buffered per peer while waiting to see whether its branch overtakes ours
+/// (~1.6 MiB). A branch that hasn't claimed more work than ours within this
+/// many headers is abandoned.
+pub const MAX_PENDING_HEADERS: usize = 10_000;
+
 /// Outbound queue depth per peer. A peer that can't keep up is dropped.
 const SEND_QUEUE: usize = 1024;
 const BAN_DURATION: Duration = Duration::from_secs(24 * 60 * 60);
@@ -123,6 +129,8 @@ pub struct NodeConfig {
     pub accept_private_addrs: bool,
     /// At most one outbound connection per network group (IPv4 /16).
     pub outbound_netgroup_diversity: bool,
+    /// Lower-work headers buffered per peer before giving up on its branch.
+    pub max_pending_headers: usize,
 }
 
 impl NodeConfig {
@@ -145,6 +153,7 @@ impl NodeConfig {
             // one network group; public networks reject both.
             accept_private_addrs: local,
             outbound_netgroup_diversity: !local,
+            max_pending_headers: MAX_PENDING_HEADERS,
         }
     }
 }
@@ -408,11 +417,18 @@ struct SyncState {
     /// request continues from here, along the peer's branch, rather than
     /// from our own tip, which a side-branch page leaves unchanged.
     continue_from: Option<Hash512>,
+    /// Pre-checked headers of a branch from this peer whose claimed work
+    /// does not (yet) exceed our tip's. Neither their PoW nor their blocks
+    /// are fetched until it does: a lower-work fork costs us only cheap
+    /// checks and bounded memory, never PoW evaluations or disk.
+    pending: Vec<crate::block::BlockHeader>,
 }
 
 enum Verdict {
     Ok,
     Misbehaved(String),
+    /// Drop the connection without a ban (unhelpful, not malicious).
+    Disconnect(String),
 }
 
 struct PeerCtx {
@@ -641,6 +657,15 @@ impl PeerCtx {
 
     fn on_headers(&mut self, hs: Vec<crate::block::BlockHeader>) -> Verdict {
         let sh = self.shared.clone();
+        let Some(last) = hs.last().map(|h| h.hash()) else {
+            // Empty page: the peer has nothing beyond our locator. Whatever
+            // is still pending never overtook our chain; drop it.
+            self.sync.more_headers = false;
+            self.sync.continue_from = None;
+            self.sync.pending.clear();
+            self.pump();
+            return Verdict::Ok;
+        };
         let new: Vec<_> = {
             let st = sh.lock();
             let first_new = hs.iter().position(|h| !st.chain.contains(&h.hash()));
@@ -648,13 +673,6 @@ impl PeerCtx {
                 Some(i) => hs[i..].to_vec(),
                 None => vec![],
             }
-        };
-        let Some(last) = hs.last().map(|h| h.hash()) else {
-            // Empty page: the peer has nothing beyond our locator.
-            self.sync.more_headers = false;
-            self.sync.continue_from = None;
-            self.pump();
-            return Verdict::Ok;
         };
         if new.is_empty() {
             // Every header is already known, but the peer's branch may
@@ -667,7 +685,30 @@ impl PeerCtx {
             self.pump();
             return Verdict::Ok;
         }
-        let pre = sh.lock().chain.precheck_headers(&new);
+        // The run to evaluate: this page, continuing this peer's pending
+        // lower-work branch if it attaches to it, or starting afresh from a
+        // stored block.
+        let continues_pending = self
+            .sync
+            .pending
+            .last()
+            .is_some_and(|p| p.hash() == new[0].prev);
+        let run = if continues_pending {
+            let mut r = std::mem::take(&mut self.sync.pending);
+            r.extend(new);
+            r
+        } else {
+            self.sync.pending.clear();
+            new
+        };
+        let (pre, parent_work, tip_work) = {
+            let st = sh.lock();
+            (
+                st.chain.precheck_headers(&run),
+                st.chain.work_of(&run[0].prev),
+                st.chain.tip_work(),
+            )
+        };
         match pre {
             Ok(()) => {}
             Err(ChainError::Orphan) => {
@@ -681,11 +722,35 @@ impl PeerCtx {
             }
             Err(e) => return Verdict::Misbehaved(format!("bad headers: {e}")),
         }
+        // Work the branch claims, from its (pre-checked) targets. PoW is not
+        // evaluated until this exceeds our tip's work.
+        let claimed = run.iter().fold(parent_work.unwrap_or(0), |w, h| {
+            w.saturating_add(crate::block::work_for_target(h.target))
+        });
+        if claimed <= tip_work {
+            if run.len() > sh.config.max_pending_headers {
+                return Verdict::Disconnect(format!(
+                    "{} headers without overtaking our chain's work",
+                    run.len()
+                ));
+            }
+            log!(
+                sh,
+                "peer {}: {} header(s) on a branch with less work than ours; not fetching yet",
+                self.info.id,
+                run.len()
+            );
+            self.sync.pending = run;
+            self.sync.continue_from = Some(last);
+            self.sync.more_headers = true;
+            self.pump();
+            return Verdict::Ok;
+        }
         // Expensive part, done without holding the state lock.
-        if let Err(i) = pow::verify_headers(&new, &sh.config.params.pow) {
+        if let Err(i) = pow::verify_headers(&run, &sh.config.params.pow) {
             return Verdict::Misbehaved(format!("header {i} fails proof-of-work"));
         }
-        let hashes: Vec<_> = new.iter().map(|h| h.hash()).collect();
+        let hashes: Vec<_> = run.iter().map(|h| h.hash()).collect();
         sh.lock().chain.mark_pow_verified(hashes.iter().copied());
         log!(sh, "peer {}: {} new header(s)", self.info.id, hashes.len());
         self.sync.queue.extend(hashes);
@@ -837,9 +902,16 @@ fn run_peer(
                     break;
                 }
             };
-            if let Verdict::Misbehaved(why) = ctx.handle(msg) {
-                sh.ban(&info2, &why);
-                break;
+            match ctx.handle(msg) {
+                Verdict::Ok => {}
+                Verdict::Misbehaved(why) => {
+                    sh.ban(&info2, &why);
+                    break;
+                }
+                Verdict::Disconnect(why) => {
+                    log!(sh, "disconnecting peer {}: {why}", info2.id);
+                    break;
+                }
             }
         }
         sh.disconnect(info2.id);

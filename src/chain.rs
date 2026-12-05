@@ -397,6 +397,10 @@ impl Chain {
     pub fn tip_work(&self) -> u128 {
         self.entries[&self.tip()].chain_work
     }
+    /// Cumulative work of the chain ending at a stored block.
+    pub fn work_of(&self, hash: &Hash512) -> Option<u128> {
+        self.entries.get(hash).map(|e| e.chain_work)
+    }
     /// The active-chain block at `height`, read from the store.
     pub fn block_at(&self, height: u32) -> Option<Block> {
         self.active.get(height as usize).and_then(|h| self.block(h))

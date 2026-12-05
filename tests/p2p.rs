@@ -777,3 +777,68 @@ fn link_local_pins_on_different_interfaces_coexist() {
         "distinct interfaces must not collapse into one pin"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Low-work header gate
+// ---------------------------------------------------------------------------
+
+/// A branch with less work than ours costs only cheap header checks: its
+/// PoW is never evaluated and its blocks are never fetched or stored.
+#[test]
+fn lower_work_branch_is_not_downloaded() {
+    let a = node("a-lowwork");
+    let b = node("b-lowwork");
+    mine(&a, 5, identity("ra-lw").address());
+    mine(&b, 3, identity("rb-lw").address());
+    let b_first = b.with_state(|s| s.chain.block_at(1).unwrap().hash());
+    connect(&a, &b);
+    // b reorganises onto a's heavier chain (so sync has run both ways)...
+    assert!(same_tip(&b, a.tip()));
+    std::thread::sleep(Duration::from_millis(500));
+    // ...but a never fetched b's lighter branch, and kept the peer.
+    assert!(
+        a.with_state(|s| !s.chain.contains(&b_first)),
+        "lower-work block was stored"
+    );
+    assert_eq!(a.peers().len(), 1);
+}
+
+/// A lower-work branch longer than the buffer gets the peer disconnected,
+/// not banned. Headers come from a raw client, one page at a time, taken
+/// from another node's (lighter) chain.
+#[test]
+fn oversized_lower_work_branch_disconnects_without_ban() {
+    let a = node_with("a-cap", |c| c.max_pending_headers = 2);
+    let other = node("other-cap");
+    mine(&a, 6, identity("ra-cap").address());
+    mine(&other, 4, identity("rb-cap").address());
+    let headers: Vec<BlockHeader> = other.with_state(|s| {
+        (1..=4)
+            .map(|h| s.chain.block_at(h).unwrap().header)
+            .collect()
+    });
+
+    let (mut s, mut est) = raw_client(&a, "low-work-feeder");
+    let mut dropped = false;
+    for h in &headers {
+        if est
+            .send
+            .write_record(&mut s, &Message::Headers(vec![h.clone()]).encode())
+            .is_err()
+        {
+            dropped = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        dropped || eventually(|| a.peers().is_empty()),
+        "a dropped the feeder"
+    );
+    assert!(
+        a.with_state(|s| !s.chain.contains(&headers[0].hash())),
+        "nothing stored"
+    );
+    // Not banned: the same IP can complete a handshake again.
+    let _ = raw_client(&a, "low-work-feeder-2");
+}

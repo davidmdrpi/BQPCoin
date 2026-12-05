@@ -47,6 +47,7 @@
 use crate::block::{BlockHeader, Target};
 use crate::encoding::Writer;
 use crate::hash::{HASH_LEN, Hash512, tagged_hash};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 type Block64 = [u8; HASH_LEN];
 
@@ -117,9 +118,85 @@ impl Scratchpad {
     }
 }
 
-/// One-shot check (allocates a scratchpad).
+// ---------------------------------------------------------------------------
+// Global scratchpad pool
+// ---------------------------------------------------------------------------
+//
+// Every PoW check triggered by network input borrows a scratchpad from one
+// process-wide pool holding at most one per core. Memory for PoW
+// verification is therefore bounded by `cores × scratchpad size` (8 MiB on
+// mainnet), however many peers are syncing at once, and buffers are reused
+// rather than reallocated per header.
+
+struct PoolState {
+    free: Vec<Scratchpad>,
+    in_use: usize,
+    peak: usize,
+}
+
+struct Pool {
+    state: Mutex<PoolState>,
+    cv: Condvar,
+    cap: usize,
+}
+
+static POOL: OnceLock<Pool> = OnceLock::new();
+
+fn pool() -> &'static Pool {
+    POOL.get_or_init(|| Pool {
+        state: Mutex::new(PoolState {
+            free: vec![],
+            in_use: 0,
+            peak: 0,
+        }),
+        cv: Condvar::new(),
+        cap: std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1),
+    })
+}
+
+/// Returns the scratchpad to the pool even if the closure panics.
+struct Lease(Option<Scratchpad>);
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let p = pool();
+        let mut st = p.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = self.0.take() {
+            st.free.push(s);
+        }
+        st.in_use -= 1;
+        p.cv.notify_one();
+    }
+}
+
+/// Run `f` with a pooled scratchpad, waiting if all are in use.
+pub fn with_scratchpad<R>(f: impl FnOnce(&mut Scratchpad) -> R) -> R {
+    let p = pool();
+    let mut lease = {
+        let mut st = p.state.lock().unwrap_or_else(|e| e.into_inner());
+        while st.in_use >= p.cap {
+            st = p.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        st.in_use += 1;
+        st.peak = st.peak.max(st.in_use);
+        Lease(Some(st.free.pop().unwrap_or_default()))
+    };
+    f(lease.0.as_mut().expect("leased"))
+}
+
+/// (capacity, peak simultaneous leases) of the scratchpad pool.
+#[doc(hidden)]
+pub fn pool_stats() -> (usize, usize) {
+    let p = pool();
+    let st = p.state.lock().unwrap_or_else(|e| e.into_inner());
+    (p.cap, st.peak)
+}
+
+/// One-shot check using a pooled scratchpad.
 pub fn meets_target(header: &BlockHeader, p: &PowParams) -> bool {
-    Scratchpad::new().meets_target(header, p)
+    with_scratchpad(|s| s.meets_target(header, p))
 }
 
 /// Search nonces until the header meets its target. Returns the number of
@@ -225,6 +302,27 @@ mod tests {
             hs[7].nonce += 1;
         }
         assert_eq!(verify_headers(&hs, &P), Err(7));
+    }
+
+    /// However many threads verify at once (e.g. many syncing peers), at
+    /// most one scratchpad per core is ever in use.
+    #[test]
+    fn pooled_verification_is_bounded() {
+        let (cap, _) = pool_stats();
+        let mut h = header(0);
+        mine_header(&mut h, &P, 1000).unwrap();
+        std::thread::scope(|s| {
+            for _ in 0..cap * 4 {
+                let h = h.clone();
+                s.spawn(move || {
+                    for _ in 0..20 {
+                        assert!(meets_target(&h, &P));
+                    }
+                });
+            }
+        });
+        let (_, peak) = pool_stats();
+        assert!(peak <= cap, "peak {peak} > cap {cap}");
     }
 
     #[test]
