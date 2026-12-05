@@ -31,7 +31,7 @@ impl Params {
     /// a Grover-capable adversary, which this chain does not accept.
     pub fn mainnet() -> Self {
         Params {
-            network: "qbitcoin-main",
+            network: "bqpcoin-main",
             allowed_schemes: vec![SigScheme::SlhDsaShake192s, SigScheme::SlhDsaShake256s],
             initial_subsidy: 50 * COIN,
             halving_interval: 210_000,
@@ -50,7 +50,7 @@ impl Params {
     /// the fast 128f scheme allowed so tests run quickly.
     pub fn regtest() -> Self {
         Params {
-            network: "qbitcoin-regtest",
+            network: "bqpcoin-regtest",
             allowed_schemes: SigScheme::ALL.to_vec(),
             initial_subsidy: 50 * COIN,
             halving_interval: 150,
@@ -68,7 +68,7 @@ impl Params {
     /// Bound into every signature so signatures cannot be replayed across
     /// networks or forks with different parameters.
     pub fn chain_id(&self) -> Hash512 {
-        tagged_hash("QBITCOIN/chain-id/v1", &[self.network.as_bytes()])
+        tagged_hash("BQPCOIN/chain-id/v1", &[self.network.as_bytes()])
     }
 
     pub fn subsidy(&self, height: u32) -> Amount {

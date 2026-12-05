@@ -1,5 +1,5 @@
-use qbitcoin::miner::{build_template, mine};
-use qbitcoin::*;
+use bqpcoin::miner::{build_template, mine};
+use bqpcoin::*;
 use std::time::Instant;
 
 fn parse_scheme(s: &str) -> Option<SigScheme> {
@@ -13,12 +13,12 @@ fn parse_scheme(s: &str) -> Option<SigScheme> {
 
 fn usage() -> ! {
     eprintln!(
-        "qbitcoin — a hash-based post-quantum blockchain (assumes P = BQP)
+        "bqpcoin — a hash-based post-quantum blockchain (assumes P = BQP)
 
 USAGE:
-    qbitcoin demo   [--scheme 128f|192s|256s] [--blocks N]
-    qbitcoin keygen [--scheme 128f|192s|256s]
-    qbitcoin params"
+    bqpcoin demo   [--scheme 128f|192s|256s] [--blocks N]
+    bqpcoin keygen [--scheme 128f|192s|256s]
+    bqpcoin params"
     );
     std::process::exit(2)
 }
@@ -58,7 +58,7 @@ fn keygen(scheme: SigScheme) {
     getrandom::fill(&mut seed).expect("OS randomness unavailable");
     let w = Wallet::from_seed(seed, scheme);
     println!("scheme:  {}", scheme.name());
-    println!("seed:    {}", qbitcoin::hash::to_hex(&seed));
+    println!("seed:    {}", bqpcoin::hash::to_hex(&seed));
     println!("address: {}", w.primary_address());
     println!("\nKeep the seed secret. It is the only thing needed to restore the wallet.");
 }
@@ -83,7 +83,7 @@ fn params() {
             p.target_spacing_secs, p.retarget_interval
         );
         println!(
-            "  subsidy:           {} QBC, halving every {}",
+            "  subsidy:           {} BQP, halving every {}",
             p.initial_subsidy / COIN,
             p.halving_interval
         );
@@ -143,7 +143,7 @@ fn demo(scheme: SigScheme, blocks: u32) {
         mine_one(&mut chain, &mut pool, alice.primary_address());
     }
     println!(
-        "alice balance {} QBC",
+        "alice balance {} BQP",
         alice.balance(&chain) as f64 / COIN as f64
     );
 
@@ -157,7 +157,7 @@ fn demo(scheme: SigScheme, blocks: u32) {
         )
         .unwrap();
     println!(
-        "\nalice -> bob 12.3456789 QBC: {} input(s), {} B, signed in {:?}",
+        "\nalice -> bob 12.3456789 BQP: {} input(s), {} B, signed in {:?}",
         tx.inputs.len(),
         tx.serialized_size(),
         t.elapsed()
@@ -172,11 +172,11 @@ fn demo(scheme: SigScheme, blocks: u32) {
 
     mine_one(&mut chain, &mut pool, alice.primary_address());
     println!(
-        "\nalice balance {} QBC",
+        "\nalice balance {} BQP",
         alice.balance(&chain) as f64 / COIN as f64
     );
     println!(
-        "bob   balance {} QBC",
+        "bob   balance {} BQP",
         bob.balance(&chain) as f64 / COIN as f64
     );
     println!("height {} | utxos {}", chain.height(), chain.utxo_count());

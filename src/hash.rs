@@ -1,6 +1,6 @@
 //! Hashing primitives.
 //!
-//! QbitCoin uses exactly one hash construction everywhere: SHAKE256 with
+//! BQPCoin uses exactly one hash construction everywhere: SHAKE256 with
 //! domain separation, truncated to 512 bits. Under the P = BQP assumption
 //! we budget for an adversary with Grover-class (quadratic) speed-ups on
 //! preimage search and Brassard–Høyer–Tapp (cube-root) speed-ups on

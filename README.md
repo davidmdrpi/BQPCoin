@@ -1,4 +1,4 @@
-# QbitCoin
+# BQPCoin
 
 **A post-quantum blockchain built only on hash functions, designed under the
 assumption that P = BQP.**
@@ -9,13 +9,13 @@ pairing-based SNARKs and RSA *today*, on ordinary computers. Every major
 blockchain's authorisation layer goes with them.
 
 P = BQP does not imply P = NP, so one-way functions, and therefore hash
-functions, can survive. QbitCoin uses nothing else:
+functions, can survive. BQPCoin uses nothing else:
 
 | Layer | Construction |
 |---|---|
 | Hashing | SHAKE256, domain-separated, 512-bit digests (Grover/BHT budgeted) |
 | Signatures | SLH-DSA (FIPS 205 / SPHINCS+), SHAKE parameter sets, stateless |
-| Addresses | `SHAKE256(scheme ‖ public key)`, 512-bit, `qbc1…` encoding |
+| Addresses | `SHAKE256(scheme ‖ public key)`, 512-bit, `bqp1…` encoding |
 | Ledger | UTXO, segregated witnesses, non-malleable txids |
 | Consensus | SHAKE256 proof-of-work, most-cumulative-work fork choice, retargeting |
 | Commitments | Domain-separated Merkle trees (no CVE-2012-2459 duplication) |
@@ -45,9 +45,9 @@ cargo run --release -- keygen
 Example `demo` output (SLH-DSA-SHAKE-256s, release build):
 
 ```
-alice -> bob 12.3456789 QBC: 1 input(s), 30083 B, signed in 1.10s
-mempool accepted 4fff7fcf509374de… (verified in 2.1ms)
-  block   6 05dc1e73ce07ee2e…  2 tx   30330 B  ...  validate 149.7µs (signature cache hit)
+alice -> bob 12.3456789 BQP: 1 input(s), 30083 B, signed in 1.09s
+mempool accepted 18dd2647d0caa1bd… (verified in 1.9ms)
+  block   6 0d30f0ebe6636e69…  2 tx   30330 B  ...  validate 145.7µs (signature cache hit)
 ```
 
 ## Layout

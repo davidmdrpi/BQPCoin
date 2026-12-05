@@ -620,7 +620,7 @@ fn verify_signatures(jobs: Vec<SigJob>, cache: &mut HashSet<Hash512>) -> Result<
         .into_iter()
         .map(|j| {
             let k = tagged_hash(
-                "QBITCOIN/sigcache/v1",
+                "BQPCOIN/sigcache/v1",
                 &[&[j.pk.scheme as u8], &j.pk.bytes, j.msg.as_bytes(), j.sig],
             );
             (k, j)
@@ -663,7 +663,7 @@ pub fn genesis_block(params: &Params) -> Block {
     let msg = b"2025-12-05 If P = BQP, every elliptic curve is already broken. Hashes remain.";
     let out = TxOut {
         value: 0,
-        address: Address(tagged_hash("QBITCOIN/genesis-message", &[msg])),
+        address: Address(tagged_hash("BQPCOIN/genesis-message", &[msg])),
     };
     let coinbase = Transaction::coinbase(0, vec![out]);
     let merkle_root = merkle_root(&[coinbase.wtxid()]);

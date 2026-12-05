@@ -1,4 +1,4 @@
-# QbitCoin threat model: assume P = BQP
+# BQPCoin threat model: assume P = BQP
 
 ## 1. The assumption
 
@@ -23,12 +23,12 @@ What the assumption implies:
 What it does **not** imply:
 
 * **P = BQP does not imply P = NP.** One-way functions, and therefore secure
-  hash functions, can still exist. This is the floor QbitCoin stands on.
+  hash functions, can still exist. This is the floor BQPCoin stands on.
 * P = BQP says nothing directly about lattice problems (LWE/SIS), decoding
   random linear codes, or multivariate systems. No polynomial-time quantum
   algorithm is known for any of them, so P = BQP does not break them.
   They are still *structured* assumptions, with a shorter track record than
-  hash functions. QbitCoin keeps them out of consensus-critical
+  hash functions. BQPCoin keeps them out of consensus-critical
   authorisation (see §4).
 * Generic speed-ups like Grover (quadratic, for search) and
   Brassard–Høyer–Tapp (cube-root, for collisions) are query-complexity
@@ -57,7 +57,7 @@ can produce that signature too. §6 covers what can still be done.
 
 ## 3. What survives, and how big it has to be
 
-QbitCoin uses one primitive: **SHAKE256** (Keccak, FIPS 202), always
+BQPCoin uses one primitive: **SHAKE256** (Keccak, FIPS 202), always
 domain-separated (`tagged_hash(tag, …)`).
 
 | Use | Size | Classical | Grover / BHT budget |
@@ -83,7 +83,7 @@ for these reasons:
 ## 4. Protocol decisions driven by the threat model
 
 * **The address commits to the scheme as well as the key.**
-  `address = SHAKE256("QBITCOIN/address/v1" ‖ scheme ‖ pk)`. A key can never
+  `address = SHAKE256("BQPCOIN/address/v1" ‖ scheme ‖ pk)`. A key can never
   be reinterpreted under a weaker parameter set. New schemes, such as a
   lattice scheme as an *opt-in* fast path, can be added as new scheme IDs
   without affecting existing outputs.
@@ -91,7 +91,7 @@ for these reasons:
 * **The sighash commits to the chain ID, the txid, the input index, and the
   spent output's value and address.** This prevents cross-network replay and
   fee lies to offline signers. A FIPS 205 context string
-  (`QBITCOIN/tx-sighash/v1`) separates transaction signatures from any other
+  (`BQPCOIN/tx-sighash/v1`) separates transaction signatures from any other
   use of the same key.
 * **Segregated witnesses.** The txid excludes signatures, so transactions
   are non-malleable. The block Merkle root commits to wtxids, so witnesses
@@ -134,7 +134,7 @@ protocol could therefore accept a **STARK** (hash-based, transparent,
 post-quantum) proving:
 
 > "I know a seed *s* such that BIP-32 derivation from *s* yields the address
-> *A* in snapshot *S*, and I bind this claim to new QbitCoin address *Q*."
+> *A* in snapshot *S*, and I bind this claim to new BQPCoin address *Q*."
 
 This would reveal nothing that front-runners could reuse. Keys not generated
 from a seed (raw keys, brain wallets) cannot be rescued this way. This is

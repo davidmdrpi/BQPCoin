@@ -1,5 +1,5 @@
-use qbitcoin::block::merkle_root;
-use qbitcoin::*;
+use bqpcoin::block::merkle_root;
+use bqpcoin::*;
 
 const T0: u64 = 1_764_892_800;
 
@@ -42,7 +42,7 @@ fn block_on(
         },
         txs: all,
     };
-    qbitcoin::miner::mine(&mut b, 1 << 20).unwrap();
+    bqpcoin::miner::mine(&mut b, 1 << 20).unwrap();
     b
 }
 
@@ -81,9 +81,9 @@ fn mine_and_pay() {
         .unwrap();
     let mut pool = Mempool::new();
     pool.add(tx.clone(), &mut chain).unwrap();
-    let b = qbitcoin::miner::build_template(&chain, &pool, alice.primary_address(), T0 + 600 * 4);
+    let b = bqpcoin::miner::build_template(&chain, &pool, alice.primary_address(), T0 + 600 * 4);
     let mut b = b;
-    qbitcoin::miner::mine(&mut b, 1 << 20).unwrap();
+    bqpcoin::miner::mine(&mut b, 1 << 20).unwrap();
     chain.submit_block(b, None).unwrap();
     pool.sync_with_chain(&chain);
     assert!(pool.is_empty());
@@ -206,7 +206,7 @@ fn coinbase_rules() {
     let mut b = block_on(&chain, chain.tip(), vec![], alice.primary_address(), 0);
     b.txs[0].outputs[0].value += 1;
     b.header.merkle_root = b.compute_merkle_root();
-    qbitcoin::miner::mine(&mut b, 1 << 20).unwrap();
+    bqpcoin::miner::mine(&mut b, 1 << 20).unwrap();
     assert!(matches!(
         chain.submit_block(b, None),
         Err(ChainError::CoinbaseOverpays { .. })
@@ -295,7 +295,7 @@ fn invalid_heavier_branch_is_rejected_and_chain_restored() {
     let mut b2 = block_on(&chain, b1.hash(), vec![], bob.primary_address(), 1);
     b2.txs[0].outputs[0].value += 1;
     b2.header.merkle_root = b2.compute_merkle_root();
-    qbitcoin::miner::mine(&mut b2, 1 << 20).unwrap();
+    bqpcoin::miner::mine(&mut b2, 1 << 20).unwrap();
     assert!(matches!(
         chain.submit_block(b2.clone(), None),
         Err(ChainError::CoinbaseOverpays { .. })
@@ -313,11 +313,11 @@ fn header_rules() {
     let (mut chain, alice, _) = funded();
     let mut b = block_on(&chain, chain.tip(), vec![], alice.primary_address(), 0);
     b.header.time = chain.median_time_past(&chain.tip());
-    qbitcoin::miner::mine(&mut b, 1 << 20).unwrap();
+    bqpcoin::miner::mine(&mut b, 1 << 20).unwrap();
     assert_eq!(chain.submit_block(b, None), Err(ChainError::TimeTooOld));
 
     let b = block_on(&chain, chain.tip(), vec![], alice.primary_address(), 0);
-    let now = b.header.time - qbitcoin::chain::MAX_FUTURE_BLOCK_TIME - 1;
+    let now = b.header.time - bqpcoin::chain::MAX_FUTURE_BLOCK_TIME - 1;
     assert_eq!(
         chain.submit_block(b.clone(), Some(now)),
         Err(ChainError::TimeTooNew)
@@ -325,7 +325,7 @@ fn header_rules() {
 
     let mut bad = b.clone();
     bad.header.target /= 2;
-    qbitcoin::miner::mine(&mut bad, 1 << 20).unwrap();
+    bqpcoin::miner::mine(&mut bad, 1 << 20).unwrap();
     assert_eq!(chain.submit_block(bad, None), Err(ChainError::BadTarget));
 
     let mut bad = b.clone();
@@ -337,7 +337,7 @@ fn header_rules() {
 
     let mut orphan = b.clone();
     orphan.header.prev = Hash512([7; 64]);
-    qbitcoin::miner::mine(&mut orphan, 1 << 20).unwrap();
+    bqpcoin::miner::mine(&mut orphan, 1 << 20).unwrap();
     assert_eq!(chain.submit_block(orphan, None), Err(ChainError::Orphan));
 
     assert!(matches!(
@@ -369,7 +369,7 @@ fn difficulty_retargets() {
     for h in 1..=10u64 {
         let mut b = block_on(&chain, chain.tip(), vec![], addr, 0);
         b.header.time = T0 + 2400 * h;
-        qbitcoin::miner::mine(&mut b, 1 << 20).unwrap();
+        bqpcoin::miner::mine(&mut b, 1 << 20).unwrap();
         chain.submit_block(b, None).unwrap();
     }
     assert!(chain.next_target() > start);

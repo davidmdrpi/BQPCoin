@@ -4,7 +4,7 @@ use crate::crypto::{Address, PublicKey, decode_pubkey, encode_pubkey};
 use crate::encoding::{DecodeError, Reader, Writer};
 use crate::hash::{Hash512, tagged_hash};
 
-/// Smallest unit: 1 QBC = 10^8 qbits.
+/// Smallest unit: 1 BQP = 10^8 base units.
 pub type Amount = u64;
 pub const COIN: Amount = 100_000_000;
 pub const MAX_MONEY: Amount = 21_000_000 * COIN;
@@ -84,7 +84,7 @@ impl Transaction {
     pub fn txid(&self) -> Hash512 {
         let mut w = Writer::new();
         self.encode_core(&mut w);
-        tagged_hash("QBITCOIN/txid/v1", &[&w.buf])
+        tagged_hash("BQPCOIN/txid/v1", &[&w.buf])
     }
 
     /// Hash including witnesses; committed to by the block Merkle root so
@@ -92,7 +92,7 @@ impl Transaction {
     pub fn wtxid(&self) -> Hash512 {
         let mut w = Writer::new();
         self.encode_witnesses(&mut w);
-        tagged_hash("QBITCOIN/wtxid/v1", &[self.txid().as_bytes(), &w.buf])
+        tagged_hash("BQPCOIN/wtxid/v1", &[self.txid().as_bytes(), &w.buf])
     }
 
     /// The message signed for input `index`. Commits to the chain, the
@@ -106,7 +106,7 @@ impl Transaction {
             .u32(index as u32)
             .u64(spent.value)
             .raw(spent.address.0.as_bytes());
-        tagged_hash("QBITCOIN/sighash/v1", &[&w.buf])
+        tagged_hash("BQPCOIN/sighash/v1", &[&w.buf])
     }
 
     pub fn encode(&self, w: &mut Writer) {

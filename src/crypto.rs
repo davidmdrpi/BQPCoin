@@ -17,7 +17,7 @@ use slh_dsa::{ParameterSet, Shake128f, Shake192s, Shake256s, Signature, SigningK
 use std::fmt;
 
 /// FIPS 205 context string bound into every transaction signature.
-pub const TX_SIG_CONTEXT: &[u8] = b"QBITCOIN/tx-sighash/v1";
+pub const TX_SIG_CONTEXT: &[u8] = b"BQPCOIN/tx-sighash/v1";
 
 /// A consensus-recognised signature scheme. The byte value is committed to
 /// in every address, so a key can never be reinterpreted under a different
@@ -88,7 +88,7 @@ impl PublicKey {
         Address::from_public_key(self)
     }
 
-    /// Verify a FIPS 205 signature (with QbitCoin's context string).
+    /// Verify a FIPS 205 signature (with BQPCoin's context string).
     pub fn verify(&self, msg: &[u8], sig: &[u8]) -> bool {
         fn go<P: ParameterSet>(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
             let Ok(vk) = VerifyingKey::<P>::try_from(pk) else {
@@ -145,11 +145,7 @@ impl KeyPair {
     pub fn from_seed(scheme: SigScheme, seed: &[u8]) -> Self {
         let n = scheme.n();
         let mut material = vec![0u8; 3 * n];
-        tagged_xof(
-            "QBITCOIN/keygen/v1",
-            &[&[scheme as u8], seed],
-            &mut material,
-        );
+        tagged_xof("BQPCOIN/keygen/v1", &[&[scheme as u8], seed], &mut material);
         let (sk_seed, rest) = material.split_at(n);
         let (sk_prf, pk_seed) = rest.split_at(n);
         let (inner, pk) = match scheme {
@@ -193,7 +189,7 @@ impl KeyPair {
         self.public.address()
     }
 
-    /// Sign with the QbitCoin context string. Signing is deterministic
+    /// Sign with the BQPCoin context string. Signing is deterministic
     /// (FIPS 205 "deterministic variant"), which removes any dependence on
     /// signing-time randomness quality.
     pub fn sign(&self, msg: &[u8]) -> Vec<u8> {
@@ -215,23 +211,23 @@ impl KeyPair {
 pub struct Address(pub Hash512);
 
 impl Address {
-    pub const HRP: &'static str = "qbc";
+    pub const HRP: &'static str = "bqp";
 
     pub fn from_public_key(pk: &PublicKey) -> Self {
         Address(tagged_hash(
-            "QBITCOIN/address/v1",
+            "BQPCOIN/address/v1",
             &[&[pk.scheme as u8], &pk.bytes],
         ))
     }
 
-    /// `qbc1` + hex(hash) + hex(4-byte checksum).
+    /// `bqp1` + hex(hash) + hex(4-byte checksum).
     pub fn encode(&self) -> String {
-        let check = tagged_hash("QBITCOIN/address-checksum/v1", &[self.0.as_bytes()]);
+        let check = tagged_hash("BQPCOIN/address-checksum/v1", &[self.0.as_bytes()]);
         format!("{}1{}{}", Self::HRP, self.0.to_hex(), to_hex(&check.0[..4]))
     }
 
     pub fn decode(s: &str) -> Option<Self> {
-        let body = s.strip_prefix("qbc1")?;
+        let body = s.strip_prefix(Self::HRP)?.strip_prefix('1')?;
         let raw = crate::hash::from_hex(body)?;
         if raw.len() != 68 {
             return None;

@@ -46,7 +46,7 @@ impl BlockHeader {
     pub fn hash(&self) -> Hash512 {
         let mut w = Writer::new();
         self.encode(&mut w);
-        tagged_hash("QBITCOIN/block/v1", &[&w.buf])
+        tagged_hash("BQPCOIN/block/v1", &[&w.buf])
     }
 
     pub fn meets_target(&self) -> bool {
@@ -105,17 +105,17 @@ impl Block {
 /// which avoids Bitcoin's CVE-2012-2459 ambiguity.
 pub fn merkle_root(leaves: &[Hash512]) -> Hash512 {
     if leaves.is_empty() {
-        return tagged_hash("QBITCOIN/merkle-empty/v1", &[]);
+        return tagged_hash("BQPCOIN/merkle-empty/v1", &[]);
     }
     let mut level: Vec<Hash512> = leaves
         .iter()
-        .map(|l| tagged_hash("QBITCOIN/merkle-leaf/v1", &[l.as_bytes()]))
+        .map(|l| tagged_hash("BQPCOIN/merkle-leaf/v1", &[l.as_bytes()]))
         .collect();
     while level.len() > 1 {
         level = level
             .chunks(2)
             .map(|pair| match pair {
-                [a, b] => tagged_hash("QBITCOIN/merkle-node/v1", &[a.as_bytes(), b.as_bytes()]),
+                [a, b] => tagged_hash("BQPCOIN/merkle-node/v1", &[a.as_bytes(), b.as_bytes()]),
                 [a] => *a,
                 _ => unreachable!(),
             })
@@ -129,7 +129,7 @@ pub fn merkle_proof(leaves: &[Hash512], mut index: usize) -> Vec<(bool, Hash512)
     let mut proof = vec![];
     let mut level: Vec<Hash512> = leaves
         .iter()
-        .map(|l| tagged_hash("QBITCOIN/merkle-leaf/v1", &[l.as_bytes()]))
+        .map(|l| tagged_hash("BQPCOIN/merkle-leaf/v1", &[l.as_bytes()]))
         .collect();
     while level.len() > 1 {
         let sibling = index ^ 1;
@@ -140,7 +140,7 @@ pub fn merkle_proof(leaves: &[Hash512], mut index: usize) -> Vec<(bool, Hash512)
         level = level
             .chunks(2)
             .map(|pair| match pair {
-                [a, b] => tagged_hash("QBITCOIN/merkle-node/v1", &[a.as_bytes(), b.as_bytes()]),
+                [a, b] => tagged_hash("BQPCOIN/merkle-node/v1", &[a.as_bytes(), b.as_bytes()]),
                 [a] => *a,
                 _ => unreachable!(),
             })
@@ -151,12 +151,12 @@ pub fn merkle_proof(leaves: &[Hash512], mut index: usize) -> Vec<(bool, Hash512)
 }
 
 pub fn verify_merkle_proof(leaf: &Hash512, proof: &[(bool, Hash512)], root: &Hash512) -> bool {
-    let mut acc = tagged_hash("QBITCOIN/merkle-leaf/v1", &[leaf.as_bytes()]);
+    let mut acc = tagged_hash("BQPCOIN/merkle-leaf/v1", &[leaf.as_bytes()]);
     for (left, sib) in proof {
         acc = if *left {
-            tagged_hash("QBITCOIN/merkle-node/v1", &[sib.as_bytes(), acc.as_bytes()])
+            tagged_hash("BQPCOIN/merkle-node/v1", &[sib.as_bytes(), acc.as_bytes()])
         } else {
-            tagged_hash("QBITCOIN/merkle-node/v1", &[acc.as_bytes(), sib.as_bytes()])
+            tagged_hash("BQPCOIN/merkle-node/v1", &[acc.as_bytes(), sib.as_bytes()])
         };
     }
     &acc == root

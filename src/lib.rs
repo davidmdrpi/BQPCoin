@@ -1,4 +1,4 @@
-//! # QbitCoin
+//! # BQPCoin
 //!
 //! A proof-of-work, UTXO blockchain whose every cryptographic component
 //! rests on the security of a hash function (SHAKE256), designed under
