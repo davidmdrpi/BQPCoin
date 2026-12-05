@@ -94,6 +94,10 @@ pub struct Params {
     /// The only SLH-DSA parameter set accepted for P2P node identities.
     pub p2p_identity_scheme: SigScheme,
     pub default_port: u16,
+    /// Work (leading zero bits) required of each inbound handshake's first
+    /// message before the responder spends anything on it. P2P-only, so
+    /// not part of the consensus digest.
+    pub p2p_puzzle_bits: u32,
 }
 
 impl Params {
@@ -124,6 +128,9 @@ impl Params {
             },
             p2p_identity_scheme: SigScheme::SlhDsaShake192s,
             default_port: 9333,
+            // ~2^18 small SHAKE256 calls (~90 ms) per connection attempt,
+            // ~10x the responder's ~9.4 ms pre-authentication cost.
+            p2p_puzzle_bits: 18,
         }
     }
 
@@ -150,6 +157,7 @@ impl Params {
             // Fast-signing identities keep local multi-node tests quick.
             p2p_identity_scheme: SigScheme::SlhDsaShake128f,
             default_port: 19444,
+            p2p_puzzle_bits: 8,
         }
     }
 
@@ -234,6 +242,9 @@ impl Params {
         }
         if self.max_block_bytes == 0 {
             return fail("max_block_bytes must be positive");
+        }
+        if self.p2p_puzzle_bits > 32 {
+            return fail("p2p_puzzle_bits above 32 would make connecting impractical");
         }
         Ok(())
     }

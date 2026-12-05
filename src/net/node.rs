@@ -228,6 +228,8 @@ struct Shared {
     seed_tries: Mutex<HashMap<SocketAddr, Instant>>,
     /// Operator-configured identity pins, keyed by canonical endpoint.
     pins: HashMap<SocketAddr, Address>,
+    /// First handshake messages already accepted (anti-replay).
+    replay: handshake::ReplayCache,
     local_addr: Option<SocketAddr>,
 }
 
@@ -278,6 +280,8 @@ impl Shared {
             identity: &self.config.identity,
             chain_id: self.config.params.chain_id(),
             identity_scheme: self.config.params.p2p_identity_scheme,
+            puzzle_bits: self.config.params.p2p_puzzle_bits,
+            replay: Some(&self.replay),
         }
     }
 
@@ -1214,6 +1218,7 @@ impl Node {
             anchors: Mutex::new(anchors),
             seed_tries: Mutex::new(HashMap::new()),
             pins,
+            replay: handshake::ReplayCache::new(),
             local_addr,
         });
         let mut threads = vec![];

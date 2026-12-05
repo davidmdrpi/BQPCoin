@@ -168,6 +168,8 @@ fn peer_sending_bad_pow_is_banned() {
         identity: &me,
         chain_id: params.chain_id(),
         identity_scheme: params.p2p_identity_scheme,
+        puzzle_bits: params.p2p_puzzle_bits,
+        replay: None,
     };
     let mut est = handshake::initiate(&mut s, &cfg, Some(&a.node_id())).unwrap();
 
@@ -430,6 +432,8 @@ fn raw_client(n: &Node, tag: &str) -> (TcpStream, bqpcoin::net::handshake::Estab
         identity: &me,
         chain_id: params.chain_id(),
         identity_scheme: params.p2p_identity_scheme,
+        puzzle_bits: params.p2p_puzzle_bits,
+        replay: None,
     };
     let est = handshake::initiate(&mut s, &cfg, Some(&n.node_id())).unwrap();
     (s, est)
@@ -592,6 +596,8 @@ fn mixed_protocol_versions_part_without_ban() {
         identity: &old,
         chain_id: params.chain_id(),
         identity_scheme: params.p2p_identity_scheme,
+        puzzle_bits: params.p2p_puzzle_bits,
+        replay: None,
     };
     let old_version = handshake::PROTOCOL_VERSION - 1;
     assert!(handshake::initiate_with_version(&mut s, &cfg, None, old_version).is_err());

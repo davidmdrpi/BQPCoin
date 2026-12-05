@@ -160,6 +160,22 @@ addresses those directly. AI-driven cryptanalysis is a threat to
   header batches one header per core, banning the peer at the first
   failure, so an attacker wastes at most one batch of our time per IP
   address.
+
+  Two further bounds:
+  * **Memory.** Every network-triggered PoW check leases a scratchpad from
+    one process-wide pool holding at most one per core (`pow::with_scratchpad`).
+    PoW memory is therefore at most cores × 8 MiB, however many peers sync
+    at once, and the buffers are reused. Previously it was
+    peers × cores × 8 MiB.
+  * **Lower-work branches.** A peer's headers are pre-checked and buffered,
+    and their PoW is evaluated, and blocks fetched, only once the branch's
+    *claimed* work (from its pre-checked targets) exceeds our tip's. A
+    lower-work fork therefore costs only cheap checks and at most 10,000
+    buffered headers (about 1.6 MiB) per peer. A peer that exceeds that is
+    disconnected without a ban.
+    **[open]** As a result, a heavier fork that diverged more than about
+    10,000 blocks back is not followed automatically. Fixing that needs
+    header-only storage.
 * **Launch difficulty** (`MAINNET_LAUNCH_EVALS_PER_BLOCK_LOG2` in
   `src/params.rs`). The genesis target expects 2^12 evaluations per block,
   which is ten-minute blocks from about 1.2 CPU cores. `pow_limit` is 16×
@@ -297,9 +313,42 @@ signatures. That is acceptable for long-lived peer connections.
   not verified their constant-time behaviour. The Fujisaki–Okamoto
   implicit-rejection paths in particular need dudect-style testing before
   mainnet. **[open]**
+* **Constant-time behaviour at source level.** Both crates' FO checks are
+  written to be constant-time: `hqc-kem` compares the re-encryption with
+  `ctutils::CtEq` and selects the implicit-rejection key with `CtSelect`;
+  `frodo-kem-rs` uses `subtle`-style `ct_eq`. Whether optimised builds
+  preserve that is what dudect-style testing of the compiled binary must
+  establish. **[open]**
 * **This layer can fail without costing coins.** A complete transport break
   costs privacy and eclipse resistance, never funds, because blocks and
   transactions are validated independently of who relayed them.
+  Authentication can't provide integrity *after* the handshake if both KEMs
+  fall. Node identities are signature keys, which give two peers no shared
+  secret to mix into the key schedule, so an attacker holding the session
+  key could forge records. Per-record signatures would cost about 16 KB
+  each. That is why the design relies on consensus validation, not on the
+  transport, for safety.
+
+**Handshake anti-DoS (protocol v3).** Before authenticating anyone, a
+responder spends about 9.4 ms (measured on mainnet parameters): 8 ms for
+the hybrid encapsulation, plus 1.4 ms to reject a garbage SLH-DSA-192s
+signature. Without a defence, an attacker replaying one first message and
+one garbage signature could make us spend that for almost nothing. So the
+first message now carries:
+* a **timestamp**, which must be within ±5 minutes;
+* a **work puzzle**: SHAKE256 over (a commitment to the message, a nonce)
+  must have `p2p_puzzle_bits` leading zero bits. That is 18 on mainnet,
+  about 2^18 small hashes or ~90 ms for the initiator, ~10× the
+  responder's cost; regtest uses 8.
+
+The responder checks both before any expensive work. It costs one hash of
+the ~20 KB message, plus one small hash. A **replay cache** keyed by the
+message commitment refuses any first message seen before. The solution is
+bound to the message's fresh ephemeral key and nonce, so it can't be
+reused. The cache holds at most 100,000 entries, purges entries older than
+the window, and fails closed (`Busy`) when full of live ones. No extra round
+trip is needed. Honest nodes don't notice the ~90 ms next to the ~3 s of
+SLH-DSA signing.
 
 ### Toolchain note: LLVM miscompilation workaround
 
@@ -345,7 +394,7 @@ make an honest or operator-pinned endpoint lead to the attacker, or
 re-point an address at an identity that will never answer there.
 
 **Gossip.**
-* Protocol version 2. The handshake rejects a version mismatch before any
+* Protocol version 3 (2 added discovery messages; 3 added the handshake puzzle). The handshake rejects a version mismatch before any
   message is exchanged, so old and new nodes part ways without decode
   errors, and without bans.
 * `Version` carries the sender's listening port. The receiver pairs it with
