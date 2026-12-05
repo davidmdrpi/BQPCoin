@@ -282,6 +282,54 @@ table load, reproducible in release builds only.
 also runs the test suite in release mode. This should be reported upstream
 and removed once a fixed toolchain is confirmed.
 
+## 5a. Persistent storage **[built]**
+
+Implemented in `src/store.rs` (the `Store` trait, with `MemStore` and the
+redb-backed `DiskStore`). `Chain` records what changed and commits it.
+
+**Memory model.** In memory: the block index (headers, height, cumulative
+work and validation status of every stored block), the active chain and
+the UTXO set. On disk only: block bodies and undo data. These are read
+back when serving peers or disconnecting blocks during a reorg.
+
+**One atomic commit per block.** `submit_block` tracks every index entry,
+UTXO, undo record and active-chain height it changes. At the end it writes
+their *final* values in a single redb write transaction, which is fsynced
+before returning. Consequences:
+
+* A crash leaves the database at the last fully processed block. It is
+  never half-way through a block, and never in the middle of a reorg.
+* A reorg that fails part-way and rolls back writes nothing spurious,
+  because only final values are written.
+* A restart loads the snapshot **without re-validating**: no PoW or
+  SLH-DSA work. Loading checks that the database belongs to this network
+  and format version, that the active chain starts at this network's
+  genesis, is linked, and agrees with the block index.
+
+**Failure policy.** If a read or commit ever fails, memory may be ahead of
+disk. The chain then refuses all further work (`ChainError::Storage`) and
+does not commit. A restart recovers the last committed state, which a
+failure-injection test exercises. The node logs the failure as fatal and
+does not blame the peer that sent the block.
+
+**Tables.** `meta` (chain ID, format version), `blocks`, `index`, `active`
+(height → hash), `utxos` (outpoint → entry) and `undo`. The database file is
+locked to one opener at a time.
+
+**Node data directory** (`--datadir`):
+
+* `chain.redb` holds the chain database.
+* `identity.key` holds the 64-byte node identity seed, created on first
+  start with mode 0600, so a node's ID is stable across restarts.
+
+**Not persisted (yet).** The mempool, the ban list, and the signature and
+PoW verification caches.
+
+**Ledger digest.** `Chain::utxo_digest()` is SHAKE256 over the sorted UTXO
+set. Tests use it to check that a restarted chain, and a disk-backed chain
+against an in-memory one, agree exactly. It is also the natural starting
+point for a future UTXO commitment.
+
 ## 6. Migrating BTC value: proof of seed possession **[planned / open]**
 
 ECC signatures prove nothing once ECDLP ∈ P. Claims must instead prove
@@ -358,7 +406,9 @@ hash.
 7. **Peer discovery and eclipse resistance.** There is no address gossip
    yet: peers come from the command line. Needed: address relay, bucketed
    peer tables, outbound diversity, and anchor connections.
-8. **Persistence.** The chain and mempool live in memory, so a restarted
-   node re-syncs from its peers.
+8. **Storage scaling.** The UTXO set and block index are held fully in
+   memory and loaded at start-up (§5a). At scale the UTXO set should move to
+   an on-disk table with an in-memory cache. Block pruning is also not yet
+   supported.
 9. **Independent review of the KEM crates,** including constant-time
    testing (§5).

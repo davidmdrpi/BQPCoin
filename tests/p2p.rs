@@ -210,3 +210,37 @@ fn peer_sending_bad_pow_is_banned() {
     s2.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     assert!(handshake::initiate(&mut s2, &cfg, None).is_err());
 }
+
+#[test]
+fn node_restarts_with_its_chain_and_identity() {
+    use bqpcoin::net::node::load_or_create_identity;
+    let mut rnd = [0u8; 8];
+    getrandom::fill(&mut rnd).unwrap();
+    let dir = std::env::temp_dir().join(format!("bqpcoin-node-{}", u64::from_le_bytes(rnd)));
+    let params = Params::regtest();
+    let start = || {
+        let mut c = NodeConfig::new(
+            params.clone(),
+            load_or_create_identity(&dir, &params).unwrap(),
+        );
+        c.listen = Some("127.0.0.1:0".parse().unwrap());
+        c.data_dir = Some(dir.clone());
+        Node::start(c).unwrap()
+    };
+
+    let (id, tip) = {
+        let a = start();
+        mine(&a, 5, reward());
+        (a.node_id(), a.tip())
+    }; // dropped: shut down and database released
+
+    let a = start();
+    assert_eq!(a.node_id(), id, "identity persisted");
+    assert_eq!(a.tip(), tip, "chain persisted");
+    mine(&a, 1, reward());
+    let b = node("b-restart");
+    connect(&b, &a);
+    assert!(same_tip(&b, a.tip()));
+    drop(a);
+    let _ = std::fs::remove_dir_all(&dir);
+}

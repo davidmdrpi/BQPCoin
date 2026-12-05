@@ -4,15 +4,26 @@
 //! after context-free and header checks, and fully validated only when
 //! they become part of the best chain; a failed reorganisation is rolled
 //! back and the offending block (and its descendants) marked invalid.
+//!
+//! Persistence: see [`crate::store`]. In memory the chain holds headers,
+//! the active chain and the UTXO set; bodies and undo data live in the
+//! store. Each `submit_block` ends with one atomic commit of the final
+//! state of everything it changed. If storage ever fails, the chain stops
+//! accepting work, because memory may then be ahead of disk; a restart
+//! reloads the last committed state.
 
 use crate::block::{Block, BlockHeader, Target, merkle_root, work_for_target};
 use crate::crypto::{Address, PublicKey};
 use crate::hash::{Hash512, tagged_hash};
 use crate::params::Params;
 use crate::pow;
+use crate::store::{
+    Batch, ClosedStore, DiskStore, IndexEntry, MemStore, Status, Store, StoreError, Undo,
+};
 use crate::tx::{Amount, MAX_MONEY, OutPoint, Transaction, TxOut};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::path::Path;
 
 /// Maximum amount a block's time may be ahead of the local clock.
 pub const MAX_FUTURE_BLOCK_TIME: u64 = 2 * 60 * 60;
@@ -57,6 +68,9 @@ pub enum ChainError {
     UnknownVersion,
     /// A run of headers where one does not build on the previous one.
     DisconnectedHeaders,
+    /// The block store failed. The chain refuses further work until the
+    /// node restarts from the last committed state.
+    Storage(String),
 }
 
 impl fmt::Display for ChainError {
@@ -67,26 +81,10 @@ impl fmt::Display for ChainError {
 
 impl std::error::Error for ChainError {}
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Status {
-    /// Passed header and context-free checks; not yet connected.
-    Accepted,
-    /// Has been connected to the UTXO set successfully at least once.
-    Valid,
-    Invalid,
-}
-
-struct Entry {
-    block: Block,
-    height: u32,
-    chain_work: u128,
-    status: Status,
-}
-
-#[derive(Default)]
-struct Undo {
-    spent: Vec<(OutPoint, UtxoEntry)>,
-    created: Vec<OutPoint>,
+impl From<StoreError> for ChainError {
+    fn from(e: StoreError) -> Self {
+        ChainError::Storage(e.0)
+    }
 }
 
 /// What happened to a submitted block.
@@ -114,11 +112,20 @@ pub(crate) struct SigJob<'a> {
 pub struct Chain {
     params: Params,
     chain_id: Hash512,
-    entries: HashMap<Hash512, Entry>,
+    /// Block index: headers and metadata of every stored block.
+    entries: HashMap<Hash512, IndexEntry>,
     /// Active chain: `active[h]` is the hash of the block at height `h`.
     active: Vec<Hash512>,
     utxos: HashMap<OutPoint, UtxoEntry>,
-    undo: HashMap<Hash512, Undo>,
+    store: Box<dyn Store>,
+    // Changes not yet committed to the store.
+    pending_blocks: HashMap<Hash512, Block>,
+    pending_undo: HashMap<Hash512, Option<Undo>>,
+    dirty_entries: HashSet<Hash512>,
+    dirty_utxos: HashSet<OutPoint>,
+    active_dirty_from: Option<usize>,
+    /// Set on the first storage failure.
+    failed: Option<String>,
     /// Verified (pk, msg, sig) digests, so reorgs and mempool->block
     /// promotion don't repeat expensive SLH-DSA verifications.
     sig_cache: HashSet<Hash512>,
@@ -130,32 +137,185 @@ pub struct Chain {
 }
 
 impl Chain {
+    /// An in-memory chain (nothing persists).
     pub fn new(params: Params) -> Self {
-        let genesis = genesis_block(&params);
-        let hash = genesis.hash();
+        Self::with_store(params, Box::new(MemStore::default())).expect("memory store cannot fail")
+    }
+
+    /// Open (or create) a chain database at `path`. An existing database
+    /// is loaded as-is, without re-validation; it must belong to the same
+    /// network.
+    pub fn open(params: Params, path: &Path) -> Result<Self, StoreError> {
+        Self::with_store(params, Box::new(DiskStore::open(path)?))
+    }
+
+    pub fn with_store(params: Params, mut store: Box<dyn Store>) -> Result<Self, StoreError> {
+        let chain_id = params.chain_id();
+        let snapshot = store.load(&chain_id)?;
         let mut chain = Chain {
-            chain_id: params.chain_id(),
+            chain_id,
             params,
             entries: HashMap::new(),
             active: vec![],
             utxos: HashMap::new(),
-            undo: HashMap::new(),
+            store,
+            pending_blocks: HashMap::new(),
+            pending_undo: HashMap::new(),
+            dirty_entries: HashSet::new(),
+            dirty_utxos: HashSet::new(),
+            active_dirty_from: None,
+            failed: None,
             sig_cache: HashSet::new(),
             last_error: None,
             pow_verified: HashSet::new(),
         };
-        let work = work_for_target(genesis.header.target);
-        chain.entries.insert(
-            hash,
-            Entry {
-                block: genesis,
-                height: 0,
-                chain_work: work,
-                status: Status::Accepted,
+        let genesis = genesis_block(&chain.params);
+        let ghash = genesis.hash();
+        match snapshot {
+            Some(snap) => {
+                chain.entries = snap.entries.into_iter().collect();
+                chain.active = snap.active;
+                chain.utxos = snap.utxos.into_iter().collect();
+                chain.check_loaded(&ghash)?;
+            }
+            None => {
+                chain.store.init(&chain.chain_id)?;
+                let work = work_for_target(genesis.header.target);
+                chain.put_entry(
+                    ghash,
+                    IndexEntry {
+                        header: genesis.header.clone(),
+                        height: 0,
+                        chain_work: work,
+                        status: Status::Accepted,
+                    },
+                );
+                chain.pending_blocks.insert(ghash, genesis);
+                chain
+                    .connect(ghash)
+                    .map_err(|e| StoreError(format!("genesis: {e}")))?;
+                chain.flush().map_err(|e| StoreError(e.to_string()))?;
+            }
+        }
+        Ok(chain)
+    }
+
+    /// Consistency checks on a loaded snapshot.
+    fn check_loaded(&self, genesis: &Hash512) -> Result<(), StoreError> {
+        let bad = |m: &str| Err(StoreError(format!("inconsistent database: {m}")));
+        if self.active.first() != Some(genesis) {
+            return bad("genesis mismatch");
+        }
+        for (h, hash) in self.active.iter().enumerate() {
+            match self.entries.get(hash) {
+                Some(e) if e.height as usize == h && e.status == Status::Valid => {}
+                _ => return bad("active chain does not match block index"),
+            }
+            if h > 0 && self.entries[hash].header.prev != self.active[h - 1] {
+                return bad("active chain is not linked");
+            }
+        }
+        Ok(())
+    }
+
+    /// Commit outstanding changes and release the store (e.g. on node
+    /// shutdown). The chain is unusable afterwards.
+    pub fn close(&mut self) {
+        let _ = self.flush();
+        self.store = Box::new(ClosedStore);
+        self.failed = Some("chain closed".into());
+    }
+
+    // ------------------------------------------------------------------
+    // State mutation helpers: every change is recorded for the next commit.
+    // ------------------------------------------------------------------
+
+    fn put_entry(&mut self, hash: Hash512, e: IndexEntry) {
+        self.entries.insert(hash, e);
+        self.dirty_entries.insert(hash);
+    }
+
+    fn set_status(&mut self, hash: &Hash512, status: Status) {
+        self.entries.get_mut(hash).unwrap().status = status;
+        self.dirty_entries.insert(*hash);
+    }
+
+    fn utxo_insert(&mut self, op: OutPoint, e: UtxoEntry) {
+        self.utxos.insert(op, e);
+        self.dirty_utxos.insert(op);
+    }
+
+    fn utxo_remove(&mut self, op: &OutPoint) -> Option<UtxoEntry> {
+        self.dirty_utxos.insert(*op);
+        self.utxos.remove(op)
+    }
+
+    fn active_push(&mut self, hash: Hash512) {
+        let at = self.active.len();
+        self.active_dirty_from = Some(self.active_dirty_from.map_or(at, |f| f.min(at)));
+        self.active.push(hash);
+    }
+
+    fn active_pop(&mut self) {
+        self.active.pop();
+        let at = self.active.len();
+        self.active_dirty_from = Some(self.active_dirty_from.map_or(at, |f| f.min(at)));
+    }
+
+    fn storage_failed(&mut self, e: StoreError) -> ChainError {
+        self.failed.get_or_insert_with(|| e.0.clone());
+        ChainError::Storage(e.0)
+    }
+
+    /// The body of a stored block.
+    fn body(&mut self, hash: &Hash512) -> Result<Block, ChainError> {
+        if let Some(b) = self.pending_blocks.get(hash) {
+            return Ok(b.clone());
+        }
+        match self.store.block(hash) {
+            Ok(Some(b)) => Ok(b),
+            Ok(None) => Err(self.storage_failed(StoreError(format!("missing block {hash:?}")))),
+            Err(e) => Err(self.storage_failed(e)),
+        }
+    }
+
+    fn take_undo(&mut self, hash: &Hash512) -> Result<Undo, ChainError> {
+        let u = match self.pending_undo.get_mut(hash) {
+            Some(slot) => slot.take(),
+            None => match self.store.undo(hash) {
+                Ok(u) => u,
+                Err(e) => return Err(self.storage_failed(e)),
             },
-        );
-        chain.connect(hash).expect("genesis must connect");
-        chain
+        };
+        self.pending_undo.insert(*hash, None);
+        u.ok_or_else(|| self.storage_failed(StoreError(format!("missing undo {hash:?}"))))
+    }
+
+    /// Atomically commit everything changed since the last commit.
+    fn flush(&mut self) -> Result<(), ChainError> {
+        if let Some(f) = &self.failed {
+            return Err(ChainError::Storage(f.clone()));
+        }
+        let mut batch = Batch {
+            blocks: self.pending_blocks.drain().collect(),
+            undo: self.pending_undo.drain().collect(),
+            ..Batch::default()
+        };
+        batch.entries = self
+            .dirty_entries
+            .drain()
+            .map(|h| (h, self.entries[&h].clone()))
+            .collect();
+        batch.utxos = self
+            .dirty_utxos
+            .drain()
+            .map(|op| (op, self.utxos.get(&op).cloned()))
+            .collect();
+        if let Some(from) = self.active_dirty_from.take() {
+            batch.active_from = Some(from as u32);
+            batch.active_tail = self.active[from..].to_vec();
+        }
+        self.store.commit(batch).map_err(|e| self.storage_failed(e))
     }
 
     pub fn params(&self) -> &Params {
@@ -171,24 +331,52 @@ impl Chain {
         *self.active.last().unwrap()
     }
     pub fn tip_header(&self) -> &BlockHeader {
-        &self.entries[&self.tip()].block.header
+        &self.entries[&self.tip()].header
     }
     pub fn tip_work(&self) -> u128 {
         self.entries[&self.tip()].chain_work
     }
-    pub fn block_at(&self, height: u32) -> Option<&Block> {
-        self.active
-            .get(height as usize)
-            .map(|h| &self.entries[h].block)
+    /// The active-chain block at `height`, read from the store.
+    pub fn block_at(&self, height: u32) -> Option<Block> {
+        self.active.get(height as usize).and_then(|h| self.block(h))
     }
-    pub fn block(&self, hash: &Hash512) -> Option<&Block> {
-        self.entries.get(hash).map(|e| &e.block)
+    /// Any stored block, read from the store (`None` if unknown or on a
+    /// read error).
+    pub fn block(&self, hash: &Hash512) -> Option<Block> {
+        if !self.entries.contains_key(hash) {
+            return None;
+        }
+        if let Some(b) = self.pending_blocks.get(hash) {
+            return Some(b.clone());
+        }
+        self.store.block(hash).ok().flatten()
+    }
+    /// Header of any stored block.
+    pub fn header(&self, hash: &Hash512) -> Option<&BlockHeader> {
+        self.entries.get(hash).map(|e| &e.header)
     }
     pub fn utxo(&self, op: &OutPoint) -> Option<&UtxoEntry> {
         self.utxos.get(op)
     }
     pub fn utxo_count(&self) -> usize {
         self.utxos.len()
+    }
+    /// Order-independent digest of the full UTXO set: SHAKE256 over the
+    /// entries sorted by outpoint. Lets two nodes, or one node before and
+    /// after a restart, check that they agree on the ledger.
+    pub fn utxo_digest(&self) -> Hash512 {
+        let mut v: Vec<_> = self.utxos.iter().collect();
+        v.sort_by_key(|(op, _)| **op);
+        let mut w = crate::encoding::Writer::new();
+        for (op, u) in v {
+            w.raw(op.txid.as_bytes())
+                .u32(op.index)
+                .u64(u.output.value)
+                .raw(u.output.address.0.as_bytes())
+                .u32(u.height)
+                .u8(u.coinbase as u8);
+        }
+        tagged_hash("BQPCOIN/utxo-digest/v1", &[&w.buf])
     }
     pub fn utxos_for<'a>(
         &'a self,
@@ -254,7 +442,7 @@ impl Chain {
             .iter()
             .skip(height as usize + 1)
             .take(max)
-            .map(|h| self.entries[h].block.header.clone())
+            .map(|h| self.entries[h].header.clone())
             .collect()
     }
 
@@ -309,6 +497,9 @@ impl Chain {
     /// Submit a block. `now` is the local clock (seconds since epoch); pass
     /// `None` to skip the future-time check (e.g. when replaying).
     pub fn submit_block(&mut self, block: Block, now: Option<u64>) -> Result<Accepted, ChainError> {
+        if let Some(f) = &self.failed {
+            return Err(ChainError::Storage(f.clone()));
+        }
         let hash = block.hash();
         if self.entries.contains_key(&hash) {
             return Ok(Accepted::AlreadyKnown);
@@ -332,30 +523,34 @@ impl Chain {
         self.check_block_body(&block)?;
 
         let work = parent_work.saturating_add(work_for_target(block.header.target));
-        self.entries.insert(
+        self.put_entry(
             hash,
-            Entry {
-                block,
+            IndexEntry {
+                header: block.header.clone(),
                 height,
                 chain_work: work,
                 status: Status::Accepted,
             },
         );
+        self.pending_blocks.insert(hash, block);
 
         let before = self.tip();
         self.last_error = None;
         self.activate_best_chain();
-        if self.entries[&hash].status == Status::Invalid {
-            return Err(self.last_error.take().unwrap_or(ChainError::ParentInvalid));
-        }
-        if self.tip() == before {
-            return Ok(Accepted::SideBranch);
-        }
-        let reorg_depth = self.entries[&before].height - self.fork_height(&before);
-        Ok(Accepted::NewTip {
-            height: self.height(),
-            reorg_depth,
-        })
+        let result = if self.entries[&hash].status == Status::Invalid {
+            Err(self.last_error.take().unwrap_or(ChainError::ParentInvalid))
+        } else if self.tip() == before {
+            Ok(Accepted::SideBranch)
+        } else {
+            let reorg_depth = self.entries[&before].height - self.fork_height(&before);
+            Ok(Accepted::NewTip {
+                height: self.height(),
+                reorg_depth,
+            })
+        };
+        // One atomic commit per submitted block, whatever the outcome.
+        self.flush()?;
+        result
     }
 
     /// Header checks that need no chain context.
@@ -423,15 +618,14 @@ impl Chain {
         let height = p.height + 1;
         let interval = self.params.retarget_interval;
         if !height.is_multiple_of(interval) {
-            return p.block.header.target;
+            return p.header.target;
         }
         let first = self.ancestor(parent, height - interval);
         let span = p
-            .block
             .header
             .time
-            .saturating_sub(self.entries[&first].block.header.time);
-        self.params.next_target(p.block.header.target, span)
+            .saturating_sub(self.entries[&first].header.time);
+        self.params.next_target(p.header.target, span)
     }
 
     /// Median of the last `median_time_span` block times ending at `hash`.
@@ -440,11 +634,11 @@ impl Chain {
         let mut h = *hash;
         for _ in 0..self.params.median_time_span {
             let e = &self.entries[&h];
-            times.push(e.block.header.time);
+            times.push(e.header.time);
             if e.height == 0 {
                 break;
             }
-            h = e.block.header.prev;
+            h = e.header.prev;
         }
         times.sort_unstable();
         times[times.len() / 2]
@@ -461,7 +655,7 @@ impl Chain {
             if self.active.get(e.height as usize) == Some(&h) {
                 return self.active[height as usize];
             }
-            h = e.block.header.prev;
+            h = e.header.prev;
         }
     }
 
@@ -473,7 +667,7 @@ impl Chain {
     fn fork_height(&self, hash: &Hash512) -> u32 {
         let mut h = *hash;
         while !self.is_active(&h) {
-            h = self.entries[&h].block.header.prev;
+            h = self.entries[&h].header.prev;
         }
         self.entries[&h].height
     }
@@ -488,7 +682,7 @@ impl Chain {
             if e.status == Status::Valid || e.height == 0 {
                 return false;
             }
-            h = e.block.header.prev;
+            h = e.header.prev;
         }
     }
 
@@ -514,7 +708,9 @@ impl Chain {
             };
             // On failure the offending block is marked invalid and the old
             // chain restored; loop to consider the next-best candidate.
-            let _ = self.reorganize_to(best);
+            if let Err(ChainError::Storage(_)) = self.reorganize_to(best) {
+                return;
+            }
         }
     }
 
@@ -523,30 +719,39 @@ impl Chain {
         let mut h = new_tip;
         while !self.is_active(&h) {
             path.push(h);
-            h = self.entries[&h].block.header.prev;
+            h = self.entries[&h].header.prev;
         }
         let fork_height = self.entries[&h].height as usize;
 
         let mut disconnected = vec![];
         while self.active.len() - 1 > fork_height {
             let tip = self.tip();
-            self.disconnect(tip);
+            self.disconnect(tip)?;
             disconnected.push(tip);
         }
 
         for (connected, hash) in path.iter().rev().enumerate() {
-            if let Err(e) = self.connect(*hash) {
-                self.entries.get_mut(hash).unwrap().status = Status::Invalid;
-                self.last_error = Some(e.clone());
-                for _ in 0..connected {
-                    let tip = self.tip();
-                    self.disconnect(tip);
+            match self.connect(*hash) {
+                Ok(()) => {}
+                Err(e @ ChainError::Storage(_)) => return Err(e),
+                Err(e) => {
+                    self.set_status(hash, Status::Invalid);
+                    self.last_error = Some(e.clone());
+                    for _ in 0..connected {
+                        let tip = self.tip();
+                        self.disconnect(tip)?;
+                    }
+                    for old in disconnected.iter().rev() {
+                        if let Err(re) = self.connect(*old) {
+                            // A block that connected before must connect
+                            // again; anything else means corrupted state.
+                            return Err(self.storage_failed(StoreError(format!(
+                                "previously valid block failed to reconnect: {re}"
+                            ))));
+                        }
+                    }
+                    return Err(e);
                 }
-                for old in disconnected.iter().rev() {
-                    self.connect(*old)
-                        .expect("previously valid block must reconnect");
-                }
-                return Err(e);
             }
         }
         Ok(())
@@ -557,15 +762,16 @@ impl Chain {
     // ------------------------------------------------------------------
 
     fn connect(&mut self, hash: Hash512) -> Result<(), ChainError> {
-        let entry = &self.entries[&hash];
-        let height = entry.height;
-        let block = entry.block.clone();
+        let height = self.entries[&hash].height;
+        let block = self.body(&hash)?;
         let mut undo = Undo::default();
         match self.apply_block(&block, height, &mut undo) {
             Ok(()) => {
-                self.active.push(hash);
-                self.undo.insert(hash, undo);
-                self.entries.get_mut(&hash).unwrap().status = Status::Valid;
+                self.active_push(hash);
+                self.pending_undo.insert(hash, Some(undo));
+                if self.entries[&hash].status != Status::Valid {
+                    self.set_status(&hash, Status::Valid);
+                }
                 Ok(())
             }
             Err(e) => {
@@ -575,19 +781,20 @@ impl Chain {
         }
     }
 
-    fn disconnect(&mut self, hash: Hash512) {
+    fn disconnect(&mut self, hash: Hash512) -> Result<(), ChainError> {
         debug_assert_eq!(self.tip(), hash);
-        let undo = self.undo.remove(&hash).expect("undo data for active block");
+        let undo = self.take_undo(&hash)?;
         self.revert(undo);
-        self.active.pop();
+        self.active_pop();
+        Ok(())
     }
 
     fn revert(&mut self, undo: Undo) {
         for op in undo.created.iter().rev() {
-            self.utxos.remove(op);
+            self.utxo_remove(op);
         }
         for (op, entry) in undo.spent.into_iter().rev() {
-            self.utxos.insert(op, entry);
+            self.utxo_insert(op, entry);
         }
     }
 
@@ -612,7 +819,7 @@ impl Chain {
             jobs.append(&mut tx_jobs);
             let txid = tx.txid();
             for i in &tx.inputs {
-                let spent = self.utxos.remove(&i.prev).expect("checked above");
+                let spent = self.utxo_remove(&i.prev).expect("checked above");
                 undo.spent.push((i.prev, spent));
             }
             self.add_outputs(tx, txid, height, undo);
@@ -632,7 +839,7 @@ impl Chain {
                 txid,
                 index: i as u32,
             };
-            self.utxos.insert(
+            self.utxo_insert(
                 op,
                 UtxoEntry {
                     output: o.clone(),

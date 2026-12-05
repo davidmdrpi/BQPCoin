@@ -30,11 +30,40 @@ use crate::tx::Transaction;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Chain database file inside a node's data directory.
+pub const CHAIN_DB_FILE: &str = "chain.redb";
+/// Node identity seed file inside a node's data directory.
+pub const IDENTITY_FILE: &str = "identity.key";
+
+/// Load the node identity from `dir`, creating a random one on first use.
+/// The file holds a 64-byte seed and is readable only by its owner.
+pub fn load_or_create_identity(dir: &Path, params: &Params) -> io::Result<KeyPair> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(IDENTITY_FILE);
+    let seed = match std::fs::read(&path) {
+        Ok(s) if s.len() == 64 => s,
+        Ok(_) => return Err(io::Error::other(format!("{} is corrupt", path.display()))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let mut s = vec![0u8; 64];
+            getrandom::fill(&mut s).map_err(|e| io::Error::other(e.to_string()))?;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+            std::io::Write::write_all(&mut opts.open(&path)?, &s)?;
+            s
+        }
+        Err(e) => return Err(e),
+    };
+    Ok(KeyPair::from_seed(params.p2p_identity_scheme, &seed))
+}
 
 /// Outbound queue depth per peer. A peer that can't keep up is dropped.
 const SEND_QUEUE: usize = 1024;
@@ -54,6 +83,8 @@ pub struct NodeConfig {
     pub headers_batch: usize,
     pub user_agent: String,
     pub verbose: bool,
+    /// Where the chain database lives. `None` keeps everything in memory.
+    pub data_dir: Option<PathBuf>,
 }
 
 impl NodeConfig {
@@ -68,6 +99,7 @@ impl NodeConfig {
             headers_batch: MAX_HEADERS,
             user_agent: format!("bqpcoin/{}", env!("CARGO_PKG_VERSION")),
             verbose: false,
+            data_dir: None,
         }
     }
 }
@@ -314,7 +346,7 @@ impl PeerCtx {
             Message::GetBlocks(hashes) => {
                 let mut missing = vec![];
                 for h in hashes {
-                    let b = sh.lock().chain.block(&h).cloned();
+                    let b = sh.lock().chain.block(&h);
                     match b {
                         Some(b) => self.send(Message::Block(b)),
                         None => missing.push(h),
@@ -466,6 +498,12 @@ impl PeerCtx {
             }
             // Clock skew is not misbehaviour.
             Err(ChainError::TimeTooNew) => Verdict::Ok,
+            // Our disk failed; the peer did nothing wrong. The chain now
+            // refuses further work until the node is restarted.
+            Err(ChainError::Storage(e)) => {
+                eprintln!("FATAL: chain storage failed: {e}. Restart the node to recover.");
+                Verdict::Ok
+            }
             Err(e) => Verdict::Misbehaved(format!("invalid block {}…: {e}", &hash.to_hex()[..12])),
         };
         self.pump();
@@ -647,7 +685,11 @@ impl Node {
             "transport records must fit a maximum-size block"
         );
         let node_id = config.identity.address();
-        let chain = Chain::new(config.params.clone());
+        let chain = match &config.data_dir {
+            Some(dir) => Chain::open(config.params.clone(), &dir.join(CHAIN_DB_FILE))
+                .map_err(|e| io::Error::other(e.to_string()))?,
+            None => Chain::new(config.params.clone()),
+        };
         let listen = config.listen;
         let shared = Arc::new(Shared {
             config,
@@ -825,6 +867,9 @@ impl Node {
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
+        // Commit and release the database now, even if a peer thread still
+        // holds a reference to the shared state for a moment longer.
+        self.shared.lock().chain.close();
     }
 }
 

@@ -22,12 +22,14 @@ USAGE:
     bqpcoin params
     bqpcoin pow-bench [--evals N]
     bqpcoin node   [--network regtest|main] [--listen HOST:PORT]
-                   [--connect [NODEID@]HOST:PORT]... [--identity-seed TEXT]
+                   [--connect [NODEID@]HOST:PORT]... [--datadir DIR]
+                   [--identity-seed TEXT]
                    [--mine-to ADDRESS [--mine-every SECS]] [--verbose]
 
     NODEID is a peer's bqp1… identity address. When given, the peer must
     prove it holds that identity (defeats man-in-the-middle); without it
-    the identity is learned on first use."
+    the identity is learned on first use. With --datadir the chain and the
+    node identity persist across restarts; without it everything is in memory."
     );
     std::process::exit(2)
 }
@@ -228,6 +230,7 @@ fn run_node(args: &[String]) {
     let mut listen: Option<String> = None;
     let mut connects: Vec<String> = vec![];
     let mut seed: Option<String> = None;
+    let mut datadir: Option<std::path::PathBuf> = None;
     let mut mine_to: Option<Address> = None;
     let mut mine_every = 10u64;
     let mut verbose = false;
@@ -245,6 +248,7 @@ fn run_node(args: &[String]) {
             "--listen" => listen = Some(val()),
             "--connect" => connects.push(val()),
             "--identity-seed" => seed = Some(val()),
+            "--datadir" => datadir = Some(val().into()),
             "--mine-to" => mine_to = Some(Address::decode(&val()).unwrap_or_else(|| usage())),
             "--mine-every" => mine_every = val().parse().unwrap_or_else(|_| usage()),
             "--verbose" => verbose = true,
@@ -259,9 +263,11 @@ fn run_node(args: &[String]) {
     };
 
     let scheme = params.p2p_identity_scheme;
-    let identity = match &seed {
-        Some(s) => KeyPair::from_seed(scheme, s.as_bytes()),
-        None => KeyPair::generate(scheme),
+    let identity = match (&seed, &datadir) {
+        (Some(s), _) => KeyPair::from_seed(scheme, s.as_bytes()),
+        (None, Some(d)) => bqpcoin::net::node::load_or_create_identity(d, &params)
+            .unwrap_or_else(|e| panic!("cannot load identity from {}: {e}", d.display())),
+        (None, None) => KeyPair::generate(scheme),
     };
     let mut cfg = NodeConfig::new(params.clone(), identity);
     cfg.listen = Some(resolve(
@@ -270,12 +276,17 @@ fn run_node(args: &[String]) {
             .unwrap_or(&format!("127.0.0.1:{}", params.default_port)),
     ));
     cfg.verbose = verbose;
+    cfg.data_dir = datadir.clone();
     let node = Node::start(cfg).expect("failed to start node");
     println!("network   {}", params.network);
     println!("node id   {}", node.node_id());
     println!("listening {}", node.local_addr().unwrap());
-    if seed.is_none() {
-        println!("(random identity; pass --identity-seed to keep a stable node id)");
+    match &datadir {
+        Some(d) => println!("datadir   {}", d.display()),
+        None if seed.is_none() => {
+            println!("(in-memory node with a random identity; pass --datadir to persist both)")
+        }
+        None => println!("(in-memory node; pass --datadir to persist the chain)"),
     }
 
     for c in &connects {
