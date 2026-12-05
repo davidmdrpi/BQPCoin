@@ -644,7 +644,7 @@ set. Tests use it to check that a restarted chain, and a disk-backed chain
 against an in-memory one, agree exactly. It is also the natural starting
 point for a future UTXO commitment.
 
-## 6. Migrating BTC value: proof of seed possession **[planned / open]**
+## 6. Migrating BTC value: proof of seed possession **[in progress]**
 
 ECC signatures prove nothing once ECDLP ∈ P. Claims must instead prove
 knowledge of a **hash preimage** that the attacker cannot compute. The right
@@ -691,8 +691,70 @@ Refinements to the proposal:
   earlier timestamped commitment, or to make them claimable only after a
   long delay (which still loses to the thief). **[decision]**
 
-Candidate provers: Winterfell or Plonky3, configured with a non-algebraic
-hash.
+### The proof system **[built]**
+
+Implemented in `src/stark/` on Plonky3 (`p3-uni-stark`), pinned exactly at
+`0.9.0-rc.2`, a release candidate, so the proof format can't change
+underneath us. Winterfell 0.13 was the other candidate, but it has no
+zero-knowledge mode. Nothing here is consensus yet.
+
+| Choice | Value | Why |
+|---|---|---|
+| Field | Goldilocks (2^64 − 2^32 + 1); challenges in its degree-5 extension (~2^320) | Fast 64-bit arithmetic; the extension keeps the DEEP and batching rounds far from binding |
+| Merkle commitments | Keccak-f[1600] sponge, SHAKE256's rate and capacity, 384-bit digests | Non-algebraic. 192-bit collision resistance classically, 128 under BHT |
+| Fiat–Shamir | SHAKE256, tag `BQPCoin/stark/transcript`, 64-byte squeezes | The transcript starts from `BQPCoin/stark/v1`, the statement and its context (for a claim: snapshot output and destination), all length-prefixed. A proof made for one context fails for any other |
+| Zero knowledge | Hiding FRI PCS (randomised trace and quotient, 5 random codewords) and salted Merkle leaves (256-bit salts) | Seeded from the OS for every proof. A non-hiding PCS is a compile error |
+| FRI | rate 1/16, 29 queries, 16 bits of query grinding, folding arity up to 8 | Smallest proof at moderate prover cost; see below |
+
+**Security.** A test runs Plonky3's estimator on each circuit, crediting the
+commitment hash only its post-quantum collision resistance (128 bits), and
+requires at least **128 bits of conjectured security**. The SHA-256
+circuit gets 128 conjectured and 73 proven (list-decoding) bits. The
+estimator's reference ([2025/2010]) recommends proven bounds for
+deployment. Reaching 128 proven bits needs roughly twice the queries, and
+that choice is deferred to the full claim circuit, whose size it scales
+with.
+
+**Zero knowledge, status (open problem 2).** Plonky3 has a hiding mode, and
+the configuration can't be built without it. Each proof draws fresh
+randomness, and a test checks that proving the same witness twice gives
+different proofs. Hiding FRI itself has not been independently reviewed.
+That review remains a prerequisite before any real seed is used.
+
+**The SHA-256 gadget** (`src/stark/sha256.rs`) proves "I know a message of
+`len` ≤ 55 bytes whose SHA-256 is `digest`". This is one block, enough for
+the 33-byte compressed public key inside HASH160.
+* The trace has 128 rows, one per round, and 322 columns:
+  * state words as bits;
+  * the message-schedule window as words, with bit decompositions only
+    where σ0, σ1 and range checks need them;
+  * carries for every addition mod 2^32.
+* Constraints have degree at most 3, before selectors.
+* The length is a parameter of the AIR. It fixes the padding through
+  periodic columns, so a proof for one length fails for any other.
+* Tests check the following:
+  * the reference implementation against `sha2`, at every length;
+  * that honest traces satisfy every constraint;
+  * that edits to the message, padding, bits, carries, state, schedule and
+    range break at least one constraint;
+  * that proofs bind digest, length and context;
+  * that tampered proof bytes are rejected.
+
+| SHA-256 preimage proof (release build) | |
+|---|---|
+| Proof size | ~200 KB |
+| Prove | ~110 ms |
+| Verify | ~3 ms |
+
+**Next gadgets,** in order:
+1. RIPEMD-160, giving HASH160 of a known public key.
+2. secp256k1 scalar multiplication (non-native 256-bit arithmetic): the
+   unexposed-output claim.
+3. Consensus: a snapshot commitment, claim transactions and a set of
+   claimed outputs.
+4. HMAC-SHA512 for hardened BIP-32 steps: the exposed-HD claim.
+
+[2025/2010]: https://eprint.iacr.org/2025/2010
 
 ## 7. Parameters, v0.1
 
@@ -701,7 +763,7 @@ hash.
 | L1 signatures | SLH-DSA-SHAKE-256s / 192s (128s pending decision) | 64 / 48 B pk | 29,792 / 16,224 B | Hash only | built |
 | Hashes and commitments | SHAKE256-512, domain-separated | — | 64 B | Hash only | built |
 | PoW | SeqMem-SHAKE, M = R = 2^17 | 8 MiB scratchpad | 64 B digest | Hash only | built |
-| BTC claims | ZK FRI-STARK, non-algebraic hash | BIP-39 seed or *k* | tens to ~100 KB (to be measured) | Hash only | planned |
+| BTC claims | ZK FRI-STARK (Plonky3, hiding FRI), Keccak-f / SHAKE256 | BIP-39 seed or *k* | ~200 KB for the SHA-256 gadget alone; full circuit to be measured | Hash only | proof system built; claim circuit in progress |
 | P2P ephemeral KEM | FrodoKEM-976-SHAKE ⊕ HQC-192 | 20.1 KB | 24.8 KB | Plain LWE ∨ QC syndrome decoding | built |
 | P2P identity | SLH-DSA-SHAKE-192s | 48 B | 16,224 B per handshake | Hash only | built |
 | P2P records | ChaCha20-Poly1305 | 2 × 32 B keys | +16 B per record | Symmetric | built |
@@ -709,8 +771,9 @@ hash.
 ## 8. Open problems
 
 1. **Exposed raw keys** have no cryptographic claim path (§6).
-2. **Zero-knowledge in available STARK provers:** witness blinding must be
-   verified (§6).
+2. **Zero knowledge of the claim prover:** Plonky3's hiding FRI is used and
+   enforced, but it has not been independently reviewed (§6). Proven, rather
+   than conjectured, 128-bit soundness is also still to be chosen.
 3. **Signature aggregation** for throughput (§3).
 4. **Constant-time FO transforms** for the KEMs with decryption failures (§5).
 5. **Concrete quantum resource estimates** for reversible Keccak and QRAM,

@@ -19,6 +19,7 @@ pub mod miner;
 pub mod net;
 pub mod params;
 pub mod pow;
+pub mod stark;
 pub mod store;
 pub mod tx;
 pub mod wallet;
