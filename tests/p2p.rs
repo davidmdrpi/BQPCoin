@@ -1010,3 +1010,64 @@ fn repeated_announcement_is_verified_and_requested_once() {
     send_and_collect(&mut s, &mut est, vec![Message::Block(block)], 2);
     assert!(a.with_state(|st| st.chain.contains(&h)));
 }
+
+/// The reviewer's scenario, scaled down through `download_window`: our
+/// branch has 4 blocks after the fork, the peer's has 5 at the same
+/// difficulty, served in pages of 2, 2 and 1. The first two pages only tie
+/// our work and are buffered; the fifth header overtakes it, one block
+/// beyond the window. The node must not drop the peer: it schedules the
+/// whole verified branch, fetches through the window, then the backlog,
+/// and reorganises.
+#[test]
+fn heavier_fork_longer_than_download_window_drains() {
+    let a = node_with("a-window", |c| c.download_window = 4);
+    let other = node("other-window");
+    mine(&a, 4, identity("ra-window").address());
+    mine(&other, 5, identity("rb-window").address());
+    let blocks: Vec<Block> =
+        other.with_state(|s| (1..=5).map(|h| s.chain.block_at(h).unwrap()).collect());
+    let headers: Vec<BlockHeader> = blocks.iter().map(|b| b.header.clone()).collect();
+    let by_hash: std::collections::HashMap<Hash512, Block> =
+        blocks.iter().map(|b| (b.hash(), b.clone())).collect();
+
+    let (mut s, mut est) = raw_client(&a, "window-feeder");
+    let pages = vec![
+        Message::Headers(headers[0..2].to_vec()),
+        Message::Headers(headers[2..4].to_vec()),
+        Message::Headers(headers[4..5].to_vec()),
+    ];
+    let mut requested = send_and_collect(&mut s, &mut est, pages, 1);
+    let mut max_batch = 0;
+    let mut nonce = 2;
+    // Serve every requested body until the node has nothing outstanding.
+    loop {
+        let wanted: Vec<Hash512> = requested
+            .iter()
+            .filter_map(|m| match m {
+                Message::GetBlocks(hs) => Some(hs.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        if wanted.is_empty() {
+            break;
+        }
+        max_batch = max_batch.max(wanted.len());
+        let bodies = wanted
+            .iter()
+            .map(|h| Message::Block(by_hash[h].clone()))
+            .collect();
+        requested = send_and_collect(&mut s, &mut est, bodies, nonce);
+        nonce += 1;
+    }
+    assert!(
+        max_batch <= 4,
+        "never more than the window outstanding ({max_batch})"
+    );
+    assert_eq!(
+        a.tip(),
+        (5, headers[4].hash()),
+        "reorganised onto the heavier fork"
+    );
+    assert_eq!(a.peers().len(), 1, "peer kept");
+}

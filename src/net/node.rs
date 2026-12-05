@@ -88,10 +88,10 @@ pub fn load_or_create_identity(dir: &Path, params: &Params) -> io::Result<KeyPai
 /// many headers is abandoned.
 pub const MAX_PENDING_HEADERS: usize = 10_000;
 
-/// Most block bodies queued or in flight per peer. Header-first sync
-/// schedules at most one page at a time, so only a peer pushing
-/// unrequested announcements can reach this; it is disconnected.
-const MAX_SCHEDULED_BLOCKS: usize = 2 * MAX_HEADERS;
+/// Default for [`NodeConfig::download_window`]: block hashes queued or in
+/// flight per peer. Further verified headers wait in a backlog and are moved
+/// into the window as bodies arrive (requests go out 16 at a time).
+pub const DOWNLOAD_WINDOW: usize = 1024;
 
 /// Outbound queue depth per peer. A peer that can't keep up is dropped.
 const SEND_QUEUE: usize = 1024;
@@ -136,6 +136,9 @@ pub struct NodeConfig {
     pub outbound_netgroup_diversity: bool,
     /// Lower-work headers buffered per peer before giving up on its branch.
     pub max_pending_headers: usize,
+    /// Block hashes queued or in flight per peer; the rest of a verified
+    /// branch waits in a backlog until the window has room.
+    pub download_window: usize,
 }
 
 impl NodeConfig {
@@ -159,6 +162,7 @@ impl NodeConfig {
             accept_private_addrs: local,
             outbound_netgroup_diversity: !local,
             max_pending_headers: MAX_PENDING_HEADERS,
+            download_window: DOWNLOAD_WINDOW,
         }
     }
 }
@@ -443,6 +447,8 @@ struct SyncState {
     /// new nor re-verified when announced again, and later pages may extend
     /// it before its body arrives.
     scheduled: HashMap<Hash512, Scheduled>,
+    /// Verified, scheduled hashes not yet in the download window, in order.
+    backlog: VecDeque<Hash512>,
 }
 
 struct Scheduled {
@@ -476,27 +482,44 @@ impl PeerCtx {
     /// Request the next batch of queued blocks, or the next round of
     /// headers once the queue has drained.
     fn pump(&mut self) {
-        if !self.sync.in_flight.is_empty() {
-            return;
-        }
-        let mut want = vec![];
-        {
-            let st = self.shared.lock();
-            while want.len() < MAX_BLOCK_REQUEST {
-                let Some(h) = self.sync.queue.pop_front() else {
+        let window = self.shared.config.download_window.max(1);
+        loop {
+            // Refill the download window from the backlog.
+            while self.sync.queue.len() + self.sync.in_flight.len() < window {
+                let Some(h) = self.sync.backlog.pop_front() else {
                     break;
                 };
-                if st.chain.contains(&h) {
-                    self.sync.scheduled.remove(&h); // arrived via another peer
-                } else {
-                    want.push(h);
+                self.sync.queue.push_back(h);
+            }
+            if !self.sync.in_flight.is_empty() {
+                return;
+            }
+            let mut want = vec![];
+            {
+                let st = self.shared.lock();
+                while want.len() < MAX_BLOCK_REQUEST {
+                    let Some(h) = self.sync.queue.pop_front() else {
+                        break;
+                    };
+                    if st.chain.contains(&h) {
+                        self.sync.scheduled.remove(&h); // arrived via another peer
+                    } else {
+                        want.push(h);
+                    }
                 }
             }
+            if !want.is_empty() {
+                self.sync.in_flight.extend(want.iter().copied());
+                self.send(Message::GetBlocks(want));
+                return;
+            }
+            // Nothing to fetch in the window (all already stored): continue
+            // with the backlog, if any.
+            if self.sync.queue.is_empty() && self.sync.backlog.is_empty() {
+                break;
+            }
         }
-        if !want.is_empty() {
-            self.sync.in_flight.extend(want.iter().copied());
-            self.send(Message::GetBlocks(want));
-        } else if self.sync.more_headers {
+        if self.sync.more_headers {
             self.sync.more_headers = false;
             let mut locator: Vec<Hash512> = self.sync.continue_from.into_iter().collect();
             locator.extend(self.shared.lock().chain.locator());
@@ -805,9 +828,15 @@ impl PeerCtx {
         let new_len = new.len();
         let mut run = std::mem::take(&mut self.sync.pending);
         run.extend(new);
-        if self.sync.scheduled.len() + run.len() > MAX_SCHEDULED_BLOCKS {
+        // Memory cap on verified-but-unfetched headers. The largest run the
+        // work gate can hand us is `max_pending_headers` buffered headers
+        // plus one page, so an honest heavier fork always fits; one more
+        // page of slack covers new-tip announcements during a long
+        // download. Only a peer pushing beyond that is dropped.
+        let cap = sh.config.max_pending_headers + 2 * MAX_HEADERS;
+        if self.sync.scheduled.len() + run.len() > cap {
             return Verdict::Disconnect(format!(
-                "{} block downloads outstanding",
+                "{} verified headers awaiting download",
                 self.sync.scheduled.len() + run.len()
             ));
         }
@@ -864,7 +893,7 @@ impl PeerCtx {
                     work: works[k],
                 },
             );
-            self.sync.queue.push_back(hash);
+            self.sync.backlog.push_back(hash);
         }
         self.sync.continue_from = Some(last);
         self.sync.more_headers = true;

@@ -188,8 +188,21 @@ addresses those directly. AI-driven cryptanalysis is a threat to
     are queued or in flight. Re-announcing one of them is neither new nor
     re-verified, and pages that extend one are checked against it instead
     of triggering a re-fetch. PoW is skipped for headers already verified,
-    including by another peer's sync. At most 4,000 downloads may be
-    outstanding per peer, and a peer exceeding that is disconnected.
+    including by another peer's sync.
+  * **Bounded download window.** A branch that passes the work gate is
+    verified and scheduled in full, however long it is, so an honest
+    heavier fork is never dropped. Its bodies are then fetched through a
+    window of `download_window` hashes queued or in flight (default 1,024;
+    requests go out 16 at a time), and the rest wait in a backlog that
+    refills the window as bodies arrive.
+    Verified-but-unfetched headers are capped per peer, sized from the gate
+    itself: `max_pending_headers` plus one page (the largest run the gate
+    can release), plus one page of slack for new-tip announcements during a
+    long download. That is about 14,000 headers, roughly 2.8 MiB. Only a
+    peer pushing beyond that is disconnected.
+    An earlier version capped scheduling at a fixed 4,000. A heavier fork
+    that only overtook our chain after more than 4,000 buffered headers was
+    then refused outright, and the peer dropped every time.
   * **Only requested blocks.** A block body is processed only if we asked
     this peer for it, which happens only after the header gate and PoW
     verification. An unsolicited body is ignored, so it can't bypass the
