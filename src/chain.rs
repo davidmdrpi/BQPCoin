@@ -15,7 +15,7 @@
 use crate::block::{Block, BlockHeader, Target, merkle_root, work_for_target};
 use crate::crypto::{Address, PublicKey};
 use crate::hash::{Hash512, tagged_hash};
-use crate::params::Params;
+use crate::params::{Params, ParamsError};
 use crate::pow;
 use crate::store::{
     Batch, ClosedStore, DiskStore, FORMAT_VERSION, IndexEntry, META_CHAIN_ID, META_CONSENSUS,
@@ -82,6 +82,36 @@ impl fmt::Display for ChainError {
 
 impl std::error::Error for ChainError {}
 
+/// Why a chain could not be constructed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenError {
+    InvalidParams(ParamsError),
+    Store(StoreError),
+}
+
+impl fmt::Display for OpenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            OpenError::InvalidParams(e) => e.fmt(f),
+            OpenError::Store(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for OpenError {}
+
+impl From<StoreError> for OpenError {
+    fn from(e: StoreError) -> Self {
+        OpenError::Store(e)
+    }
+}
+
+impl From<ParamsError> for OpenError {
+    fn from(e: ParamsError) -> Self {
+        OpenError::InvalidParams(e)
+    }
+}
+
 impl From<StoreError> for ChainError {
     fn from(e: StoreError) -> Self {
         ChainError::Storage(e.0)
@@ -140,18 +170,30 @@ pub struct Chain {
 
 impl Chain {
     /// An in-memory chain (nothing persists).
+    ///
+    /// # Panics
+    /// If `params` fail [`Params::validate`]; use [`Chain::try_new`] to get
+    /// an error instead.
     pub fn new(params: Params) -> Self {
-        Self::with_store(params, Box::new(MemStore::default())).expect("memory store cannot fail")
+        Self::try_new(params).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// An in-memory chain, rejecting unsupported parameters.
+    pub fn try_new(params: Params) -> Result<Self, OpenError> {
+        Self::with_store(params, Box::new(MemStore::default()))
     }
 
     /// Open (or create) a chain database at `path`. An existing database
     /// is loaded as-is, without re-validation; it must belong to the same
     /// network.
-    pub fn open(params: Params, path: &Path) -> Result<Self, StoreError> {
+    pub fn open(params: Params, path: &Path) -> Result<Self, OpenError> {
+        params.validate()?;
         Self::with_store(params, Box::new(DiskStore::open(path)?))
     }
 
-    pub fn with_store(params: Params, mut store: Box<dyn Store>) -> Result<Self, StoreError> {
+    /// Construct a chain on any store. Parameters are validated first.
+    pub fn with_store(params: Params, mut store: Box<dyn Store>) -> Result<Self, OpenError> {
+        params.validate()?;
         let chain_id = params.chain_id();
         let snapshot = store.load(&chain_id)?;
         let mut chain = Chain {
@@ -182,7 +224,8 @@ impl Chain {
                 if snap.consensus != chain.params.consensus_digest() {
                     return Err(StoreError(
                         "database was created under different consensus parameters".into(),
-                    ));
+                    )
+                    .into());
                 }
                 chain.check_loaded(&ghash)?;
             }

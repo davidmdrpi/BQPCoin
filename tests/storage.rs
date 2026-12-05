@@ -219,7 +219,7 @@ fn database_is_bound_to_its_network() {
     let err = Chain::open(Params::mainnet(), &db.0)
         .err()
         .expect("must refuse");
-    assert!(err.0.contains("different network"), "{err}");
+    assert!(err.to_string().contains("different network"), "{err}");
 }
 
 #[test]
@@ -324,7 +324,7 @@ fn changed_consensus_parameters_are_refused() {
     let mut changed = Params::regtest();
     changed.coinbase_maturity += 1;
     let err = Chain::open(changed, &db.0).err().expect("must refuse");
-    assert!(err.0.contains("consensus parameters"), "{err}");
+    assert!(err.to_string().contains("consensus parameters"), "{err}");
     // P2P-only settings are not consensus rules.
     let mut p2p_only = Params::regtest();
     p2p_only.default_port += 1;
@@ -390,4 +390,25 @@ fn intra_block_spend_reorg_digest_survives_reopen() {
     fresh.submit_block(c1, None).unwrap();
     fresh.submit_block(c2, None).unwrap();
     assert_eq!(fresh.utxo_digest(), digest);
+}
+
+/// An unsupported retarget interval is a configuration error at
+/// construction, not a panic at the first retarget.
+#[test]
+fn unsupported_parameters_fail_at_construction() {
+    for interval in [1, 2] {
+        let mut p = Params::regtest();
+        p.retarget_interval = interval;
+        assert!(matches!(
+            Chain::try_new(p.clone()),
+            Err(bqpcoin::chain::OpenError::InvalidParams(_))
+        ));
+        let db = TempDb::new("badparams");
+        let err = Chain::open(p, &db.0).err().expect("must refuse");
+        assert!(err.to_string().contains("retarget_interval"), "{err}");
+        assert!(
+            !db.0.exists(),
+            "nothing is written for an invalid configuration"
+        );
+    }
 }

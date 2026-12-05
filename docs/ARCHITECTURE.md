@@ -314,6 +314,107 @@ table load, reproducible in release builds only.
 also runs the test suite in release mode. This should be reported upstream
 and removed once a fixed toolchain is confirmed.
 
+## 5b. Peer discovery **[built]**
+
+Implemented in `src/net/addrman.rs` (the address book) and
+`src/net/node.rs` (gossip and the connection manager).
+
+**Address entries carry node IDs, and every automatic dial pins one.**
+* A gossiped `Addr` entry *must* include the `bqp1…` ID of the SLH-DSA
+  identity expected there. An entry without one is a protocol violation.
+* The connection manager only dials book entries that have an ID, and pins
+  it in the handshake.
+* An operator-configured pin (`--seed ID@host:port`) overrides any learned
+  identity on **every** dial path (book, anchors, seeds and manual
+  `connect`). The pin is resolved once, in the common outbound handshake
+  path, on the *canonical* endpoint. An IPv4-mapped IPv6 address is the
+  same endpoint as its IPv4 form, and is dialled as IPv4.
+* A manual dial that requests a different identity than the configured pin
+  is refused (`PinConflict`). Conflicting pins for one endpoint, in any
+  address form, are a startup configuration error.
+* The address book, peer addresses and the ban list all key on canonical
+  endpoints, so the mapped form can't dodge a ban or create a duplicate
+  entry.
+* An entry's ID is set by the first claim and never changed by later
+  gossip. Once a handshake proves it, the entry is *verified*. Verification
+  is tracked independently of table membership, so it survives an entry
+  sitting in the new table.
+
+Gossip can therefore point a node *at* an attacker's address, but cannot
+make an honest or operator-pinned endpoint lead to the attacker, or
+re-point an address at an identity that will never answer there.
+
+**Gossip.**
+* Protocol version 2. The handshake rejects a version mismatch before any
+  message is exchanged, so old and new nodes part ways without decode
+  errors, and without bans.
+* `Version` carries the sender's listening port. The receiver pairs it with
+  the IP address it actually sees, so nodes never self-report their IP.
+* Outbound connections send `GetAddr`. It is answered **once per
+  connection** with a random sample of about a quarter of the book (at
+  most 1,000), so a peer can't enumerate it.
+* An inbound peer's listening address is a self-announcement and is relayed
+  to two random peers. `Addr` batches of at most 10 fresh, newly learned
+  entries are relayed the same way.
+* Each peer has an address **token bucket** (a burst of 1,000, then 0.1 per
+  second). Entries beyond it are dropped unprocessed. Flooding addresses is
+  not bannable, but it achieves nothing.
+
+**Address book (eclipse resistance).** Modelled on Bitcoin Core's
+`addrman`:
+* Two tables. **New** holds addresses only heard about (64 buckets × 16).
+  **Tried** holds addresses with a verified handshake (32 buckets × 16).
+* Bucket placement uses a keyed hash with a secret per-node key, so an
+  attacker can't predict where its entries land.
+* One *source* network group reaches at most 16 of the 64 new buckets, and
+  one *address* group at most 4 tried buckets.
+* An occupied slot is only taken over from a "terrible" entry (stale for 30
+  days, or failing repeatedly). A test floods 50,000 addresses from one /16
+  and checks that no honest entry is evicted.
+* **A verified endpoint the book didn't know** (from a seed or a manual
+  connection) goes straight to the tried table if its tried slot is free,
+  even when its new-table slot is taken.
+* **Tried-slot collisions keep a healthy incumbent.** The newly verified
+  address stays, still verified, in the new table. Only a terrible
+  incumbent is replaced, and nothing healthy is ever dropped to make room.
+* **Source groups are persisted**, along with the secret key, so every
+  entry reloads into exactly the slot it held. A restart cannot move an
+  entry outside its source's bucket share, or create collisions.
+* Timestamps are validated before use: no more than 10 minutes in the
+  future, and within the 30-day horizon. All timestamp arithmetic
+  saturates, so a hostile value cannot overflow while the book's lock is
+  held.
+* Network groups are IPv4 /16 and IPv6 /32. Non-routable addresses are
+  rejected on public networks; regtest accepts them for local testing.
+
+**Connection manager.** Every 200 ms it tops up to `target_outbound`
+(default 8) outbound connections, with at most 2 dials in flight. Sources,
+in order:
+1. Anchors: the outbound peers at last shutdown, used once.
+2. The address book: tried or new with equal probability, skipping retry
+   backoff (doubling from 60 s).
+3. Seeds (`--seed`), retried every 60 s.
+
+It keeps **at most one outbound connection per network group** and never
+dials an address or identity it is already connected to, or itself.
+
+**Persistence** (in `--datadir`):
+* `peers.dat` (format v2) holds the book, including its secret key and each
+  entry's source group and verification flag, so bucketing is identical
+  after a restart. It is saved every 10 minutes and at shutdown.
+* `anchors.dat` holds the outbound peers at shutdown. A restarted node
+  reconnects to peers it trusted before, instead of to whatever it hears
+  first.
+
+Both are written atomically (a temporary file, then a rename).
+
+**Not yet:**
+* separate block-relay-only connections;
+* feeler connections that test new-table entries;
+* inbound eviction by peer diversity;
+* Tor and I2P addresses;
+* DNS seeds. Mainnet has no seed list, since it is not launched.
+
 ## 5a. Persistent storage **[built]**
 
 Implemented in `src/store.rs` (the `Store` trait, with `MemStore` and the
@@ -449,9 +550,8 @@ hash.
    to set M and R from data rather than illustration (§4).
 6. **PoW verification cost vs. memory-hardness:** a light-verification mode
    would allow GiB-scale scratchpads (§4).
-7. **Peer discovery and eclipse resistance.** There is no address gossip
-   yet: peers come from the command line. Needed: address relay, bucketed
-   peer tables, outbound diversity, and anchor connections.
+7. **Further eclipse resistance** (§5b): block-relay-only and feeler
+   connections, inbound eviction by diversity, and a mainnet seed list.
 8. **Storage scaling.** The UTXO set and block index are held fully in
    memory and loaded at start-up (§5a). At scale the UTXO set should move to
    an on-disk table with an in-memory cache. Block pruning is also not yet
