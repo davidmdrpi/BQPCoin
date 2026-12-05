@@ -201,6 +201,9 @@ struct Entry {
     /// membership: an entry can be verified yet sit in the new table (if
     /// its tried slot is held by a healthy incumbent).
     verified: bool,
+    /// A false ID claim on this (unverified) entry has already been
+    /// corrected once from a handshake. Not persisted.
+    corrected: bool,
 }
 
 impl Entry {
@@ -426,6 +429,7 @@ impl AddrBook {
             slot: 0,
             source_group: netgroup(&source),
             verified: false,
+            corrected: false,
         };
         self.place_new(e, now)
     }
@@ -474,6 +478,7 @@ impl AddrBook {
                 slot: 0,
                 source_group: netgroup(&addr.ip()),
                 verified: true,
+                corrected: false,
             };
             if tried_free(self) {
                 if let Some(occ) = self.tried_slots[tslot] {
@@ -523,25 +528,26 @@ impl AddrBook {
         self.entries.insert(addr, e);
     }
 
+    fn eligible(&self, tried: bool, now: u64, ex: &Exclusions) -> Vec<&Entry> {
+        self.entries
+            .values()
+            .filter(|e| {
+                e.tried == tried
+                    && e.pa.node_id.is_some()
+                    && !e.is_terrible(now)
+                    && !e.in_backoff(now)
+                    && !ex.addrs.contains(&e.pa.addr)
+                    && !ex.groups.contains(&netgroup(&e.pa.addr.ip()))
+                    && !e.pa.node_id.is_some_and(|id| ex.node_ids.contains(&id))
+            })
+            .collect()
+    }
+
     /// Pick an address to dial: tried and new tables with equal chance,
     /// skipping exclusions, entries without a node ID to pin, terrible
     /// entries and entries in retry backoff.
     pub fn select(&self, now: u64, ex: &Exclusions) -> Option<PeerAddr> {
-        let eligible = |tried: bool| -> Vec<&Entry> {
-            self.entries
-                .values()
-                .filter(|e| {
-                    e.tried == tried
-                        && e.pa.node_id.is_some()
-                        && !e.is_terrible(now)
-                        && !e.in_backoff(now)
-                        && !ex.addrs.contains(&e.pa.addr)
-                        && !ex.groups.contains(&netgroup(&e.pa.addr.ip()))
-                        && !e.pa.node_id.is_some_and(|id| ex.node_ids.contains(&id))
-                })
-                .collect()
-        };
-        let (tried, new) = (eligible(true), eligible(false));
+        let (tried, new) = (self.eligible(true, now, ex), self.eligible(false, now, ex));
         let pool = match (tried.is_empty(), new.is_empty()) {
             (true, true) => return None,
             (false, true) => tried,
@@ -555,6 +561,40 @@ impl AddrBook {
             }
         };
         Some(pool[(random_u64() % pool.len() as u64) as usize].pa.clone())
+    }
+
+    /// Pick an entry from the *new* table only (for feeler connections,
+    /// which test unverified addresses and promote the live ones).
+    pub fn select_new(&self, now: u64, ex: &Exclusions) -> Option<PeerAddr> {
+        let new = self.eligible(false, now, ex);
+        if new.is_empty() {
+            return None;
+        }
+        Some(new[(random_u64() % new.len() as u64) as usize].pa.clone())
+    }
+
+    /// A dial to `addr` reached a peer that authenticated as `observed`,
+    /// not the identity the entry claimed. For an *unverified* entry the
+    /// claim was only gossip, possibly a deliberately false one aimed at an
+    /// honest address. So replace it with the identity the handshake just
+    /// proved, and don't charge this attempt to the address. Done at most
+    /// once per entry (no dial loops), and never for verified entries,
+    /// whose identity a mismatch must not overturn. Returns whether the
+    /// entry changed.
+    pub fn correct_claim(&mut self, addr: &SocketAddr, observed: Address) -> bool {
+        let Some(e) = self.entries.get_mut(&canonical_endpoint(*addr)) else {
+            return false;
+        };
+        if e.verified || e.corrected || e.pa.node_id == Some(observed) {
+            return false;
+        }
+        e.pa.node_id = Some(observed);
+        e.corrected = true;
+        e.attempts = e.attempts.saturating_sub(1);
+        if e.attempts == 0 {
+            e.last_try = 0;
+        }
+        true
     }
 
     /// A random sample to share with a peer: about a quarter of the healthy
@@ -629,6 +669,7 @@ impl AddrBook {
                 slot: 0,
                 source_group,
                 verified,
+                corrected: false,
             };
             if !book.acceptable(&e.pa.addr)
                 || book.entries.contains_key(&e.pa.addr)
@@ -685,7 +726,8 @@ mod tests {
         let g = |s: &str| netgroup(&s.parse().unwrap());
         assert_eq!(g("8.8.4.4"), g("8.8.200.1"));
         assert_ne!(g("8.8.4.4"), g("8.9.4.4"));
-        assert_eq!(g("2001:4860:1::1"), g("2001:4860:ffff::2"));
+        assert_eq!(g("2001:4860:1::1"), g("2001:4860:ffff::2"), "IPv6 /32");
+        assert_ne!(g("2001:4860::1"), g("2001:4861::1"));
         assert_eq!(g("::ffff:8.8.4.4"), g("8.8.1.1"), "v4-mapped v6 is v4");
         for s in [
             "127.0.0.1",
@@ -985,6 +1027,58 @@ mod tests {
         assert_eq!(b.get(&plain).unwrap().node_id, Some(id(1)));
         b.mark_good(&mapped, id(1), NOW);
         assert!(b.is_verified(&plain) && b.is_tried(&plain));
+    }
+
+    /// A false gossip claim on an unverified entry is corrected once from the
+    /// handshake, without penalising the address; verified entries and
+    /// repeat corrections are left alone.
+    #[test]
+    fn false_claim_corrected_once_without_penalty() {
+        let src: IpAddr = "8.8.8.8".parse().unwrap();
+        let mut b = AddrBook::new(false);
+        let a: SocketAddr = "1.2.3.4:9333".parse().unwrap();
+        b.add(
+            PeerAddr {
+                addr: a,
+                node_id: Some(id(66)),
+                last_seen: NOW,
+            },
+            src,
+            NOW,
+        );
+        b.mark_attempt(&a, NOW); // the dial that hit the real identity
+        assert!(
+            b.select(NOW + 1, &Exclusions::default()).is_none(),
+            "in backoff"
+        );
+        assert!(b.correct_claim(&a, id(7)));
+        assert_eq!(b.get(&a).unwrap().node_id, Some(id(7)));
+        assert!(
+            b.select(NOW + 1, &Exclusions::default()).is_some(),
+            "attempt not charged"
+        );
+        assert!(!b.correct_claim(&a, id(8)), "only once");
+        let v: SocketAddr = "5.6.7.8:1".parse().unwrap();
+        b.mark_good(&v, id(1), NOW);
+        assert!(
+            !b.correct_claim(&v, id(2)),
+            "verified identity is never overturned"
+        );
+        assert_eq!(b.get(&v).unwrap().node_id, Some(id(1)));
+    }
+
+    #[test]
+    fn select_new_only_offers_new_table() {
+        let src: IpAddr = "8.8.8.8".parse().unwrap();
+        let mut b = AddrBook::new(false);
+        let t: SocketAddr = "1.2.3.4:1".parse().unwrap();
+        b.mark_good(&t, id(1), NOW);
+        assert!(b.select_new(NOW, &Exclusions::default()).is_none());
+        b.add(pa("5.6.7.8:1"), src, NOW);
+        assert_eq!(
+            b.select_new(NOW, &Exclusions::default()).unwrap().addr,
+            "5.6.7.8:1".parse().unwrap()
+        );
     }
 
     /// A terrible incumbent is replaced.

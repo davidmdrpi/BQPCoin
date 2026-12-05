@@ -30,6 +30,9 @@ pub enum Message {
         /// Port the sender accepts connections on (0: not listening). The
         /// receiver pairs it with the sender's IP address as it sees it.
         listen_port: u16,
+        /// The sender opened this as a block-relay-only connection: neither
+        /// side relays transactions or addresses on it.
+        block_relay_only: bool,
     },
     Ping(u64),
     Pong(u64),
@@ -111,12 +114,14 @@ impl Message {
                 best_hash,
                 user_agent,
                 listen_port,
+                block_relay_only,
             } => {
                 w.u8(tag::VERSION)
                     .u32(*best_height)
                     .raw(best_hash.as_bytes())
                     .bytes(user_agent.as_bytes())
-                    .raw(&listen_port.to_le_bytes());
+                    .raw(&listen_port.to_le_bytes())
+                    .u8(*block_relay_only as u8);
             }
             Message::Ping(n) => {
                 w.u8(tag::PING).u64(*n);
@@ -184,11 +189,17 @@ impl Message {
                 let user_agent =
                     String::from_utf8(ua).map_err(|_| DecodeError::Invalid("user agent"))?;
                 let listen_port = u16::from_le_bytes(r.array()?);
+                let block_relay_only = match r.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(DecodeError::Invalid("block-relay flag")),
+                };
                 Message::Version {
                     best_height,
                     best_hash,
                     user_agent,
                     listen_port,
+                    block_relay_only,
                 }
             }
             tag::PING => Message::Ping(r.u64()?),
@@ -253,6 +264,7 @@ mod tests {
                 best_hash: h,
                 user_agent: "t".into(),
                 listen_port: 9333,
+                block_relay_only: true,
             },
             Message::GetAddr,
             Message::Addr(vec![

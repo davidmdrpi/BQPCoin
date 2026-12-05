@@ -31,10 +31,13 @@ USAGE:
     the identity is learned on first use. With --datadir the chain and the
     node identity persist across restarts; without it everything is in memory.
 
-    Peer discovery keeps up to --max-outbound (default 8) outbound peers,
-    dialled from the address book with their identities pinned. --seed adds
-    bootstrap peers; --connect dials a peer immediately. With --datadir the
-    address book and last outbound peers also persist."
+    Peer discovery keeps up to --max-outbound (default 10) outbound peers:
+    8 full-relay and 2 block-relay-only (block-relay-only peers are at most
+    half of N). It also makes a short feeler connection every 2 minutes.
+    --max-outbound 0 disables all automatic connections, feelers included.
+    Peers are dialled from the address book with their identities pinned.
+    --seed adds bootstrap peers; --connect dials a peer immediately. With
+    --datadir the address book and last outbound peers also persist."
     );
     std::process::exit(2)
 }
@@ -308,7 +311,7 @@ fn run_node(args: &[String]) {
         })
         .collect();
     if let Some(n) = max_outbound {
-        cfg.target_outbound = n;
+        cfg.set_max_outbound(n);
     }
     let node = Node::start(cfg).expect("failed to start node");
     println!("network   {}", params.network);

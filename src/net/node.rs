@@ -88,6 +88,13 @@ pub fn load_or_create_identity(dir: &Path, params: &Params) -> io::Result<KeyPai
 /// many headers is abandoned.
 pub const MAX_PENDING_HEADERS: usize = 10_000;
 
+/// Default for [`NodeConfig::feeler_interval`].
+pub const FEELER_INTERVAL: Duration = Duration::from_secs(120);
+/// Inbound eviction protections (see [`select_eviction`]).
+const EVICT_PROTECT_NETGROUPS: usize = 4;
+const EVICT_PROTECT_BLOCK_RELAYERS: usize = 4;
+const EVICT_PROTECT_TX_RELAYERS: usize = 4;
+
 /// Default for [`NodeConfig::download_window`]: block hashes queued or in
 /// flight per peer. Further verified headers wait in a backlog and are moved
 /// into the window as bodies arrive (requests go out 16 at a time).
@@ -108,6 +115,8 @@ const ADDR_RELAY_FRESH_SECS: u64 = 10 * 60;
 /// …and only to this many random peers.
 const ADDR_RELAY_FANOUT: usize = 2;
 const MAX_CONCURRENT_DIALS: usize = 2;
+/// Default block-relay-only outbound connections (on top of full-relay).
+pub const DEFAULT_BLOCK_RELAY: usize = 2;
 const MAX_ANCHORS: usize = 2;
 const PEERS_SAVE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const SEED_RETRY: Duration = Duration::from_secs(60);
@@ -139,6 +148,13 @@ pub struct NodeConfig {
     /// Block hashes queued or in flight per peer; the rest of a verified
     /// branch waits in a backlog until the window has room.
     pub download_window: usize,
+    /// Outbound block-relay-only connections, in addition to
+    /// `target_outbound`. They carry blocks only (no transaction or address
+    /// relay), which makes them hard to discover from gossip.
+    pub target_block_relay: usize,
+    /// How often to make a feeler connection, which tests a random
+    /// unverified address and then disconnects. `None` disables feelers.
+    pub feeler_interval: Option<Duration>,
 }
 
 impl NodeConfig {
@@ -163,6 +179,21 @@ impl NodeConfig {
             outbound_netgroup_diversity: !local,
             max_pending_headers: MAX_PENDING_HEADERS,
             download_window: DOWNLOAD_WINDOW,
+            target_block_relay: DEFAULT_BLOCK_RELAY,
+            feeler_interval: Some(FEELER_INTERVAL),
+        }
+    }
+
+    /// Cap every connection the node opens by itself at `n` (the operator's
+    /// `--max-outbound`). The persistent slots are split between
+    /// full-relay and block-relay-only: up to [`DEFAULT_BLOCK_RELAY`]
+    /// block-relay-only, but never more than half. `0` disables automatic
+    /// connections entirely, feelers included. Manual `connect` still works.
+    pub fn set_max_outbound(&mut self, n: usize) {
+        self.target_block_relay = DEFAULT_BLOCK_RELAY.min(n / 2);
+        self.target_outbound = n - self.target_block_relay;
+        if n == 0 {
+            self.feeler_interval = None;
         }
     }
 }
@@ -182,6 +213,8 @@ pub enum NodeError {
     },
     TooManyPeers,
     ShuttingDown,
+    /// The peer broke the message protocol before it was registered.
+    Protocol(String),
 }
 
 impl std::fmt::Display for NodeError {
@@ -206,12 +239,109 @@ pub struct PeerInfo {
     pub inbound: bool,
     /// Where the peer accepts connections, once its `Version` arrives.
     pub listen_addr: Option<SocketAddr>,
+    /// A block-relay-only connection: no transaction or address relay in
+    /// either direction. Fixed when the peer is registered, by whoever
+    /// opened the link: our dial for outbound, the peer's first `Version`
+    /// for inbound. It decides which outbound slot a connection fills.
+    pub block_relay_only: bool,
 }
 
 struct PeerHandle {
     info: PeerInfo,
     tx: SyncSender<Message>,
     stream: TcpStream,
+    /// For inbound eviction: when the peer connected, and when it last
+    /// gave us a new tip block or a new mempool transaction.
+    connected_at: Instant,
+    last_block: Option<Instant>,
+    last_tx: Option<Instant>,
+    /// Whether we send transaction and address gossip to this peer: never
+    /// on a block-relay-only link, and to an outbound peer only once its
+    /// first `Version` has asked for it (until then its preference is
+    /// unknown). Separate from `info.block_relay_only`, so a peer's
+    /// preference never changes our slot accounting.
+    relay_gossip: bool,
+}
+
+/// What inbound eviction knows about each inbound peer.
+#[derive(Clone, Debug)]
+pub(crate) struct EvictionCandidate {
+    pub id: u64,
+    pub connected_at: Instant,
+    pub netgroup: Vec<u8>,
+    pub last_block: Option<Instant>,
+    pub last_tx: Option<Instant>,
+}
+
+/// Choose an inbound peer to evict so that a newcomer can be admitted,
+/// in the manner of Bitcoin Core: protect peers that are hard for an
+/// attacker to imitate, then evict from the most crowded network group.
+///
+/// Protected, in order, removing each from consideration:
+/// 1. one peer (the longest-connected) from each of up to
+///    `EVICT_PROTECT_NETGROUPS` network groups, picked by a keyed hash an
+///    attacker can't predict;
+/// 2. the `EVICT_PROTECT_BLOCK_RELAYERS` peers that most recently gave us
+///    a new tip block;
+/// 3. the `EVICT_PROTECT_TX_RELAYERS` peers that most recently gave us a
+///    new transaction;
+/// 4. the longest-connected half of whoever remains.
+///
+/// From the rest, the network group with the most peers (ties: the one
+/// with the most recent connection) loses its most recently connected
+/// peer. `None` if everyone is protected.
+pub(crate) fn select_eviction(mut c: Vec<EvictionCandidate>, key: &[u8; 32]) -> Option<u64> {
+    use std::collections::BTreeMap;
+    // 1. Network-group diversity.
+    let mut groups: Vec<Vec<u8>> = c.iter().map(|p| p.netgroup.clone()).collect();
+    groups.sort();
+    groups.dedup();
+    groups.sort_by_key(|g| crate::hash::tagged_hash("BQPCOIN/evict-netgroup/v1", &[key, g]));
+    for g in groups.into_iter().take(EVICT_PROTECT_NETGROUPS) {
+        if let Some(i) = c
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.netgroup == g)
+            .min_by_key(|(_, p)| p.connected_at)
+            .map(|(i, _)| i)
+        {
+            c.remove(i);
+        }
+    }
+    // 2 and 3. Recent block and transaction relayers.
+    for (field, n) in [
+        (0u8, EVICT_PROTECT_BLOCK_RELAYERS),
+        (1u8, EVICT_PROTECT_TX_RELAYERS),
+    ] {
+        let at = |p: &EvictionCandidate| if field == 0 { p.last_block } else { p.last_tx };
+        let mut relayers: Vec<(Instant, u64)> =
+            c.iter().filter_map(|p| at(p).map(|t| (t, p.id))).collect();
+        relayers.sort_by_key(|r| std::cmp::Reverse(r.0));
+        let keep: HashSet<u64> = relayers.into_iter().take(n).map(|(_, id)| id).collect();
+        c.retain(|p| !keep.contains(&p.id));
+    }
+    // 4. Longest-connected half.
+    c.sort_by_key(|p| p.connected_at);
+    let half = c.len() / 2;
+    c.drain(..half);
+    // Evict from the most crowded group.
+    let mut by_group: BTreeMap<Vec<u8>, Vec<&EvictionCandidate>> = BTreeMap::new();
+    for p in &c {
+        by_group.entry(p.netgroup.clone()).or_default().push(p);
+    }
+    by_group
+        .values()
+        .max_by_key(|members| (members.len(), members.iter().map(|p| p.connected_at).max()))
+        .and_then(|members| members.iter().max_by_key(|p| p.connected_at).map(|p| p.id))
+}
+
+/// Kind of outbound connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConnKind {
+    FullRelay,
+    BlockRelay,
+    /// Short-lived: verify the address, then disconnect.
+    Feeler,
 }
 
 pub struct State {
@@ -233,7 +363,10 @@ struct Shared {
     pow_headers: AtomicU64,
     addrs: Mutex<AddrBook>,
     /// Outbound dials in progress.
-    dialing: Mutex<HashSet<SocketAddr>>,
+    dialing: Mutex<HashMap<SocketAddr, ConnKind>>,
+    /// Secret key for inbound-eviction netgroup ordering (unpredictable to
+    /// attackers).
+    eviction_key: [u8; 32],
     /// Anchors from the last run, tried before the address book.
     anchors: Mutex<Vec<PeerAddr>>,
     seed_tries: Mutex<HashMap<SocketAddr, Instant>>,
@@ -357,13 +490,36 @@ impl Shared {
         }
     }
 
-    fn version_message(&self) -> Message {
+    fn version_message(&self, block_relay_only: bool) -> Message {
         let st = self.lock();
         Message::Version {
             best_height: st.chain.height(),
             best_hash: st.chain.tip(),
             user_agent: self.config.user_agent.clone(),
             listen_port: self.local_addr.map_or(0, |a| a.port()),
+            block_relay_only,
+        }
+    }
+
+    /// Like `broadcast`, but skipping block-relay-only peers: for
+    /// transaction announcements.
+    fn broadcast_tx(&self, msg: &Message, except: Option<u64>) {
+        let ids: Vec<u64> = self
+            .peers
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|p| p.relay_gossip && Some(p.info.id) != except)
+            .map(|p| p.info.id)
+            .collect();
+        for id in ids {
+            self.send(id, msg.clone());
+        }
+    }
+
+    fn touch_peer(&self, id: u64, f: impl FnOnce(&mut PeerHandle)) {
+        if let Some(p) = self.peers.lock().unwrap().get_mut(&id) {
+            f(p);
         }
     }
 
@@ -373,9 +529,9 @@ impl Shared {
             .peers
             .lock()
             .unwrap()
-            .keys()
-            .copied()
-            .filter(|i| *i != except)
+            .values()
+            .filter(|p| p.relay_gossip && p.info.id != except)
+            .map(|p| p.info.id)
             .collect();
         for i in 0..ids.len().min(n) {
             let j = i + (random_u64() % (ids.len() - i) as u64) as usize;
@@ -390,16 +546,23 @@ impl Shared {
             return;
         };
         let book = self.addrs.lock().unwrap().encode();
-        let anchors: Vec<PeerAddr> = self
+        // Anchors: our outbound peers, block-relay-only ones first (as in
+        // Bitcoin Core: they are the hardest for an attacker to observe).
+        let mut outbound: Vec<PeerInfo> = self
             .peers
             .lock()
             .unwrap()
             .values()
             .filter(|p| !p.info.inbound)
+            .map(|p| p.info.clone())
+            .collect();
+        outbound.sort_by_key(|p| !p.block_relay_only);
+        let anchors: Vec<PeerAddr> = outbound
+            .iter()
             .take(MAX_ANCHORS)
             .map(|p| PeerAddr {
-                addr: p.info.addr,
-                node_id: Some(p.info.identity),
+                addr: p.addr,
+                node_id: Some(p.identity),
                 last_seen: now_secs(),
             })
             .collect();
@@ -472,6 +635,8 @@ struct PeerCtx {
     addr_tokens: f64,
     addr_refill: Instant,
     getaddr_answered: bool,
+    /// The peer's `Version` has been processed (it must come first, once).
+    got_version: bool,
 }
 
 impl PeerCtx {
@@ -530,13 +695,30 @@ impl PeerCtx {
 
     fn handle(&mut self, msg: Message) -> Verdict {
         let sh = self.shared.clone();
+        if !self.got_version && !matches!(msg, Message::Version { .. }) {
+            return Verdict::Disconnect("first message was not Version".into());
+        }
         match msg {
             Message::Version {
                 best_height,
                 user_agent,
                 listen_port,
+                block_relay_only,
                 ..
             } => {
+                if self.got_version {
+                    // The link's terms are set once; a repeat changes nothing.
+                    log!(sh, "peer {} repeated Version; ignored", self.info.id);
+                    return Verdict::Ok;
+                }
+                self.got_version = true;
+                // An inbound peer's declaration was applied when it was
+                // registered. An outbound link's type is ours (the slot we
+                // dialled it for); gossip on a full-relay one starts only
+                // now, and only if the responder didn't ask for none.
+                if !self.info.inbound && !self.info.block_relay_only && !block_relay_only {
+                    sh.touch_peer(self.info.id, |p| p.relay_gossip = true);
+                }
                 log!(
                     sh,
                     "peer {} is {user_agent:?} at height {best_height}",
@@ -546,6 +728,13 @@ impl PeerCtx {
                 self.send(m);
                 self.on_version_listen(listen_port);
             }
+            // No transaction or address relay on block-relay-only links.
+            Message::GetAddr
+            | Message::Addr(_)
+            | Message::InvTx(_)
+            | Message::GetTxs(_)
+            | Message::Tx(_)
+                if self.info.block_relay_only => {}
             Message::GetAddr => {
                 // Once per connection, so a peer can't map our whole book.
                 if !self.getaddr_answered {
@@ -631,7 +820,8 @@ impl PeerCtx {
                             &txid.to_hex()[..12],
                             self.info.id
                         );
-                        sh.broadcast(&Message::InvTx(vec![txid]), Some(self.info.id));
+                        sh.touch_peer(self.info.id, |p| p.last_tx = Some(Instant::now()));
+                        sh.broadcast_tx(&Message::InvTx(vec![txid]), Some(self.info.id));
                     }
                     // A forged signature can't be explained by a race or a
                     // reorg: the peer relayed something it never checked.
@@ -650,6 +840,11 @@ impl PeerCtx {
     /// is a self-announcement: record it and relay it to a couple of peers.
     fn on_version_listen(&mut self, listen_port: u16) {
         let sh = self.shared.clone();
+        if self.info.block_relay_only {
+            // Not recorded, relayed or queried: a block-relay-only link
+            // stays out of address gossip entirely.
+            return;
+        }
         if listen_port != 0 {
             let la = SocketAddr::new(self.info.addr.ip(), listen_port);
             self.info.listen_addr = Some(la);
@@ -942,6 +1137,7 @@ impl PeerCtx {
                     &hash.to_hex()[..12],
                     self.info.id
                 );
+                sh.touch_peer(self.info.id, |p| p.last_block = Some(Instant::now()));
                 sh.broadcast(&Message::Headers(vec![header]), Some(self.info.id));
                 Verdict::Ok
             }
@@ -982,11 +1178,18 @@ fn writer_loop(
 }
 
 /// Register an established connection and run its reader loop.
+///
+/// An inbound peer is only registered once its first message, a `Version`,
+/// has arrived (`version`): that declares the link's relay mode, so it is
+/// known before any gossip is sent, and only a peer that wants a lasting
+/// connection can claim an inbound slot (and evict for one).
 fn run_peer(
     shared: Arc<Shared>,
     stream: TcpStream,
     est: Established,
     inbound: bool,
+    block_relay_only: bool,
+    version: Option<Message>,
 ) -> Result<PeerInfo, NodeError> {
     let addr = canonical_endpoint(stream.peer_addr()?);
     let identity = est.peer_address();
@@ -997,8 +1200,12 @@ fn run_peer(
         identity,
         inbound,
         listen_addr: None,
+        block_relay_only,
     };
     let (tx, rx) = sync_channel(SEND_QUEUE);
+    // Our Version is queued before the peer is visible to any broadcast, so
+    // it is always the first message on the link.
+    let _ = tx.try_send(shared.version_message(block_relay_only && !inbound));
     {
         let mut peers = shared.peers.lock().unwrap();
         if shared.shutdown.load(Ordering::Relaxed) {
@@ -1008,12 +1215,49 @@ fn run_peer(
             let _ = stream.shutdown(Shutdown::Both);
             return Err(NodeError::AlreadyConnected(identity));
         }
+        if inbound {
+            let inbound_now = peers.values().filter(|p| p.info.inbound).count();
+            if inbound_now >= shared.config.max_inbound {
+                // Full: this newcomer has completed a handshake (paid for
+                // the puzzle and a signature), so it may displace an
+                // unprotected inbound peer, chosen for diversity.
+                let cands: Vec<EvictionCandidate> = peers
+                    .values()
+                    .filter(|p| p.info.inbound)
+                    .map(|p| EvictionCandidate {
+                        id: p.info.id,
+                        connected_at: p.connected_at,
+                        netgroup: netgroup(&p.info.addr.ip()),
+                        last_block: p.last_block,
+                        last_tx: p.last_tx,
+                    })
+                    .collect();
+                match select_eviction(cands, &shared.eviction_key) {
+                    Some(victim) => {
+                        if let Some(v) = peers.remove(&victim) {
+                            let _ = v.stream.shutdown(Shutdown::Both);
+                            log!(shared, "evicted inbound peer {victim} to admit {addr}");
+                        }
+                    }
+                    None => {
+                        let _ = stream.shutdown(Shutdown::Both);
+                        return Err(NodeError::TooManyPeers);
+                    }
+                }
+            }
+        }
         peers.insert(
             id,
             PeerHandle {
                 info: info.clone(),
                 tx,
                 stream: stream.try_clone()?,
+                connected_at: Instant::now(),
+                last_block: None,
+                last_tx: None,
+                // Inbound: the peer's Version is already known. Outbound:
+                // off until the responder's Version allows it.
+                relay_gossip: inbound && !block_relay_only,
             },
         );
     }
@@ -1028,7 +1272,6 @@ fn run_peer(
     let wstream = stream.try_clone()?;
     let sh = shared.clone();
     thread::spawn(move || writer_loop(sh, id, wstream, send, rx));
-    shared.send(id, shared.version_message());
 
     let sh = shared.clone();
     let info2 = info.clone();
@@ -1042,20 +1285,26 @@ fn run_peer(
             addr_tokens: ADDR_BURST,
             addr_refill: Instant::now(),
             getaddr_answered: false,
+            got_version: false,
         };
+        let mut first = version;
         loop {
-            let rec = match recv.read_record(&mut rstream) {
-                Ok(r) => r,
-                Err(e) => {
-                    log!(sh, "peer {} closed: {e}", info2.id);
-                    break;
-                }
-            };
-            let msg = match Message::decode(&rec) {
-                Ok(m) => m,
-                Err(e) => {
-                    sh.ban(&info2, &format!("undecodable message: {e}"));
-                    break;
+            let msg = if let Some(m) = first.take() {
+                m
+            } else {
+                let rec = match recv.read_record(&mut rstream) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        log!(sh, "peer {} closed: {e}", info2.id);
+                        break;
+                    }
+                };
+                match Message::decode(&rec) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        sh.ban(&info2, &format!("undecodable message: {e}"));
+                        break;
+                    }
                 }
             };
             match ctx.handle(msg) {
@@ -1079,15 +1328,11 @@ fn accept_loop(shared: Arc<Shared>, listener: TcpListener) {
     while !shared.shutdown.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, addr)) => {
-                let inbound = shared
-                    .peers
-                    .lock()
-                    .unwrap()
-                    .values()
-                    .filter(|p| p.info.inbound)
-                    .count();
+                // A full node still accepts handshakes (bounded by the
+                // concurrent-handshake limit); whether the newcomer gets a
+                // slot, by evicting someone, is decided after it has paid
+                // for the handshake.
                 if shared.is_banned(&addr.ip())
-                    || inbound >= shared.config.max_inbound
                     || shared.handshakes.load(Ordering::Relaxed)
                         >= shared.config.max_concurrent_handshakes
                 {
@@ -1097,15 +1342,44 @@ fn accept_loop(shared: Arc<Shared>, listener: TcpListener) {
                 let sh = shared.clone();
                 thread::spawn(move || {
                     let mut stream = stream;
-                    let hs = (|| -> Result<Established, NodeError> {
+                    let hs = (|| -> Result<(Established, Message, bool), NodeError> {
                         stream.set_nonblocking(false)?;
                         stream.set_read_timeout(Some(sh.config.handshake_timeout))?;
                         stream.set_write_timeout(Some(sh.config.handshake_timeout))?;
-                        handshake::respond(&mut stream, &sh.handshake_config())
-                            .map_err(NodeError::Handshake)
+                        let mut est = handshake::respond(&mut stream, &sh.handshake_config())
+                            .map_err(NodeError::Handshake)?;
+                        // Wait for the dialler's Version, within the handshake
+                        // timeout and still holding a handshake slot. Until
+                        // then the peer isn't registered: it gets no gossip
+                        // and can't evict anyone. A feeler, which hangs up
+                        // after the handshake, never gets past this point.
+                        let rec = est
+                            .recv
+                            .read_record(&mut stream)
+                            .map_err(|e| NodeError::Protocol(format!("no Version: {e}")))?;
+                        match Message::decode(&rec) {
+                            Ok(
+                                m @ Message::Version {
+                                    block_relay_only, ..
+                                },
+                            ) => Ok((est, m, block_relay_only)),
+                            Ok(_) => {
+                                Err(NodeError::Protocol("first message was not Version".into()))
+                            }
+                            Err(e) => Err(NodeError::Protocol(format!("undecodable Version: {e}"))),
+                        }
                     })();
                     sh.handshakes.fetch_sub(1, Ordering::Relaxed);
-                    let res = hs.and_then(|est| run_peer(sh.clone(), stream, est, true));
+                    let res = hs.and_then(|(est, version, block_relay_only)| {
+                        run_peer(
+                            sh.clone(),
+                            stream,
+                            est,
+                            true,
+                            block_relay_only,
+                            Some(version),
+                        )
+                    });
                     if let Err(e) = res {
                         log!(sh, "inbound {addr} failed: {e}");
                     }
@@ -1144,7 +1418,51 @@ fn connect_outbound(
     shared: &Arc<Shared>,
     addr: SocketAddr,
     requested: Requested,
+    kind: ConnKind,
 ) -> Result<PeerInfo, NodeError> {
+    let (addr, stream, est) = dial(shared, addr, requested)?;
+    // The handshake has proven this identity at this address: record it
+    // before the peer becomes visible, so nothing that observes the
+    // connection (e.g. a shutdown saving peers.dat) can miss it.
+    shared
+        .addrs
+        .lock()
+        .unwrap()
+        .mark_good(&addr, est.peer_address(), now_secs());
+    run_peer(
+        shared.clone(),
+        stream,
+        est,
+        false,
+        kind == ConnKind::BlockRelay,
+        None,
+    )
+}
+
+/// A feeler: dial, verify the identity, record the address as good
+/// (promoting it to the tried table), and disconnect.
+fn feel(
+    shared: &Arc<Shared>,
+    addr: SocketAddr,
+    expected: Option<Address>,
+) -> Result<Address, NodeError> {
+    let (addr, stream, est) = dial(shared, addr, Requested::Learned(expected))?;
+    let id = est.peer_address();
+    shared
+        .addrs
+        .lock()
+        .unwrap()
+        .mark_good(&addr, id, now_secs());
+    let _ = stream.shutdown(Shutdown::Both);
+    Ok(id)
+}
+
+/// Canonicalise, resolve the identity pin, connect and run the handshake.
+fn dial(
+    shared: &Arc<Shared>,
+    addr: SocketAddr,
+    requested: Requested,
+) -> Result<(SocketAddr, TcpStream, Established), NodeError> {
     if shared.shutdown.load(Ordering::Relaxed) {
         return Err(NodeError::ShuttingDown);
     }
@@ -1173,48 +1491,77 @@ fn connect_outbound(
     stream.set_write_timeout(t)?;
     let est = handshake::initiate(&mut stream, &shared.handshake_config(), expected.as_ref())
         .map_err(NodeError::Handshake)?;
-    // The handshake has proven this identity at this address: record it
-    // before the peer becomes visible, so nothing that observes the
-    // connection (e.g. a shutdown saving peers.dat) can miss it.
-    shared
-        .addrs
-        .lock()
-        .unwrap()
-        .mark_good(&addr, est.peer_address(), now_secs());
-    run_peer(shared.clone(), stream, est, false)
+    Ok((addr, stream, est))
 }
 
-/// Pick the next address to dial, if the outbound count is below target.
-fn next_dial(shared: &Shared) -> Option<(SocketAddr, Option<Address>)> {
-    let target = shared.config.target_outbound;
-    if target == 0 {
-        return None;
+/// After a discovery dial to `addr` failed: if the handshake showed a
+/// *different*, authenticated identity than a gossiped (unverified) claim,
+/// correct the claim, unless the operator pinned this endpoint.
+fn note_dial_failure(shared: &Shared, addr: SocketAddr, err: &NodeError) {
+    if let NodeError::Handshake(HandshakeError::UnexpectedPeer { got, .. }) = err {
+        let ep = canonical_endpoint(addr);
+        if !shared.pins.contains_key(&ep) && shared.addrs.lock().unwrap().correct_claim(&ep, **got)
+        {
+            log!(shared, "corrected a false identity claim for {ep}");
+        }
     }
-    let dialing = shared.dialing.lock().unwrap().clone();
+}
+
+/// Exclusions for any new outbound dial: connected and dialling peers,
+/// ourselves, and (with diversity on) the network groups already used.
+fn dial_exclusions(shared: &Shared) -> Exclusions {
     let mut ex = Exclusions::default();
-    let mut outbound = 0;
     for p in shared.peers.lock().unwrap().values() {
         ex.addrs.insert(p.info.addr);
         ex.addrs.extend(p.info.listen_addr);
         ex.node_ids.insert(p.info.identity);
-        if !p.info.inbound {
-            outbound += 1;
-            if shared.config.outbound_netgroup_diversity {
-                ex.groups.insert(netgroup(&p.info.addr.ip()));
-            }
+        if !p.info.inbound && shared.config.outbound_netgroup_diversity {
+            ex.groups.insert(netgroup(&p.info.addr.ip()));
         }
     }
-    if outbound + dialing.len() >= target || dialing.len() >= MAX_CONCURRENT_DIALS {
-        return None;
-    }
-    for a in &dialing {
+    for (a, kind) in shared.dialing.lock().unwrap().iter() {
         ex.addrs.insert(*a);
-        if shared.config.outbound_netgroup_diversity {
+        if *kind != ConnKind::Feeler && shared.config.outbound_netgroup_diversity {
             ex.groups.insert(netgroup(&a.ip()));
         }
     }
     ex.addrs.extend(shared.local_addr);
     ex.node_ids.insert(shared.node_id);
+    ex
+}
+
+/// Pick the next outbound dial, if full-relay or block-relay-only
+/// connections are below target.
+fn next_dial(shared: &Shared) -> Option<(SocketAddr, Option<Address>, ConnKind)> {
+    let (mut full, mut block) = (0, 0);
+    for p in shared.peers.lock().unwrap().values() {
+        if !p.info.inbound {
+            if p.info.block_relay_only {
+                block += 1;
+            } else {
+                full += 1;
+            }
+        }
+    }
+    let dialing: Vec<ConnKind> = shared.dialing.lock().unwrap().values().copied().collect();
+    let dials = dialing.iter().filter(|k| **k != ConnKind::Feeler).count();
+    if dials >= MAX_CONCURRENT_DIALS {
+        return None;
+    }
+    full += dialing
+        .iter()
+        .filter(|k| **k == ConnKind::FullRelay)
+        .count();
+    block += dialing
+        .iter()
+        .filter(|k| **k == ConnKind::BlockRelay)
+        .count();
+    let need_full = full < shared.config.target_outbound;
+    let need_block = block < shared.config.target_block_relay;
+    if !need_full && !need_block {
+        return None;
+    }
+    let ex = dial_exclusions(shared);
     let usable = |a: &SocketAddr, id: &Option<Address>| {
         !ex.addrs.contains(a)
             && !id.is_some_and(|i| ex.node_ids.contains(&i))
@@ -1222,20 +1569,30 @@ fn next_dial(shared: &Shared) -> Option<(SocketAddr, Option<Address>)> {
     };
     // Identities returned here are what was *learned*; connect_outbound
     // replaces them with any configured pin for the endpoint.
-    // 1. Anchors from the previous run.
+    // 1. Anchors from the previous run, into block-relay slots first.
     {
         let mut anchors = shared.anchors.lock().unwrap();
         while let Some(a) = anchors.pop() {
             let ep = canonical_endpoint(a.addr);
             if a.node_id.is_some() && usable(&ep, &a.node_id) {
-                return Some((ep, a.node_id));
+                let kind = if need_block {
+                    ConnKind::BlockRelay
+                } else {
+                    ConnKind::FullRelay
+                };
+                return Some((ep, a.node_id, kind));
             }
         }
     }
+    let kind = if need_full {
+        ConnKind::FullRelay
+    } else {
+        ConnKind::BlockRelay
+    };
     // 2. The address book (entries always carry an ID).
     let now = now_secs();
     if let Some(pa) = shared.addrs.lock().unwrap().select(now, &ex) {
-        return Some((pa.addr, pa.node_id));
+        return Some((pa.addr, pa.node_id, kind));
     }
     // 3. Seeds, with a retry delay.
     let mut tries = shared.seed_tries.lock().unwrap();
@@ -1244,15 +1601,36 @@ fn next_dial(shared: &Shared) -> Option<(SocketAddr, Option<Address>)> {
         let due = tries.get(&ep).is_none_or(|t| t.elapsed() >= SEED_RETRY);
         if due && usable(&ep, id) {
             tries.insert(ep, Instant::now());
-            return Some((ep, *id));
+            return Some((ep, *id, kind));
         }
     }
     None
 }
 
+/// Pick a new-table entry to test with a feeler, if none is running.
+fn next_feeler(shared: &Shared) -> Option<(SocketAddr, Option<Address>)> {
+    if shared
+        .dialing
+        .lock()
+        .unwrap()
+        .values()
+        .any(|k| *k == ConnKind::Feeler)
+    {
+        return None;
+    }
+    let ex = dial_exclusions(shared);
+    shared
+        .addrs
+        .lock()
+        .unwrap()
+        .select_new(now_secs(), &ex)
+        .map(|pa| (pa.addr, pa.node_id))
+}
+
 fn maintenance_loop(shared: Arc<Shared>) {
     let mut last_ping = Instant::now();
     let mut last_save = Instant::now();
+    let mut last_feeler = Instant::now();
     let mut nonce = 0u64;
     while !shared.shutdown.load(Ordering::Relaxed) {
         thread::sleep(Duration::from_millis(200));
@@ -1265,21 +1643,48 @@ fn maintenance_loop(shared: Arc<Shared>) {
             last_save = Instant::now();
             shared.save_peers();
         }
-        if let Some((addr, expected)) = next_dial(&shared) {
+        if let Some((addr, expected, kind)) = next_dial(&shared) {
             shared.addrs.lock().unwrap().mark_attempt(&addr, now_secs());
-            shared.dialing.lock().unwrap().insert(addr);
+            shared.dialing.lock().unwrap().insert(addr, kind);
             let sh = shared.clone();
             thread::spawn(move || {
-                match connect_outbound(&sh, addr, Requested::Learned(expected)) {
+                match connect_outbound(&sh, addr, Requested::Learned(expected), kind) {
                     Ok(p) => log!(
                         sh,
-                        "discovery: connected to {addr} ({})",
+                        "discovery: connected to {addr} ({}, {kind:?})",
                         &p.identity.encode()[4..12]
                     ),
-                    Err(e) => log!(sh, "discovery: {addr} failed: {e}"),
+                    Err(e) => {
+                        note_dial_failure(&sh, addr, &e);
+                        log!(sh, "discovery: {addr} failed: {e}");
+                    }
                 }
                 sh.dialing.lock().unwrap().remove(&addr);
             });
+        }
+        if let Some(interval) = shared.config.feeler_interval
+            && last_feeler.elapsed() >= interval
+        {
+            last_feeler = Instant::now();
+            if let Some((addr, expected)) = next_feeler(&shared) {
+                shared.addrs.lock().unwrap().mark_attempt(&addr, now_secs());
+                shared
+                    .dialing
+                    .lock()
+                    .unwrap()
+                    .insert(addr, ConnKind::Feeler);
+                let sh = shared.clone();
+                thread::spawn(move || {
+                    match feel(&sh, addr, expected) {
+                        Ok(id) => log!(sh, "feeler: {addr} is {}", &id.encode()[4..12]),
+                        Err(e) => {
+                            note_dial_failure(&sh, addr, &e);
+                            log!(sh, "feeler: {addr} failed: {e}");
+                        }
+                    }
+                    sh.dialing.lock().unwrap().remove(&addr);
+                });
+            }
         }
     }
 }
@@ -1367,7 +1772,12 @@ impl Node {
             shutdown: AtomicBool::new(false),
             pow_headers: AtomicU64::new(0),
             addrs: Mutex::new(book),
-            dialing: Mutex::new(HashSet::new()),
+            dialing: Mutex::new(HashMap::new()),
+            eviction_key: {
+                let mut k = [0u8; 32];
+                getrandom::fill(&mut k).map_err(|e| io::Error::other(e.to_string()))?;
+                k
+            },
             anchors: Mutex::new(anchors),
             seed_tries: Mutex::new(HashMap::new()),
             pins,
@@ -1409,7 +1819,34 @@ impl Node {
         addr: SocketAddr,
         expected: Option<Address>,
     ) -> Result<PeerInfo, NodeError> {
-        connect_outbound(&self.shared, addr, Requested::Explicit(expected))
+        connect_outbound(
+            &self.shared,
+            addr,
+            Requested::Explicit(expected),
+            ConnKind::FullRelay,
+        )
+    }
+
+    /// Like [`Node::connect`], but as a block-relay-only connection.
+    pub fn connect_block_relay(
+        &self,
+        addr: SocketAddr,
+        expected: Option<Address>,
+    ) -> Result<PeerInfo, NodeError> {
+        connect_outbound(
+            &self.shared,
+            addr,
+            Requested::Explicit(expected),
+            ConnKind::BlockRelay,
+        )
+    }
+
+    /// (entry, verified, tried) for an address-book entry.
+    #[doc(hidden)]
+    pub fn address_status(&self, addr: &SocketAddr) -> Option<(PeerAddr, bool, bool)> {
+        let book = self.shared.addrs.lock().unwrap();
+        book.get(addr)
+            .map(|pa| (pa.clone(), book.is_verified(addr), book.is_tried(addr)))
     }
 
     /// Headers this node has submitted for PoW verification.
@@ -1465,7 +1902,7 @@ impl Node {
             self.shared.changed.notify_all();
             id
         };
-        self.shared.broadcast(&Message::InvTx(vec![txid]), None);
+        self.shared.broadcast_tx(&Message::InvTx(vec![txid]), None);
         Ok(txid)
     }
 
@@ -1559,7 +1996,7 @@ mod tests {
         let id = KeyPair::from_seed(SigScheme::SlhDsaShake128f, tag.as_bytes());
         let mut c = NodeConfig::new(params, id);
         c.listen = Some("127.0.0.1:0".parse().unwrap());
-        c.target_outbound = 0;
+        c.set_max_outbound(0);
         c.seeds = seeds;
         Node::start(c).unwrap()
     }
@@ -1578,12 +2015,22 @@ mod tests {
         let mapped: SocketAddr = format!("[::ffff:127.0.0.1]:{}", ep.port()).parse().unwrap();
         for dial in [ep, mapped] {
             let b = node("dialer-pin", vec![(ep, Some(honest.node_id()))]);
-            let p = connect_outbound(&b.shared, dial, Requested::Learned(Some(stale())))
-                .expect("learned stale ID yields to the pin");
+            let p = connect_outbound(
+                &b.shared,
+                dial,
+                Requested::Learned(Some(stale())),
+                ConnKind::FullRelay,
+            )
+            .expect("learned stale ID yields to the pin");
             assert_eq!(p.identity, honest.node_id());
             b.disconnect(p.id);
             assert!(matches!(
-                connect_outbound(&b.shared, dial, Requested::Explicit(Some(stale()))),
+                connect_outbound(
+                    &b.shared,
+                    dial,
+                    Requested::Explicit(Some(stale())),
+                    ConnKind::FullRelay
+                ),
                 Err(NodeError::PinConflict { .. })
             ));
         }
@@ -1600,9 +2047,101 @@ mod tests {
         let b = node("dialer-pin2", vec![(ep, Some(honest_id))]);
         for learned in [Some(impostor.node_id()), None] {
             assert!(matches!(
-                connect_outbound(&b.shared, ep, Requested::Learned(learned)),
+                connect_outbound(
+                    &b.shared,
+                    ep,
+                    Requested::Learned(learned),
+                    ConnKind::FullRelay
+                ),
                 Err(NodeError::Handshake(HandshakeError::UnexpectedPeer { .. }))
             ));
         }
+    }
+
+    // -------------------------------------------------------------------
+    // Inbound eviction policy
+    // -------------------------------------------------------------------
+
+    fn cand(id: u64, age_ms: u64, group: u8) -> EvictionCandidate {
+        let base = Instant::now() - Duration::from_secs(3600);
+        EvictionCandidate {
+            id,
+            // Higher id = connected later (as node ids are assigned).
+            connected_at: base + Duration::from_millis(age_ms),
+            netgroup: vec![4, group, 0],
+            last_block: None,
+            last_tx: None,
+        }
+    }
+
+    /// Same network group throughout: one peer kept for the group (the
+    /// oldest), half the rest kept by uptime, and the youngest of what
+    /// remains goes.
+    #[test]
+    fn evicts_youngest_unprotected_in_single_group() {
+        let c: Vec<_> = (1..=4).map(|i| cand(i, i * 10, 7)).collect();
+        // 1 protected by netgroup; of 2,3,4 the oldest (2) by uptime;
+        // candidates 3 and 4: the youngest, 4, goes.
+        assert_eq!(select_eviction(c, &[1; 32]), Some(4));
+    }
+
+    #[test]
+    fn recent_block_and_tx_relayers_are_protected() {
+        let mut c: Vec<_> = (1..=6).map(|i| cand(i, i * 10, 7)).collect();
+        c[5].last_block = Some(Instant::now()); // id 6, youngest
+        c[4].last_tx = Some(Instant::now()); // id 5
+        // 1 (netgroup); 6 (block); 5 (tx); of 2,3,4 keep 2 (uptime);
+        // candidates 3, 4: the youngest, 4, goes.
+        assert_eq!(select_eviction(c, &[1; 32]), Some(4));
+    }
+
+    /// The most crowded network group loses a peer, so an attacker who
+    /// fills our slots from one group evicts only its own connections.
+    #[test]
+    fn most_crowded_group_loses_a_peer() {
+        let mut c = vec![];
+        for i in 1..=4 {
+            c.push(cand(i, i, i as u8)); // four honest, distinct groups, oldest
+        }
+        for i in 5..=12 {
+            c.push(cand(i, i * 10, 99)); // eight attacker connections, one group
+        }
+        let victim = select_eviction(c.clone(), &[3; 32]).unwrap();
+        assert!(
+            victim >= 5,
+            "an attacker connection is evicted, not {victim}"
+        );
+        assert_eq!(victim, 12, "the attacker group's youngest");
+    }
+
+    #[test]
+    fn nobody_evicted_when_everyone_is_protected() {
+        let c = vec![cand(1, 10, 1), cand(2, 20, 2)];
+        assert_eq!(select_eviction(c, &[0; 32]), None);
+        assert_eq!(select_eviction(vec![], &[0; 32]), None);
+    }
+
+    /// `--max-outbound` caps every persistent outbound slot, block-relay
+    /// ones included, and zero also turns feelers off.
+    #[test]
+    fn max_outbound_caps_all_automatic_connections() {
+        let id = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"cap");
+        let mut c = NodeConfig::new(Params::regtest(), id);
+        let split = |c: &NodeConfig| (c.target_outbound, c.target_block_relay);
+        assert_eq!(split(&c), (8, 2), "default: 10 persistent slots");
+        for (n, want) in [
+            (10, (8, 2)),
+            (4, (2, 2)),
+            (3, (2, 1)),
+            (2, (1, 1)),
+            (1, (1, 0)),
+        ] {
+            c.set_max_outbound(n);
+            assert_eq!(split(&c), want, "--max-outbound {n}");
+            assert!(c.feeler_interval.is_some());
+        }
+        c.set_max_outbound(0);
+        assert_eq!(split(&c), (0, 0));
+        assert!(c.feeler_interval.is_none(), "no feelers at zero");
     }
 }

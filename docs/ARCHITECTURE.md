@@ -332,7 +332,8 @@ signatures. That is acceptable for long-lived peer connections.
   Benign failures are tolerated: clock skew, orphans, double-spend races.
 * **Limits:**
   * bounded per-peer send queues (a slow peer is dropped);
-  * a maximum of 32 inbound peers;
+  * a maximum of 32 inbound peers; a newcomer beyond that evicts one by
+    peer diversity (§5b), or is refused if every peer is protected;
   * at most 8 concurrent inbound handshakes;
   * a 30 s handshake timeout;
   * a 5-minute idle timeout, with pings every 60 s;
@@ -438,13 +439,24 @@ Implemented in `src/net/addrman.rs` (the address book) and
   gossip. Once a handshake proves it, the entry is *verified*. Verification
   is tracked independently of table membership, so it survives an entry
   sitting in the new table.
+* **A false first claim is corrected once.** Suppose an attacker gossips an
+  honest endpoint with an ID that will never answer there, before the true
+  claim arrives. The pinned dial then fails with the identity actually
+  presented. If the entry is unverified and has no operator pin, the book
+  adopts the observed ID once and refunds the failed attempt, so the next
+  dial reaches the honest node. Verified entries (the tried table, and any
+  endpoint a handshake has proved) are never re-pointed, and a second
+  correction is refused. A poisoned claim can therefore cost one dial to
+  one unverified entry, and nothing else.
 
 Gossip can therefore point a node *at* an attacker's address, but cannot
 make an honest or operator-pinned endpoint lead to the attacker, or
 re-point an address at an identity that will never answer there.
 
 **Gossip.**
-* Protocol version 3 (2 added discovery messages; 3 added the responder challenge and work puzzle). The handshake rejects a version mismatch before any
+* Protocol version 4. Version 2 added the discovery messages, 3 added the
+  responder challenge and work puzzle, and 4 added the block-relay-only
+  flag in `Version`. The handshake rejects a version mismatch before any
   message is exchanged, so old and new nodes part ways without decode
   errors, and without bans.
 * `Version` carries the sender's listening port. The receiver pairs it with
@@ -453,8 +465,8 @@ re-point an address at an identity that will never answer there.
   connection** with a random sample of about a quarter of the book (at
   most 1,000), so a peer can't enumerate it.
 * An inbound peer's listening address is a self-announcement and is relayed
-  to two random peers. `Addr` batches of at most 10 fresh, newly learned
-  entries are relayed the same way.
+  to two random full-relay peers. `Addr` batches of at most 10 fresh, newly
+  learned entries are relayed the same way.
 * Each peer has an address **token bucket** (a burst of 1,000, then 0.1 per
   second). Entries beyond it are dropped unprocessed. Flooding addresses is
   not bannable, but it achieves nothing.
@@ -487,9 +499,11 @@ re-point an address at an identity that will never answer there.
   rejected on public networks; regtest accepts them for local testing.
 
 **Connection manager.** Every 200 ms it tops up to `target_outbound`
-(default 8) outbound connections, with at most 2 dials in flight. Sources,
-in order:
-1. Anchors: the outbound peers at last shutdown, used once.
+(default 8) full-relay and `target_block_relay` (default 2)
+block-relay-only outbound connections, with at most 2 dials in flight.
+Sources, in order:
+1. Anchors: the outbound peers at last shutdown, used once, filling
+   block-relay-only slots first.
 2. The address book: tried or new with equal probability, skipping retry
    backoff (doubling from 60 s).
 3. Seeds (`--seed`), retried every 60 s.
@@ -497,20 +511,74 @@ in order:
 It keeps **at most one outbound connection per network group** and never
 dials an address or identity it is already connected to, or itself.
 
+The operator's `--max-outbound N` (default 10) caps all of these
+persistent connections together: up to 2 of the N are block-relay-only,
+never more than half, and the rest are full-relay. With `--max-outbound 0`
+the node makes no automatic connections at all, feelers included; manual
+`--connect` still works.
+
+**Block-relay-only connections.** The dialler sets a flag in its `Version`
+message, and both ends then treat the link as carrying headers and blocks
+only:
+* no `GetAddr`, `Addr` or transaction messages are sent over it, and any
+  received are ignored;
+* the peer's listening address is not recorded or relayed.
+
+`Version` must be the first message on every link, and only the first
+counts. The link's type belongs to whoever opened it:
+* **Inbound:** the node doesn't register an inbound peer until its
+  `Version` has arrived (within the handshake timeout, while it still
+  holds a handshake slot). The relay mode is therefore known before any
+  gossip could reach the peer.
+* **Outbound:** the type is the slot we dialled. A responder that sets the
+  flag can't turn our full-relay slot into a block-relay one, which would
+  make us dial another full-relay peer. Its preference is honoured only
+  as "send me no gossip". Gossip on a full-relay outbound link starts
+  only once the responder's `Version` has arrived without the flag, so
+  nothing is sent while its preference is still unknown.
+
+An attacker watching address and transaction propagation therefore can't
+discover these links, so it can't target them for eclipse. They also
+can't be used to fill our book with poisoned addresses. Anchors use these
+slots first, so a restarted node gets its hidden block-relay links back
+from peers it already trusted.
+
+**Feelers.** Every 2 minutes the node makes one short-lived connection to a
+random new-table entry. A successful handshake verifies the entry and
+promotes it to the tried table, and the link is then closed. The tried
+table therefore fills with addresses tested by us, not just ones heard
+about. Feelers don't count against the outbound targets or network-group
+limits.
+
+**Inbound eviction.** When all 32 inbound slots are full, a newcomer that
+passes the handshake and sends its `Version` doesn't get turned away.
+Instead one inbound peer is picked for eviction, in the manner of Bitcoin
+Core. A feeler hangs up after the handshake and never sends a `Version`,
+so it can never cost a node an established peer. Protected from eviction,
+in order:
+1. the longest-connected peer in each of up to 4 network groups, picked by
+   a keyed hash an attacker can't predict;
+2. the 4 peers that most recently gave us a new block;
+3. the 4 peers that most recently gave us an accepted transaction;
+4. the longest-connected half of those remaining.
+
+Among the rest, the youngest peer in the most crowded network group is
+evicted. If nobody is left unprotected, the newcomer is refused. An
+attacker who floods inbound connections from a few network groups can
+therefore only displace its own peers, never the diverse, long-lived or
+useful ones.
+
 **Persistence** (in `--datadir`):
 * `peers.dat` (format v2) holds the book, including its secret key and each
   entry's source group and verification flag, so bucketing is identical
   after a restart. It is saved every 10 minutes and at shutdown.
-* `anchors.dat` holds the outbound peers at shutdown. A restarted node
-  reconnects to peers it trusted before, instead of to whatever it hears
-  first.
+* `anchors.dat` holds the outbound peers at shutdown, block-relay-only
+  peers first. A restarted node reconnects to peers it trusted before,
+  instead of to whatever it hears first.
 
 Both are written atomically (a temporary file, then a rename).
 
 **Not yet:**
-* separate block-relay-only connections;
-* feeler connections that test new-table entries;
-* inbound eviction by peer diversity;
 * Tor and I2P addresses;
 * DNS seeds. Mainnet has no seed list, since it is not launched.
 
@@ -649,8 +717,8 @@ hash.
    to set M and R from data rather than illustration (§4).
 6. **PoW verification cost vs. memory-hardness:** a light-verification mode
    would allow GiB-scale scratchpads (§4).
-7. **Further eclipse resistance** (§5b): block-relay-only and feeler
-   connections, inbound eviction by diversity, and a mainnet seed list.
+7. **Further eclipse resistance** (§5b): a mainnet seed list, Tor and I2P
+   addresses, and protecting outbound slots against stale-tip peers.
 8. **Storage scaling.** The UTXO set and block index are held fully in
    memory and loaded at start-up (§5a). At scale the UTXO set should move to
    an on-disk table with an in-memory cache. Block pruning is also not yet
