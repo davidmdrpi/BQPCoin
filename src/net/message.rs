@@ -1,5 +1,6 @@
 //! Wire protocol messages, carried one per encrypted record.
 
+use super::addrman::PeerAddr;
 use crate::block::{Block, BlockHeader, HEADER_LEN};
 use crate::encoding::{DecodeError, Reader, Writer};
 use crate::hash::Hash512;
@@ -14,6 +15,10 @@ pub const MAX_INV: usize = 1000;
 /// Most blocks requested at once.
 pub const MAX_BLOCK_REQUEST: usize = 16;
 const MAX_USER_AGENT: usize = 256;
+/// Most addresses in one `Addr` message.
+pub const MAX_ADDR: usize = 1000;
+/// Smallest encoded `PeerAddr` (IPv4, no node ID).
+const MIN_PEER_ADDR_LEN: usize = 1 + 4 + 2 + 1 + 8;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
@@ -22,6 +27,9 @@ pub enum Message {
         best_height: u32,
         best_hash: Hash512,
         user_agent: String,
+        /// Port the sender accepts connections on (0: not listening). The
+        /// receiver pairs it with the sender's IP address as it sees it.
+        listen_port: u16,
     },
     Ping(u64),
     Pong(u64),
@@ -39,6 +47,10 @@ pub enum Message {
     GetTxs(Vec<Hash512>),
     Tx(Transaction),
     NotFound(Vec<Hash512>),
+    /// Ask for a sample of known peer addresses (answered once per connection).
+    GetAddr,
+    /// Peer addresses, each with the node ID it is expected to prove.
+    Addr(Vec<PeerAddr>),
 }
 
 mod tag {
@@ -53,6 +65,8 @@ mod tag {
     pub const GET_TXS: u8 = 8;
     pub const TX: u8 = 9;
     pub const NOT_FOUND: u8 = 10;
+    pub const GET_ADDR: u8 = 11;
+    pub const ADDR: u8 = 12;
 }
 
 fn put_hashes(w: &mut Writer, hs: &[Hash512]) {
@@ -84,6 +98,8 @@ impl Message {
             Message::GetTxs(_) => "gettxs",
             Message::Tx(_) => "tx",
             Message::NotFound(_) => "notfound",
+            Message::GetAddr => "getaddr",
+            Message::Addr(_) => "addr",
         }
     }
 
@@ -94,11 +110,13 @@ impl Message {
                 best_height,
                 best_hash,
                 user_agent,
+                listen_port,
             } => {
                 w.u8(tag::VERSION)
                     .u32(*best_height)
                     .raw(best_hash.as_bytes())
-                    .bytes(user_agent.as_bytes());
+                    .bytes(user_agent.as_bytes())
+                    .raw(&listen_port.to_le_bytes());
             }
             Message::Ping(n) => {
                 w.u8(tag::PING).u64(*n);
@@ -140,6 +158,15 @@ impl Message {
                 w.u8(tag::NOT_FOUND);
                 put_hashes(&mut w, hs);
             }
+            Message::GetAddr => {
+                w.u8(tag::GET_ADDR);
+            }
+            Message::Addr(addrs) => {
+                w.u8(tag::ADDR).varint(addrs.len() as u64);
+                for a in addrs {
+                    a.encode(&mut w);
+                }
+            }
         }
         w.finish()
     }
@@ -156,10 +183,12 @@ impl Message {
                 }
                 let user_agent =
                     String::from_utf8(ua).map_err(|_| DecodeError::Invalid("user agent"))?;
+                let listen_port = u16::from_le_bytes(r.array()?);
                 Message::Version {
                     best_height,
                     best_hash,
                     user_agent,
+                    listen_port,
                 }
             }
             tag::PING => Message::Ping(r.u64()?),
@@ -184,6 +213,18 @@ impl Message {
             tag::GET_TXS => Message::GetTxs(get_hashes(&mut r, MAX_INV)?),
             tag::TX => Message::Tx(Transaction::decode(&mut r)?),
             tag::NOT_FOUND => Message::NotFound(get_hashes(&mut r, MAX_INV)?),
+            tag::GET_ADDR => Message::GetAddr,
+            tag::ADDR => {
+                let n = r.count(MIN_PEER_ADDR_LEN)?;
+                if n > MAX_ADDR {
+                    return Err(DecodeError::TooLarge);
+                }
+                Message::Addr(
+                    (0..n)
+                        .map(|_| PeerAddr::decode(&mut r))
+                        .collect::<Result<_, _>>()?,
+                )
+            }
             _ => return Err(DecodeError::Invalid("unknown message type")),
         };
         r.finish()?;
@@ -206,7 +247,21 @@ mod tests {
                 best_height: 7,
                 best_hash: h,
                 user_agent: "t".into(),
+                listen_port: 9333,
             },
+            Message::GetAddr,
+            Message::Addr(vec![
+                PeerAddr {
+                    addr: "1.2.3.4:9333".parse().unwrap(),
+                    node_id: Some(crate::crypto::Address(h)),
+                    last_seen: 5,
+                },
+                PeerAddr {
+                    addr: "[2001:db8::1]:1".parse().unwrap(),
+                    node_id: None,
+                    last_seen: 6,
+                },
+            ]),
             Message::Ping(1),
             Message::Pong(2),
             Message::GetHeaders {
@@ -227,6 +282,16 @@ mod tests {
 
     #[test]
     fn limits_and_garbage() {
+        let pa = PeerAddr {
+            addr: "1.2.3.4:1".parse().unwrap(),
+            node_id: None,
+            last_seen: 0,
+        };
+        let too_many_addrs = Message::Addr(vec![pa; MAX_ADDR + 1]);
+        assert_eq!(
+            Message::decode(&too_many_addrs.encode()),
+            Err(DecodeError::TooLarge)
+        );
         let too_many = Message::GetBlocks(vec![Hash512::ZERO; MAX_BLOCK_REQUEST + 1]);
         assert_eq!(
             Message::decode(&too_many.encode()),

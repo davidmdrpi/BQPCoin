@@ -22,14 +22,19 @@ USAGE:
     bqpcoin params
     bqpcoin pow-bench [--evals N]
     bqpcoin node   [--network regtest|main] [--listen HOST:PORT]
-                   [--connect [NODEID@]HOST:PORT]... [--datadir DIR]
-                   [--identity-seed TEXT]
+                   [--connect [NODEID@]HOST:PORT]... [--seed [NODEID@]HOST:PORT]...
+                   [--max-outbound N] [--datadir DIR] [--identity-seed TEXT]
                    [--mine-to ADDRESS [--mine-every SECS]] [--verbose]
 
     NODEID is a peer's bqp1… identity address. When given, the peer must
     prove it holds that identity (defeats man-in-the-middle); without it
     the identity is learned on first use. With --datadir the chain and the
-    node identity persist across restarts; without it everything is in memory."
+    node identity persist across restarts; without it everything is in memory.
+
+    Peer discovery keeps up to --max-outbound (default 8) outbound peers,
+    dialled from the address book with their identities pinned. --seed adds
+    bootstrap peers; --connect dials a peer immediately. With --datadir the
+    address book and last outbound peers also persist."
     );
     std::process::exit(2)
 }
@@ -234,6 +239,8 @@ fn run_node(args: &[String]) {
     let mut params = Params::regtest();
     let mut listen: Option<String> = None;
     let mut connects: Vec<String> = vec![];
+    let mut seeds: Vec<String> = vec![];
+    let mut max_outbound: Option<usize> = None;
     let mut seed: Option<String> = None;
     let mut datadir: Option<std::path::PathBuf> = None;
     let mut mine_to: Option<Address> = None;
@@ -252,6 +259,8 @@ fn run_node(args: &[String]) {
             }
             "--listen" => listen = Some(val()),
             "--connect" => connects.push(val()),
+            "--seed" => seeds.push(val()),
+            "--max-outbound" => max_outbound = Some(val().parse().unwrap_or_else(|_| usage())),
             "--identity-seed" => seed = Some(val()),
             "--datadir" => datadir = Some(val().into()),
             "--mine-to" => mine_to = Some(Address::decode(&val()).unwrap_or_else(|| usage())),
@@ -282,6 +291,25 @@ fn run_node(args: &[String]) {
     ));
     cfg.verbose = verbose;
     cfg.data_dir = datadir.clone();
+    let peer_spec = |c: &str| -> (Option<Address>, SocketAddr) {
+        match c.split_once('@') {
+            Some((id, hp)) => (
+                Some(Address::decode(id).unwrap_or_else(|| usage())),
+                resolve(hp),
+            ),
+            None => (None, resolve(c)),
+        }
+    };
+    cfg.seeds = seeds
+        .iter()
+        .map(|c| {
+            let (id, addr) = peer_spec(c);
+            (addr, id)
+        })
+        .collect();
+    if let Some(n) = max_outbound {
+        cfg.target_outbound = n;
+    }
     let node = Node::start(cfg).expect("failed to start node");
     println!("network   {}", params.network);
     println!("node id   {}", node.node_id());
@@ -295,13 +323,10 @@ fn run_node(args: &[String]) {
     }
 
     for c in &connects {
-        let (expected, hostport) = match c.split_once('@') {
-            Some((id, hp)) => (Some(Address::decode(id).unwrap_or_else(|| usage())), hp),
-            None => (None, c.as_str()),
-        };
-        match node.connect(resolve(hostport), expected) {
+        let (expected, addr) = peer_spec(c);
+        match node.connect(addr, expected) {
             Ok(p) => println!("connected to {} as {}", p.addr, p.identity),
-            Err(e) => eprintln!("connect {hostport} failed: {e}"),
+            Err(e) => eprintln!("connect {c} failed: {e}"),
         }
     }
 
@@ -321,10 +346,14 @@ fn run_node(args: &[String]) {
             last_status = Instant::now();
             let (h, tip) = node.tip();
             let pool = node.with_state(|s| s.mempool.len());
+            let peers = node.peers();
+            let outbound = peers.iter().filter(|p| !p.inbound).count();
             println!(
-                "height {h:>6}  tip {}…  peers {}  mempool {pool}",
+                "height {h:>6}  tip {}…  peers {} out / {} in  known {}  mempool {pool}",
                 &tip.to_hex()[..16],
-                node.peers().len()
+                outbound,
+                peers.len() - outbound,
+                node.known_addresses()
             );
         }
     }

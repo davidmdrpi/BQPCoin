@@ -7,6 +7,7 @@
 //! * [`message`]: the wire protocol.
 //! * [`node`]: peer management, header-first sync and relay.
 
+pub mod addrman;
 pub mod handshake;
 pub mod kem;
 pub mod message;

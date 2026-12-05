@@ -23,6 +23,7 @@ nothing but SHAKE256:
 | Proof-of-work | SeqMem-SHAKE: 8 MiB data-dependent scratchpad, 2^18 chained hashes per evaluation, to limit Grover miners |
 | Consensus | Most-cumulative-work fork choice, retargeting, undo-based reorgs |
 | P2P transport | FrodoKEM-976 ⊕ HQC-192 ephemeral KEM, SLH-DSA node identities, ChaCha20-Poly1305 records, header-first sync |
+| Peer discovery | Identity-pinned address gossip, keyed new/tried address book (eclipse-resistant), one outbound per /16, persisted anchors |
 | Commitments | Domain-separated Merkle trees (no CVE-2012-2459 duplication) |
 
 * **[docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)**: the two adversaries,
@@ -59,12 +60,13 @@ Run a small local network. Start a mining node first; it prints its `node id`:
 cargo run --release -- node --listen 127.0.0.1:19444 --datadir ./node-a --mine-to <bqp1… address from keygen> --mine-every 5
 ```
 
-With `--datadir`, the chain and node identity survive restarts, including
-a crash. Then, in another terminal, start a second node pinned to the first
-node's identity:
+With `--datadir`, the chain, node identity and address book survive
+restarts, including a crash. Then, in another terminal, start a second
+node that uses the first as its seed (pinned to its identity). Further
+nodes started the same way discover each other automatically:
 
 ```bash
-cargo run --release -- node --listen 127.0.0.1:19445 --connect <node id>@127.0.0.1:19444
+cargo run --release -- node --listen 127.0.0.1:19445 --datadir ./node-b --seed <node id>@127.0.0.1:19444
 ```
 
 Example `demo` output (SLH-DSA-SHAKE-256s, release build):
@@ -95,18 +97,19 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `src/net/handshake.rs` | Mutually authenticated, forward-secret handshake (SLH-DSA identities) |
 | `src/net/transport.rs` | ChaCha20-Poly1305 record layer |
 | `src/net/message.rs` | Wire protocol |
-| `src/net/node.rs` | Node: peers, header-first sync, relay, banning |
+| `src/net/node.rs` | Node: peers, header-first sync, relay, banning, connection manager |
+| `src/net/addrman.rs` | Address book: keyed new/tried buckets, network groups, persistence |
 | `tests/chain.rs` | Tests: payments, double-spends, forgeries, replay, reorgs, invalid branches, bad PoW, retargeting, sync helpers |
 | `tests/storage.rs` | Persistence: restart, reorg after restart, invalid status, failure injection, network binding |
-| `tests/p2p.rs` | Networking tests over localhost: sync, batched headers, tx/block relay, multi-hop, cross-node reorg, identity pinning, banning |
+| `tests/p2p.rs` | Networking tests over localhost: sync, batched headers, tx/block relay, multi-hop, cross-node reorg, identity pinning, banning, discovery, seeds, anchors, address flooding |
 
 ## Status
 
 This is a working prototype, **not audited and not for real value**.
 What exists: consensus rules, validation, reorgs, wallet, mempool, miner,
 crash-safe persistent storage, and an encrypted, authenticated P2P network
-with header-first sync. What does not exist yet: peer discovery, a
-persisted mempool and an RPC/wallet interface.
+with header-first sync and peer discovery. What does not exist yet: a
+persisted mempool, a mainnet seed list and an RPC/wallet interface.
 
 The P2P KEM crates (`frodo-kem-rs`, `hqc-kem` release candidate) are
 unaudited. `.cargo/config.toml` works around an LLVM miscompilation seen in
@@ -116,8 +119,8 @@ release builds; see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §5.
 
 Details and status are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-1. Peer discovery and eclipse resistance: address gossip, bucketed peer
-   tables, anchor connections.
+1. Further eclipse resistance: block-relay-only and feeler connections,
+   inbound eviction by peer diversity.
 2. A zero-knowledge FRI-STARK proof of seed possession for claiming BTC
    snapshot balances without ECDSA.
 3. A block-wide STARK aggregating SLH-DSA signatures, for throughput.
