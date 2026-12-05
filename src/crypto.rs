@@ -1,0 +1,315 @@
+//! Signatures and addresses.
+//!
+//! The only signature family accepted by consensus is SLH-DSA (FIPS 205,
+//! formerly SPHINCS+) instantiated with SHAKE256. Its security reduces to
+//! properties of the hash function alone — no factoring, discrete logs,
+//! elliptic curves, pairings or lattices — which is the minimal
+//! assumption that survives a world where P = BQP (see
+//! `docs/THREAT_MODEL.md`).
+//!
+//! SLH-DSA is *stateless*: unlike XMSS/LMS, reusing a key never leaks it,
+//! so wallets cannot be broken by a restored backup signing twice from the
+//! same one-time-key index.
+
+use crate::encoding::{DecodeError, Reader, Writer};
+use crate::hash::{Hash512, tagged_hash, tagged_xof, to_hex};
+use slh_dsa::{ParameterSet, Shake128f, Shake192s, Shake256s, Signature, SigningKey, VerifyingKey};
+use std::fmt;
+
+/// FIPS 205 context string bound into every transaction signature.
+pub const TX_SIG_CONTEXT: &[u8] = b"QBITCOIN/tx-sighash/v1";
+
+/// A consensus-recognised signature scheme. The byte value is committed to
+/// in every address, so a key can never be reinterpreted under a different
+/// (possibly weaker) parameter set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum SigScheme {
+    /// NIST category 1, fast signing. 17 088-byte signatures.
+    /// Intended for test networks and low-value outputs.
+    SlhDsaShake128f = 0x01,
+    /// NIST category 3, small signatures. 16 224-byte signatures.
+    SlhDsaShake192s = 0x02,
+    /// NIST category 5, small signatures. 29 792-byte signatures.
+    /// The default for main-network wallets.
+    SlhDsaShake256s = 0x03,
+}
+
+impl SigScheme {
+    pub const ALL: [SigScheme; 3] = [
+        SigScheme::SlhDsaShake128f,
+        SigScheme::SlhDsaShake192s,
+        SigScheme::SlhDsaShake256s,
+    ];
+
+    pub fn from_u8(b: u8) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| *s as u8 == b)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            SigScheme::SlhDsaShake128f => "SLH-DSA-SHAKE-128f",
+            SigScheme::SlhDsaShake192s => "SLH-DSA-SHAKE-192s",
+            SigScheme::SlhDsaShake256s => "SLH-DSA-SHAKE-256s",
+        }
+    }
+
+    /// Security parameter n in bytes (seed / hash-chain width).
+    pub fn n(self) -> usize {
+        match self {
+            SigScheme::SlhDsaShake128f => 16,
+            SigScheme::SlhDsaShake192s => 24,
+            SigScheme::SlhDsaShake256s => 32,
+        }
+    }
+
+    pub fn public_key_len(self) -> usize {
+        2 * self.n()
+    }
+
+    pub fn signature_len(self) -> usize {
+        match self {
+            SigScheme::SlhDsaShake128f => 17_088,
+            SigScheme::SlhDsaShake192s => 16_224,
+            SigScheme::SlhDsaShake256s => 29_792,
+        }
+    }
+}
+
+/// A public key together with the scheme it belongs to.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct PublicKey {
+    pub scheme: SigScheme,
+    pub bytes: Vec<u8>,
+}
+
+impl PublicKey {
+    pub fn address(&self) -> Address {
+        Address::from_public_key(self)
+    }
+
+    /// Verify a FIPS 205 signature (with QbitCoin's context string).
+    pub fn verify(&self, msg: &[u8], sig: &[u8]) -> bool {
+        fn go<P: ParameterSet>(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+            let Ok(vk) = VerifyingKey::<P>::try_from(pk) else {
+                return false;
+            };
+            let Ok(sig) = Signature::<P>::try_from(sig) else {
+                return false;
+            };
+            vk.try_verify_with_context(msg, TX_SIG_CONTEXT, &sig)
+                .is_ok()
+        }
+        if self.bytes.len() != self.scheme.public_key_len()
+            || sig.len() != self.scheme.signature_len()
+        {
+            return false;
+        }
+        match self.scheme {
+            SigScheme::SlhDsaShake128f => go::<Shake128f>(&self.bytes, msg, sig),
+            SigScheme::SlhDsaShake192s => go::<Shake192s>(&self.bytes, msg, sig),
+            SigScheme::SlhDsaShake256s => go::<Shake256s>(&self.bytes, msg, sig),
+        }
+    }
+}
+
+impl fmt::Debug for PublicKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "PublicKey({}, {})",
+            self.scheme.name(),
+            to_hex(&self.bytes)
+        )
+    }
+}
+
+enum SecretInner {
+    S128f(SigningKey<Shake128f>),
+    S192s(SigningKey<Shake192s>),
+    S256s(SigningKey<Shake256s>),
+}
+
+/// An SLH-DSA signing key. Zeroised on drop by the underlying crate.
+pub struct KeyPair {
+    inner: SecretInner,
+    public: PublicKey,
+}
+
+impl KeyPair {
+    /// Deterministically derive a key pair from seed material.
+    ///
+    /// The three FIPS 205 seeds (SK.seed, SK.prf, PK.seed) are expanded from
+    /// `seed` with domain-separated SHAKE256, so a wallet only needs to
+    /// back up a single master secret.
+    pub fn from_seed(scheme: SigScheme, seed: &[u8]) -> Self {
+        let n = scheme.n();
+        let mut material = vec![0u8; 3 * n];
+        tagged_xof(
+            "QBITCOIN/keygen/v1",
+            &[&[scheme as u8], seed],
+            &mut material,
+        );
+        let (sk_seed, rest) = material.split_at(n);
+        let (sk_prf, pk_seed) = rest.split_at(n);
+        let (inner, pk) = match scheme {
+            SigScheme::SlhDsaShake128f => {
+                let k = SigningKey::<Shake128f>::slh_keygen_internal(sk_seed, sk_prf, pk_seed);
+                let pk = k.as_ref().to_vec();
+                (SecretInner::S128f(k), pk)
+            }
+            SigScheme::SlhDsaShake192s => {
+                let k = SigningKey::<Shake192s>::slh_keygen_internal(sk_seed, sk_prf, pk_seed);
+                let pk = k.as_ref().to_vec();
+                (SecretInner::S192s(k), pk)
+            }
+            SigScheme::SlhDsaShake256s => {
+                let k = SigningKey::<Shake256s>::slh_keygen_internal(sk_seed, sk_prf, pk_seed);
+                let pk = k.as_ref().to_vec();
+                (SecretInner::S256s(k), pk)
+            }
+        };
+        material.iter_mut().for_each(|b| *b = 0);
+        KeyPair {
+            inner,
+            public: PublicKey { scheme, bytes: pk },
+        }
+    }
+
+    /// Generate a fresh key pair from the operating system's CSPRNG.
+    pub fn generate(scheme: SigScheme) -> Self {
+        let mut seed = [0u8; 64];
+        getrandom::fill(&mut seed).expect("OS randomness unavailable");
+        let kp = Self::from_seed(scheme, &seed);
+        seed.iter_mut().for_each(|b| *b = 0);
+        kp
+    }
+
+    pub fn public_key(&self) -> &PublicKey {
+        &self.public
+    }
+
+    pub fn address(&self) -> Address {
+        self.public.address()
+    }
+
+    /// Sign with the QbitCoin context string. Signing is deterministic
+    /// (FIPS 205 "deterministic variant"), which removes any dependence on
+    /// signing-time randomness quality.
+    pub fn sign(&self, msg: &[u8]) -> Vec<u8> {
+        let ctx = TX_SIG_CONTEXT;
+        match &self.inner {
+            SecretInner::S128f(k) => k.try_sign_with_context(msg, ctx, None).unwrap().to_vec(),
+            SecretInner::S192s(k) => k.try_sign_with_context(msg, ctx, None).unwrap().to_vec(),
+            SecretInner::S256s(k) => k.try_sign_with_context(msg, ctx, None).unwrap().to_vec(),
+        }
+    }
+}
+
+/// A 512-bit commitment to `(scheme, public key)`.
+///
+/// Public keys are not revealed until an output is spent. With hash-based
+/// signatures this is defence in depth rather than a necessity — revealing
+/// an SLH-DSA key does not help an attacker even if P = BQP.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Address(pub Hash512);
+
+impl Address {
+    pub const HRP: &'static str = "qbc";
+
+    pub fn from_public_key(pk: &PublicKey) -> Self {
+        Address(tagged_hash(
+            "QBITCOIN/address/v1",
+            &[&[pk.scheme as u8], &pk.bytes],
+        ))
+    }
+
+    /// `qbc1` + hex(hash) + hex(4-byte checksum).
+    pub fn encode(&self) -> String {
+        let check = tagged_hash("QBITCOIN/address-checksum/v1", &[self.0.as_bytes()]);
+        format!("{}1{}{}", Self::HRP, self.0.to_hex(), to_hex(&check.0[..4]))
+    }
+
+    pub fn decode(s: &str) -> Option<Self> {
+        let body = s.strip_prefix("qbc1")?;
+        let raw = crate::hash::from_hex(body)?;
+        if raw.len() != 68 {
+            return None;
+        }
+        let addr = Address(Hash512(raw[..64].try_into().ok()?));
+        (addr.encode() == s).then_some(addr)
+    }
+}
+
+impl fmt::Debug for Address {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let e = self.encode();
+        write!(f, "Address({}…{})", &e[..12], &e[e.len() - 8..])
+    }
+}
+
+impl fmt::Display for Address {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.encode())
+    }
+}
+
+pub(crate) fn encode_pubkey(w: &mut Writer, pk: &PublicKey) {
+    w.u8(pk.scheme as u8).bytes(&pk.bytes);
+}
+
+pub(crate) fn decode_pubkey(r: &mut Reader) -> Result<PublicKey, DecodeError> {
+    let scheme = SigScheme::from_u8(r.u8()?).ok_or(DecodeError::Invalid("unknown sig scheme"))?;
+    let bytes = r.bytes()?;
+    Ok(PublicKey { scheme, bytes })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sign_verify_128f() {
+        let kp = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"test seed");
+        let sig = kp.sign(b"msg");
+        assert_eq!(sig.len(), SigScheme::SlhDsaShake128f.signature_len());
+        assert!(kp.public_key().verify(b"msg", &sig));
+        assert!(!kp.public_key().verify(b"msh", &sig));
+        let mut bad = sig.clone();
+        bad[100] ^= 1;
+        assert!(!kp.public_key().verify(b"msg", &bad));
+    }
+
+    #[test]
+    fn deterministic_keygen() {
+        let a = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"s");
+        let b = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"s");
+        let c = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"t");
+        assert_eq!(a.public_key(), b.public_key());
+        assert_ne!(a.public_key(), c.public_key());
+    }
+
+    #[test]
+    fn scheme_is_bound_into_address() {
+        let kp = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"s");
+        let mut pk = kp.public_key().clone();
+        let a1 = pk.address();
+        pk.scheme = SigScheme::SlhDsaShake192s;
+        assert_ne!(a1, pk.address());
+    }
+
+    #[test]
+    fn address_encoding() {
+        let kp = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"s");
+        let a = kp.address();
+        let s = a.encode();
+        assert_eq!(Address::decode(&s), Some(a));
+        let mut corrupted = s.clone().into_bytes();
+        let i = corrupted.len() - 20;
+        corrupted[i] = if corrupted[i] == b'0' { b'1' } else { b'0' };
+        assert_eq!(
+            Address::decode(std::str::from_utf8(&corrupted).unwrap()),
+            None
+        );
+    }
+}

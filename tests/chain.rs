@@ -1,0 +1,376 @@
+use qbitcoin::block::merkle_root;
+use qbitcoin::*;
+
+const T0: u64 = 1_764_892_800;
+
+fn block_on(
+    chain: &Chain,
+    prev: Hash512,
+    txs: Vec<Transaction>,
+    reward: Address,
+    tag: u64,
+) -> Block {
+    let parent = chain.block(&prev).unwrap();
+    let height = parent.txs[0].lock_time + 1;
+    let fees: u64 = txs
+        .iter()
+        .map(|t| {
+            t.inputs
+                .iter()
+                .filter_map(|i| chain.utxo(&i.prev))
+                .map(|u| u.output.value)
+                .sum::<u64>()
+                .saturating_sub(t.total_output().unwrap())
+        })
+        .sum();
+    let mut all = vec![Transaction::coinbase(
+        height,
+        vec![TxOut {
+            value: chain.params().subsidy(height) + fees,
+            address: reward,
+        }],
+    )];
+    all.extend(txs);
+    let mut b = Block {
+        header: BlockHeader {
+            version: 1,
+            prev,
+            merkle_root: merkle_root(&all.iter().map(|t| t.wtxid()).collect::<Vec<_>>()),
+            time: T0 + 600 * height as u64 + tag,
+            target: chain.expected_target(&prev),
+            nonce: 0,
+        },
+        txs: all,
+    };
+    qbitcoin::miner::mine(&mut b, 1 << 20).unwrap();
+    b
+}
+
+fn extend(chain: &mut Chain, txs: Vec<Transaction>, reward: Address) -> Block {
+    let b = block_on(chain, chain.tip(), txs, reward, 0);
+    let r = chain.submit_block(b.clone(), None).unwrap();
+    assert!(matches!(r, Accepted::NewTip { .. }), "{r:?}");
+    b
+}
+
+fn wallet(tag: u8) -> Wallet {
+    Wallet::from_seed([tag; 64], SigScheme::SlhDsaShake128f)
+}
+
+/// Chain where `alice` has mature coinbase funds.
+fn funded() -> (Chain, Wallet, Wallet) {
+    let mut chain = Chain::new(Params::regtest());
+    let alice = wallet(1);
+    let bob = wallet(2);
+    for _ in 0..3 {
+        extend(&mut chain, vec![], alice.primary_address());
+    }
+    (chain, alice, bob)
+}
+
+#[test]
+fn mine_and_pay() {
+    let (mut chain, alice, bob) = funded();
+    assert_eq!(chain.height(), 3);
+    assert_eq!(alice.balance(&chain), 150 * COIN);
+    // Heights 1 and 2 are mature for a block at height 4 (maturity 2).
+    assert_eq!(alice.spendable(&chain).len(), 2);
+
+    let tx = alice
+        .pay(&chain, bob.primary_address(), 70 * COIN, 1000)
+        .unwrap();
+    let mut pool = Mempool::new();
+    pool.add(tx.clone(), &mut chain).unwrap();
+    let b = qbitcoin::miner::build_template(&chain, &pool, alice.primary_address(), T0 + 600 * 4);
+    let mut b = b;
+    qbitcoin::miner::mine(&mut b, 1 << 20).unwrap();
+    chain.submit_block(b, None).unwrap();
+    pool.sync_with_chain(&chain);
+    assert!(pool.is_empty());
+
+    assert_eq!(bob.balance(&chain), 70 * COIN);
+    // alice: 150 + 50 (new coinbase) + 1000 fee back to herself - 70 - 1000
+    assert_eq!(alice.balance(&chain), 130 * COIN);
+}
+
+#[test]
+fn rejects_double_spend_in_mempool_and_block() {
+    let (mut chain, alice, bob) = funded();
+    let carol = wallet(3);
+    let tx1 = alice
+        .pay(&chain, bob.primary_address(), 50 * COIN, 0)
+        .unwrap();
+    let tx2 = alice
+        .pay(&chain, carol.primary_address(), 50 * COIN, 0)
+        .unwrap();
+    assert_eq!(tx1.inputs[0].prev, tx2.inputs[0].prev);
+
+    let mut pool = Mempool::new();
+    pool.add(tx1.clone(), &mut chain).unwrap();
+    assert!(matches!(
+        pool.add(tx2.clone(), &mut chain),
+        Err(mempool::MempoolError::Conflict(_))
+    ));
+
+    let b = block_on(
+        &chain,
+        chain.tip(),
+        vec![tx1.clone(), tx2.clone()],
+        alice.primary_address(),
+        0,
+    );
+    assert_eq!(chain.submit_block(b, None), Err(ChainError::DuplicateInput));
+
+    extend(&mut chain, vec![tx1], alice.primary_address());
+    let b = block_on(&chain, chain.tip(), vec![tx2], alice.primary_address(), 0);
+    assert!(matches!(
+        chain.submit_block(b, None),
+        Err(ChainError::MissingInput(_))
+    ));
+}
+
+#[test]
+fn rejects_forged_and_mismatched_witnesses() {
+    let (mut chain, alice, bob) = funded();
+    let mallory = wallet(9);
+    let honest = alice
+        .pay(&chain, bob.primary_address(), 10 * COIN, 0)
+        .unwrap();
+
+    // Mallory redirects the payment and re-signs with her own key.
+    let mut stolen = honest.clone();
+    stolen.outputs[0].address = mallory.primary_address();
+    assert!(matches!(
+        chain.check_transaction(&stolen),
+        Err(ChainError::BadSignature { .. })
+    ));
+
+    let spent = chain.utxo(&honest.inputs[0].prev).unwrap().output.clone();
+    let mk = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"mallory");
+    stolen.inputs[0].witness.public_key = mk.public_key().clone();
+    stolen.inputs[0].witness.signature =
+        mk.sign(stolen.sighash(chain.chain_id(), 0, &spent).as_bytes());
+    assert_eq!(
+        chain.check_transaction(&stolen),
+        Err(ChainError::AddressMismatch)
+    );
+
+    // Tampered signature bytes.
+    let mut tampered = honest.clone();
+    tampered.inputs[0].witness.signature[500] ^= 0x80;
+    assert!(matches!(
+        chain.check_transaction(&tampered),
+        Err(ChainError::BadSignature { .. })
+    ));
+
+    assert!(chain.check_transaction(&honest).is_ok());
+}
+
+#[test]
+fn signatures_do_not_replay_across_networks() {
+    let (chain, alice, bob) = funded();
+    let tx = alice
+        .pay(&chain, bob.primary_address(), 10 * COIN, 0)
+        .unwrap();
+    let spent = chain.utxo(&tx.inputs[0].prev).unwrap().output.clone();
+    let pk = &tx.inputs[0].witness.public_key;
+    let sig = &tx.inputs[0].witness.signature;
+    let here = tx.sighash(chain.chain_id(), 0, &spent);
+    let other = tx.sighash(&Params::mainnet().chain_id(), 0, &spent);
+    assert!(pk.verify(here.as_bytes(), sig));
+    assert!(!pk.verify(other.as_bytes(), sig));
+}
+
+#[test]
+fn disallowed_scheme_is_rejected() {
+    let mut params = Params::regtest();
+    params.allowed_schemes = vec![SigScheme::SlhDsaShake256s];
+    let mut chain = Chain::new(params);
+    let alice = wallet(1);
+    for _ in 0..3 {
+        extend(&mut chain, vec![], alice.primary_address());
+    }
+    let tx = alice
+        .pay(&chain, wallet(2).primary_address(), COIN, 0)
+        .unwrap();
+    assert_eq!(
+        chain.check_transaction(&tx),
+        Err(ChainError::SchemeNotAllowed)
+    );
+}
+
+#[test]
+fn coinbase_rules() {
+    let (mut chain, alice, _) = funded();
+    // Overpaying coinbase.
+    let mut b = block_on(&chain, chain.tip(), vec![], alice.primary_address(), 0);
+    b.txs[0].outputs[0].value += 1;
+    b.header.merkle_root = b.compute_merkle_root();
+    qbitcoin::miner::mine(&mut b, 1 << 20).unwrap();
+    assert!(matches!(
+        chain.submit_block(b, None),
+        Err(ChainError::CoinbaseOverpays { .. })
+    ));
+
+    // Immature spend: the coinbase at the tip.
+    let tip_cb = chain.block_at(chain.height()).unwrap().txs[0].txid();
+    let kp = KeyPair::from_seed(SigScheme::SlhDsaShake128f, &{
+        let mut s = [1u8; 64].to_vec();
+        s.extend_from_slice(&0u64.to_le_bytes());
+        s
+    });
+    let mut tx = Transaction {
+        version: 1,
+        inputs: vec![TxIn {
+            prev: OutPoint {
+                txid: tip_cb,
+                index: 0,
+            },
+            witness: Witness {
+                public_key: kp.public_key().clone(),
+                signature: vec![],
+            },
+        }],
+        outputs: vec![TxOut {
+            value: COIN,
+            address: alice.primary_address(),
+        }],
+        lock_time: 0,
+    };
+    let spent = chain.utxo(&tx.inputs[0].prev).unwrap().output.clone();
+    tx.inputs[0].witness.signature = kp.sign(tx.sighash(chain.chain_id(), 0, &spent).as_bytes());
+    assert!(matches!(
+        chain.check_transaction(&tx),
+        Err(ChainError::ImmatureCoinbaseSpend(_))
+    ));
+}
+
+#[test]
+fn reorg_to_heavier_branch_reverts_spends() {
+    let (mut chain, alice, bob) = funded();
+    let fork_point = chain.tip();
+    let pay = alice
+        .pay(&chain, bob.primary_address(), 20 * COIN, 0)
+        .unwrap();
+
+    // Branch A (active): includes the payment.
+    extend(&mut chain, vec![pay.clone()], alice.primary_address());
+    assert_eq!(bob.balance(&chain), 20 * COIN);
+
+    // Branch B: two empty blocks from the fork point, mined by bob.
+    let b1 = block_on(&chain, fork_point, vec![], bob.primary_address(), 1);
+    assert_eq!(
+        chain.submit_block(b1.clone(), None),
+        Ok(Accepted::SideBranch)
+    );
+    let b2 = block_on(&chain, b1.hash(), vec![], bob.primary_address(), 1);
+    assert_eq!(
+        chain.submit_block(b2.clone(), None),
+        Ok(Accepted::NewTip {
+            height: 5,
+            reorg_depth: 1
+        })
+    );
+    assert_eq!(chain.tip(), b2.hash());
+    // Payment reverted; bob now holds two coinbases instead.
+    assert_eq!(bob.balance(&chain), 100 * COIN);
+    assert_eq!(alice.balance(&chain), 150 * COIN);
+    assert!(chain.utxo(&pay.inputs[0].prev).is_some());
+
+    // The reverted payment is valid again on the new chain.
+    assert!(chain.check_transaction(&pay).is_ok());
+}
+
+#[test]
+fn invalid_heavier_branch_is_rejected_and_chain_restored() {
+    let (mut chain, alice, bob) = funded();
+    let fork_point = chain.tip();
+    extend(&mut chain, vec![], alice.primary_address());
+    let tip = chain.tip();
+
+    let b1 = block_on(&chain, fork_point, vec![], bob.primary_address(), 1);
+    chain.submit_block(b1.clone(), None).unwrap();
+    // b2 has a coinbase that overpays; PoW and merkle are fine, so it is
+    // only caught during connection.
+    let mut b2 = block_on(&chain, b1.hash(), vec![], bob.primary_address(), 1);
+    b2.txs[0].outputs[0].value += 1;
+    b2.header.merkle_root = b2.compute_merkle_root();
+    qbitcoin::miner::mine(&mut b2, 1 << 20).unwrap();
+    assert!(matches!(
+        chain.submit_block(b2.clone(), None),
+        Err(ChainError::CoinbaseOverpays { .. })
+    ));
+    assert_eq!(chain.tip(), tip);
+    assert_eq!(alice.balance(&chain), 200 * COIN);
+
+    // Descendants of the invalid block are rejected outright.
+    let b3 = block_on(&chain, b2.hash(), vec![], bob.primary_address(), 1);
+    assert_eq!(chain.submit_block(b3, None), Err(ChainError::ParentInvalid));
+}
+
+#[test]
+fn header_rules() {
+    let (mut chain, alice, _) = funded();
+    let mut b = block_on(&chain, chain.tip(), vec![], alice.primary_address(), 0);
+    b.header.time = chain.median_time_past(&chain.tip());
+    qbitcoin::miner::mine(&mut b, 1 << 20).unwrap();
+    assert_eq!(chain.submit_block(b, None), Err(ChainError::TimeTooOld));
+
+    let b = block_on(&chain, chain.tip(), vec![], alice.primary_address(), 0);
+    let now = b.header.time - qbitcoin::chain::MAX_FUTURE_BLOCK_TIME - 1;
+    assert_eq!(
+        chain.submit_block(b.clone(), Some(now)),
+        Err(ChainError::TimeTooNew)
+    );
+
+    let mut bad = b.clone();
+    bad.header.target /= 2;
+    qbitcoin::miner::mine(&mut bad, 1 << 20).unwrap();
+    assert_eq!(chain.submit_block(bad, None), Err(ChainError::BadTarget));
+
+    let mut bad = b.clone();
+    bad.txs[0].outputs[0].value -= 1;
+    assert_eq!(
+        chain.submit_block(bad, None),
+        Err(ChainError::BadMerkleRoot)
+    );
+
+    let mut orphan = b.clone();
+    orphan.header.prev = Hash512([7; 64]);
+    qbitcoin::miner::mine(&mut orphan, 1 << 20).unwrap();
+    assert_eq!(chain.submit_block(orphan, None), Err(ChainError::Orphan));
+
+    assert!(matches!(
+        chain.submit_block(b.clone(), None),
+        Ok(Accepted::NewTip { .. })
+    ));
+    assert_eq!(chain.submit_block(b, None), Ok(Accepted::AlreadyKnown));
+}
+
+#[test]
+fn block_serialization_roundtrip() {
+    let (mut chain, alice, bob) = funded();
+    let tx = alice.pay(&chain, bob.primary_address(), COIN, 10).unwrap();
+    let b = extend(&mut chain, vec![tx], alice.primary_address());
+    let bytes = b.to_bytes();
+    assert_eq!(Block::from_bytes(&bytes).unwrap(), b);
+    assert!(Block::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+    let mut extra = bytes.clone();
+    extra.push(0);
+    assert!(Block::from_bytes(&extra).is_err());
+}
+
+#[test]
+fn difficulty_retargets() {
+    let mut chain = Chain::new(Params::regtest());
+    let addr = wallet(1).primary_address();
+    let start = chain.next_target();
+    // Mine one interval at 4x the target spacing -> easier target.
+    for h in 1..=10u64 {
+        let mut b = block_on(&chain, chain.tip(), vec![], addr, 0);
+        b.header.time = T0 + 2400 * h;
+        qbitcoin::miner::mine(&mut b, 1 << 20).unwrap();
+        chain.submit_block(b, None).unwrap();
+    }
+    assert!(chain.next_target() > start);
+}

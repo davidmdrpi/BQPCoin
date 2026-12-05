@@ -1,0 +1,30 @@
+//! # QbitCoin
+//!
+//! A proof-of-work, UTXO blockchain whose every cryptographic component
+//! rests on the security of a hash function (SHAKE256), designed under
+//! the explicit assumption that **P = BQP**: anything a quantum computer
+//! can do in polynomial time, a classical one can too. In that world
+//! Shor's algorithm runs on laptops, so ECDSA, Schnorr, EdDSA, BLS,
+//! pairings, RSA and every discrete-log commitment are broken *today*.
+//!
+//! See `docs/THREAT_MODEL.md` for the full rationale.
+
+pub mod block;
+pub mod chain;
+pub mod crypto;
+pub mod encoding;
+pub mod hash;
+pub mod mempool;
+pub mod miner;
+pub mod params;
+pub mod tx;
+pub mod wallet;
+
+pub use block::{Block, BlockHeader};
+pub use chain::{Accepted, Chain, ChainError};
+pub use crypto::{Address, KeyPair, PublicKey, SigScheme};
+pub use hash::Hash512;
+pub use mempool::Mempool;
+pub use params::Params;
+pub use tx::{Amount, COIN, OutPoint, Transaction, TxIn, TxOut, Witness};
+pub use wallet::Wallet;

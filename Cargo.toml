@@ -1,0 +1,20 @@
+[package]
+name = "qbitcoin"
+version = "0.1.0"
+edition = "2024"
+description = "A post-quantum blockchain built on hash-based cryptography only, designed under the assumption P = BQP."
+repository = "https://github.com/davidmdrpi/QbitCoin"
+rust-version = "1.85"
+
+[dependencies]
+shake = "0.1"
+slh-dsa = "0.2"
+getrandom = "0.3"
+
+# SLH-DSA is far too slow unoptimised; always optimise dependencies,
+# even in debug and test builds.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.test]
+opt-level = 1
