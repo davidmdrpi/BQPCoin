@@ -340,6 +340,41 @@ fn unexpected_proof_height_is_rejected() {
     }
 }
 
+/// One proof, one byte string: an integer encoded with more bytes than it
+/// needs is refused, though postcard's decoder alone accepts it. The proof
+/// ends with `degree_bits` (8, one varint byte) and then the out-of-domain
+/// grinding witness; `degree_bits` is re-encoded as the two-byte varint
+/// `0x88 0x00`, which also means 8.
+#[test]
+fn non_minimal_integer_encodings_are_rejected() {
+    let m = msg(33, 14);
+    let digest = sha256_short(&m);
+    let proof = prove_preimage(&m, CONTEXT).unwrap();
+    let bytes = proof.to_bytes();
+    let witness_len = postcard::to_allocvec(&proof.0.ood_pow_witness)
+        .unwrap()
+        .len();
+    let at = bytes.len() - witness_len - 1;
+    assert_eq!((proof.0.degree_bits, bytes[at]), (8, 0x08));
+    let mut stretched = bytes[..at].to_vec();
+    stretched.extend_from_slice(&[0x88, 0x00]);
+    stretched.extend_from_slice(&bytes[at + 1..]);
+
+    // The bare decoder takes it, as the same proof, with nothing left over.
+    let (lenient, rest): (p3_uni_stark::Proof<bqpcoin::stark::config::ClaimConfig>, _) =
+        postcard::take_from_bytes(&stretched).unwrap();
+    assert!(rest.is_empty());
+    assert_eq!(lenient.degree_bits, 8);
+    assert!(verify_preimage(&digest, 33, CONTEXT, &StarkProof(lenient)).is_ok());
+
+    // The proof decoder doesn't.
+    assert!(matches!(
+        StarkProof::from_bytes(&stretched),
+        Err(StarkError::Encoding(_))
+    ));
+    assert!(StarkProof::from_bytes(&bytes).is_ok());
+}
+
 /// One proof, one byte string: trailing bytes are refused.
 #[test]
 fn trailing_proof_bytes_are_rejected() {

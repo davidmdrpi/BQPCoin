@@ -26,9 +26,12 @@ impl StarkProof {
         postcard::to_allocvec(&self.0).expect("proof serialises")
     }
 
-    /// Decode a proof. The bytes must be exactly one encoding: trailing
-    /// bytes are refused, so one proof has one byte string. Any well-formed
-    /// proof decodes; whether it verifies is a separate question.
+    /// Decode a proof. Only the canonical encoding is accepted: the bytes
+    /// must be exactly what [`Self::to_bytes`] gives for the decoded proof.
+    /// That refuses trailing bytes and also non-minimal integer encodings,
+    /// which postcard's decoder alone accepts. So one proof has exactly one
+    /// accepted byte string. Whether the proof verifies is a separate
+    /// question.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, StarkError> {
         let (proof, rest) =
             postcard::take_from_bytes(bytes).map_err(|e| StarkError::Encoding(e.to_string()))?;
@@ -38,7 +41,11 @@ impl StarkProof {
                 rest.len()
             )));
         }
-        Ok(StarkProof(proof))
+        let proof = StarkProof(proof);
+        if proof.to_bytes() != bytes {
+            return Err(StarkError::Encoding("non-canonical proof encoding".into()));
+        }
+        Ok(proof)
     }
 }
 

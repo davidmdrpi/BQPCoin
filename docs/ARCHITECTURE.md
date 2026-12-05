@@ -746,7 +746,9 @@ circuits get proportionally more room.
 **Verifier boundary.** The wrapper doesn't trust the proof's stated height:
 `degree_bits` must be this statement's (7 for the trace, plus 1 for
 hiding), or the proof is refused before Plonky3 sees it. A proof also has
-exactly one byte encoding: trailing bytes after it are refused.
+exactly one accepted byte encoding: the decoder re-encodes what it decoded
+and requires an exact match. That refuses trailing bytes and non-minimal
+integer encodings, which postcard's decoder alone accepts.
 
 **Zero knowledge, status (open problem 2).** Plonky3 has a hiding mode, and
 the configuration can't be built without it. Each proof draws fresh
@@ -771,8 +773,8 @@ the 33-byte compressed public key inside HASH160.
   * that edits to the message, padding, bits, carries, state, schedule and
     range break at least one constraint;
   * that proofs bind digest, length, context and profile;
-  * that tampered or extended proof bytes, and a wrong proof height, are
-    rejected.
+  * that tampered, extended or non-canonical proof bytes, and a wrong
+    proof height, are rejected.
 
 **Next gadgets,** in order:
 1. RIPEMD-160, giving HASH160 of a known public key.
