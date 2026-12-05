@@ -26,12 +26,19 @@ impl StarkProof {
         postcard::to_allocvec(&self.0).expect("proof serialises")
     }
 
-    /// Decode a proof. Any well-formed proof decodes; whether it verifies
-    /// is a separate question.
+    /// Decode a proof. The bytes must be exactly one encoding: trailing
+    /// bytes are refused, so one proof has one byte string. Any well-formed
+    /// proof decodes; whether it verifies is a separate question.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, StarkError> {
-        postcard::from_bytes(bytes)
-            .map(StarkProof)
-            .map_err(|e| StarkError::Encoding(e.to_string()))
+        let (proof, rest) =
+            postcard::take_from_bytes(bytes).map_err(|e| StarkError::Encoding(e.to_string()))?;
+        if !rest.is_empty() {
+            return Err(StarkError::Encoding(format!(
+                "{} trailing bytes after the proof",
+                rest.len()
+            )));
+        }
+        Ok(StarkProof(proof))
     }
 }
 
@@ -45,6 +52,8 @@ pub enum StarkError {
     Verify(String),
     /// The proof bytes don't decode.
     Encoding(String),
+    /// The FRI profile can't be used for this statement.
+    Profile(&'static str),
 }
 
 impl std::fmt::Display for StarkError {

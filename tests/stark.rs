@@ -2,12 +2,12 @@
 //! gadget (soundness of the AIR, and the statement's bindings).
 
 use bqpcoin::stark::config::{
-    COLLISION_RESISTANCE_BITS, Challenge, NUM_RANDOM_CODEWORDS, TARGET_SECURITY_BITS, Val,
-    fri_parameters,
+    COLLISION_RESISTANCE_BITS, CONJECTURED_128, Challenge, DEFAULT_PROFILE, FriProfile,
+    NUM_RANDOM_CODEWORDS, PROVEN_128, TARGET_SECURITY_BITS, Val, config_with,
 };
 use bqpcoin::stark::sha256::{
     MAX_MSG_LEN, Sha256Air, TRACE_HEIGHT, WIDTH, cols, digest_words, generate_trace,
-    prove_preimage, sha256_short, verify_preimage,
+    prove_preimage, prove_preimage_with, sha256_short, verify_preimage, verify_preimage_with,
 };
 use bqpcoin::stark::{StarkError, StarkProof};
 use p3_air::{AirLayout, check_all_constraints};
@@ -213,14 +213,16 @@ fn proofs_are_randomised() {
     assert_ne!(a, b);
 }
 
-/// The configuration reaches the target conjectured security for this
-/// circuit, by Plonky3's own estimator, with the commitment hash credited
-/// only its post-quantum collision resistance. The proven (list-decoding)
-/// figure is reported alongside.
-#[test]
-fn claim_config_meets_the_security_target() {
+/// What Plonky3's estimator reports for the SHA-256 circuit under
+/// `profile`: (conjectured, proven) bits. The commitment hash is credited
+/// only its post-quantum (BHT) collision resistance; query grinding is
+/// credited in full, as the estimator does (`grinding_credit` halves it, to
+/// show what it is worth against Grover). These are estimates for the
+/// FRI-based IOP, not an end-to-end bound against a quantum adversary.
+fn estimate(profile: &FriProfile, degree_bits: usize, grinding_credit: f64) -> (usize, usize) {
     let air = Sha256Air::new(33);
-    let fri = fri_parameters(());
+    let mut fri = profile.parameters(());
+    fri.query_proof_of_work_bits = (profile.query_pow_bits as f64 * grinding_credit) as usize;
     let params = StarkSecurityParams::from_air::<Val, Challenge, _>(
         fri.security_regime(),
         &air,
@@ -232,30 +234,142 @@ fn claim_config_meets_the_security_target() {
         OpeningShape::hiding(NUM_RANDOM_CODEWORDS),
         fri.grinding_sites(),
     );
-    let m = msg(33, 8);
-    let proof = prove_preimage(&m, CONTEXT).unwrap();
-    let degree_bits = proof.0.degree_bits;
-    let conjectured = ConjecturedSecurity::compute_from_params(&params, degree_bits).security_bits;
-    let proven = ProvenSecurity::compute_from_proof(degree_bits, &params).security_bits();
-    println!("SHA-256 circuit: conjectured {conjectured} bits, proven {proven} bits");
+    (
+        ConjecturedSecurity::compute_from_params(&params, degree_bits).security_bits,
+        ProvenSecurity::compute_from_proof(degree_bits, &params).security_bits(),
+    )
+}
+
+/// The default profile reaches the target by the conjectured estimate.
+#[test]
+fn default_profile_meets_the_conjectured_target() {
+    assert_eq!(DEFAULT_PROFILE, CONJECTURED_128);
+    let proof = prove_preimage(&msg(33, 8), CONTEXT).unwrap();
+    let (conjectured, proven) = estimate(&DEFAULT_PROFILE, proof.0.degree_bits, 1.0);
+    let (grover, _) = estimate(&DEFAULT_PROFILE, proof.0.degree_bits, 0.5);
+    println!(
+        "{}: Plonky3 estimator: conjectured {conjectured} bits, proven {proven} bits \
+         (conjectured {grover} with grinding at half credit)",
+        DEFAULT_PROFILE.name
+    );
     assert!(
         conjectured >= TARGET_SECURITY_BITS,
-        "conjectured security {conjectured} < {TARGET_SECURITY_BITS}"
+        "{conjectured} < {TARGET_SECURITY_BITS}"
     );
 }
 
-/// Proving and verifying times, for the record (release builds).
+/// The candidate replacement reaches the target by the *proven* estimate,
+/// with no grinding to discount, and fits the hiding budget: a proof is
+/// generated and verified under it, and it is bound to its profile.
+#[test]
+fn proven_profile_generates_verifies_and_meets_the_proven_target() {
+    assert!(PROVEN_128.fits(TRACE_HEIGHT, 2));
+    assert_eq!(PROVEN_128.query_pow_bits, 0);
+    let m = msg(33, 10);
+    let digest = sha256_short(&m);
+    let proof = prove_preimage_with(&PROVEN_128, &m, CONTEXT).unwrap();
+    verify_preimage_with(&PROVEN_128, &digest, 33, CONTEXT, &proof).unwrap();
+    let (conjectured, proven) = estimate(&PROVEN_128, proof.0.degree_bits, 1.0);
+    println!(
+        "{}: Plonky3 estimator: conjectured {conjectured} bits, proven {proven} bits; {} bytes",
+        PROVEN_128.name,
+        proof.to_bytes().len()
+    );
+    assert!(
+        proven >= TARGET_SECURITY_BITS,
+        "{proven} < {TARGET_SECURITY_BITS}"
+    );
+    // A proof only verifies under the profile it was made with.
+    assert!(verify_preimage(&digest, 33, CONTEXT, &proof).is_err());
+    let default = prove_preimage(&m, CONTEXT).unwrap();
+    assert!(verify_preimage_with(&PROVEN_128, &digest, 33, CONTEXT, &default).is_err());
+}
+
+/// `FriProfile::max_queries` is exactly the pinned hiding PCS's budget: for
+/// this 128-row trace, opened at two points, 54 queries prove and 55 are
+/// refused by Plonky3 itself. So doubling the default's 29 queries (to 58)
+/// isn't possible without another change, such as a lower rate.
+#[test]
+fn max_queries_matches_the_pinned_hiding_budget() {
+    assert_eq!(FriProfile::max_queries(TRACE_HEIGHT, 2), 54);
+    let m = msg(33, 11);
+    let raw_prove = |queries| {
+        let profile = FriProfile {
+            name: "budget-probe",
+            num_queries: queries,
+            ..CONJECTURED_128
+        };
+        p3_uni_stark::prove(
+            &config_with(&profile, "budget-probe", CONTEXT),
+            &Sha256Air::new(33),
+            generate_trace(&m),
+            &digest_words(&sha256_short(&m)),
+        )
+    };
+    assert!(raw_prove(54).is_ok());
+    let err = format!(
+        "{:?}",
+        raw_prove(55).err().expect("55 queries must be refused")
+    );
+    assert!(err.contains("HidingBudgetExceeded"), "{err}");
+    // Our own wrapper refuses before trying.
+    let doubled = FriProfile {
+        name: "doubled",
+        num_queries: 2 * CONJECTURED_128.num_queries,
+        ..CONJECTURED_128
+    };
+    assert!(!doubled.fits(TRACE_HEIGHT, 2));
+    assert!(matches!(
+        prove_preimage_with(&doubled, &m, CONTEXT),
+        Err(StarkError::Profile(_))
+    ));
+}
+
+/// The verifier pins the proof's height to this statement's (7 bits of
+/// trace, plus 1 for hiding) instead of trusting the proof's own claim.
+#[test]
+fn unexpected_proof_height_is_rejected() {
+    let m = msg(33, 12);
+    let digest = sha256_short(&m);
+    let mut proof = prove_preimage(&m, CONTEXT).unwrap();
+    assert_eq!(proof.0.degree_bits, 8);
+    for bits in [7, 9, 0, 30] {
+        proof.0.degree_bits = bits;
+        let err = verify_preimage(&digest, 33, CONTEXT, &proof).unwrap_err();
+        assert!(format!("{err}").contains("proof height"), "{bits}: {err}");
+    }
+}
+
+/// One proof, one byte string: trailing bytes are refused.
+#[test]
+fn trailing_proof_bytes_are_rejected() {
+    let m = msg(33, 13);
+    let mut bytes = prove_preimage(&m, CONTEXT).unwrap().to_bytes();
+    assert!(StarkProof::from_bytes(&bytes).is_ok());
+    bytes.push(0);
+    assert!(matches!(
+        StarkProof::from_bytes(&bytes),
+        Err(StarkError::Encoding(_))
+    ));
+}
+
+/// Proving and verifying times and proof sizes, for the record (release
+/// builds), under both profiles.
 #[test]
 fn timings() {
     let m = msg(33, 9);
     let digest = sha256_short(&m);
-    let t = std::time::Instant::now();
-    let proof = prove_preimage(&m, CONTEXT).unwrap();
-    let prove = t.elapsed();
-    let t = std::time::Instant::now();
-    verify_preimage(&digest, 33, CONTEXT, &proof).unwrap();
-    println!(
-        "SHA-256 preimage: prove {prove:?}, verify {:?}",
-        t.elapsed()
-    );
+    for profile in [CONJECTURED_128, PROVEN_128] {
+        let t = std::time::Instant::now();
+        let proof = prove_preimage_with(&profile, &m, CONTEXT).unwrap();
+        let prove = t.elapsed();
+        let t = std::time::Instant::now();
+        verify_preimage_with(&profile, &digest, 33, CONTEXT, &proof).unwrap();
+        println!(
+            "SHA-256 preimage, {}: prove {prove:?}, verify {:?}, {} bytes",
+            profile.name,
+            t.elapsed(),
+            proof.to_bytes().len()
+        );
+    }
 }

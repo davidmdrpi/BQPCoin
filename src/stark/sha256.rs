@@ -47,7 +47,9 @@ use p3_air::{Air, AirBuilder, BaseAir, WindowAccess};
 use p3_field::{Dup, PrimeCharacteristicRing};
 use p3_matrix::dense::RowMajorMatrix;
 
-use super::config::{ClaimConfig, Val, config};
+use p3_uni_stark::StarkGenericConfig;
+
+use super::config::{ClaimConfig, DEFAULT_PROFILE, FriProfile, Val, config_with};
 use super::{StarkError, StarkProof};
 
 /// The longest message that fits one block with its padding.
@@ -464,14 +466,37 @@ fn statement(msg_len: usize) -> String {
     format!("sha256-preimage/len={msg_len}")
 }
 
+/// The trace opens at two points (current and next row).
+const OPENING_POINTS: usize = 2;
+
+/// The `degree_bits` every proof of this statement has under `cfg`: the
+/// trace height, doubled by the hiding PCS's randomisation.
+pub fn expected_degree_bits(cfg: &ClaimConfig) -> usize {
+    TRACE_HEIGHT.trailing_zeros() as usize + cfg.is_zk()
+}
+
 /// Prove knowledge of `msg` (at most [`MAX_MSG_LEN`] bytes), revealing only
-/// its SHA-256 and length, bound to `context`.
+/// its SHA-256 and length, bound to `context`, under the default profile.
 pub fn prove_preimage(msg: &[u8], context: &[u8]) -> Result<StarkProof, StarkError> {
+    prove_preimage_with(&DEFAULT_PROFILE, msg, context)
+}
+
+/// [`prove_preimage`] under a given FRI profile.
+pub fn prove_preimage_with(
+    profile: &FriProfile,
+    msg: &[u8],
+    context: &[u8],
+) -> Result<StarkProof, StarkError> {
     if msg.len() > MAX_MSG_LEN {
         return Err(StarkError::Witness("message longer than one block"));
     }
+    if !profile.fits(TRACE_HEIGHT, OPENING_POINTS) {
+        return Err(StarkError::Profile(
+            "too many queries for the hiding budget",
+        ));
+    }
     let digest = sha256_short(msg);
-    let cfg: ClaimConfig = config(&statement(msg.len()), context);
+    let cfg = config_with(profile, &statement(msg.len()), context);
     let proof = p3_uni_stark::prove(
         &cfg,
         &Sha256Air::new(msg.len()),
@@ -483,8 +508,19 @@ pub fn prove_preimage(msg: &[u8], context: &[u8]) -> Result<StarkProof, StarkErr
 }
 
 /// Verify a proof that its prover knows a `msg_len`-byte message with
-/// SHA-256 `digest`, made for `context`.
+/// SHA-256 `digest`, made for `context`, under the default profile.
 pub fn verify_preimage(
+    digest: &[u8; 32],
+    msg_len: usize,
+    context: &[u8],
+    proof: &StarkProof,
+) -> Result<(), StarkError> {
+    verify_preimage_with(&DEFAULT_PROFILE, digest, msg_len, context, proof)
+}
+
+/// [`verify_preimage`] under a given FRI profile.
+pub fn verify_preimage_with(
+    profile: &FriProfile,
     digest: &[u8; 32],
     msg_len: usize,
     context: &[u8],
@@ -493,7 +529,16 @@ pub fn verify_preimage(
     if msg_len > MAX_MSG_LEN {
         return Err(StarkError::Verify("message length out of range".into()));
     }
-    let cfg = config(&statement(msg_len), context);
+    let cfg = config_with(profile, &statement(msg_len), context);
+    // The proof states its own height. The security budget assumes this
+    // gadget's, so anything else is refused here, before the backend.
+    let expected = expected_degree_bits(&cfg);
+    if proof.0.degree_bits != expected {
+        return Err(StarkError::Verify(format!(
+            "proof height 2^{} is not this statement's 2^{expected}",
+            proof.0.degree_bits
+        )));
+    }
     p3_uni_stark::verify(
         &cfg,
         &Sha256Air::new(msg_len),
