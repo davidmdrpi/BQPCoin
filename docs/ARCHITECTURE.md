@@ -160,6 +160,56 @@ addresses those directly. AI-driven cryptanalysis is a threat to
   header batches one header per core, banning the peer at the first
   failure, so an attacker wastes at most one batch of our time per IP
   address.
+
+  Two further bounds:
+  * **Memory and threads.** Every network-triggered PoW check leases a
+    scratchpad from one process-wide pool holding at most one per core
+    (`pow::with_scratchpad`). Header batches run on one fixed, process-wide
+    set of verification workers, also one per core, instead of threads
+    spawned per call. Concurrent syncs from many peers queue jobs rather than
+    multiplying threads. PoW memory is at most cores × 8 MiB and PoW threads
+    at most one per core, however many peers sync at once. Previously both
+    were peers × cores.
+    A batch counts as verified only if *every* header produced a passing
+    result. A missing result (a job that failed internally) is an internal
+    error: nothing is cached or downloaded, and the peer is not blamed.
+    Workers catch a panicking job, so the pool never shrinks.
+  * **Lower-work branches.** A peer's headers are pre-checked and buffered,
+    and their PoW is evaluated, and blocks fetched, only once the branch's
+    *claimed* work (from its pre-checked targets) exceeds our tip's. A
+    lower-work fork therefore costs only cheap checks and at most 10,000
+    buffered headers (about 1.6 MiB) per peer. A peer that exceeds that is
+    disconnected without a ban.
+    Each new page is checked only against the last buffered header, and its
+    work is added to a running total, so a branch costs one check per
+    header whatever the page size. The previous version re-checked the
+    whole buffer for every page, which was quadratic.
+  * **No duplicate work.** Each peer keeps a record of headers whose bodies
+    are queued or in flight. Re-announcing one of them is neither new nor
+    re-verified, and pages that extend one are checked against it instead
+    of triggering a re-fetch. PoW is skipped for headers already verified,
+    including by another peer's sync.
+  * **Bounded download window.** A branch that passes the work gate is
+    verified and scheduled in full, however long it is, so an honest
+    heavier fork is never dropped. Its bodies are then fetched through a
+    window of `download_window` hashes queued or in flight (default 1,024;
+    requests go out 16 at a time), and the rest wait in a backlog that
+    refills the window as bodies arrive.
+    Verified-but-unfetched headers are capped per peer, sized from the gate
+    itself: `max_pending_headers` plus one page (the largest run the gate
+    can release), plus one page of slack for new-tip announcements during a
+    long download. That is about 14,000 headers, roughly 2.8 MiB. Only a
+    peer pushing beyond that is disconnected.
+    An earlier version capped scheduling at a fixed 4,000. A heavier fork
+    that only overtook our chain after more than 4,000 buffered headers was
+    then refused outright, and the peer dropped every time.
+  * **Only requested blocks.** A block body is processed only if we asked
+    this peer for it, which happens only after the header gate and PoW
+    verification. An unsolicited body is ignored, so it can't bypass the
+    gate to cost a PoW evaluation and storage.
+    **[open]** As a result, a heavier fork that diverged more than about
+    10,000 blocks back is not followed automatically. Fixing that needs
+    header-only storage.
 * **Launch difficulty** (`MAINNET_LAUNCH_EVALS_PER_BLOCK_LOG2` in
   `src/params.rs`). The genesis target expects 2^12 evaluations per block,
   which is ten-minute blocks from about 1.2 CPU cores. `pow_limit` is 16×
@@ -297,9 +347,58 @@ signatures. That is acceptable for long-lived peer connections.
   not verified their constant-time behaviour. The Fujisaki–Okamoto
   implicit-rejection paths in particular need dudect-style testing before
   mainnet. **[open]**
+* **Constant-time behaviour at source level.** Both crates' FO checks are
+  written to be constant-time: `hqc-kem` compares the re-encryption with
+  `ctutils::CtEq` and selects the implicit-rejection key with `CtSelect`;
+  `frodo-kem-rs` uses `subtle`-style `ct_eq`. Whether optimised builds
+  preserve that is what dudect-style testing of the compiled binary must
+  establish. **[open]**
 * **This layer can fail without costing coins.** A complete transport break
   costs privacy and eclipse resistance, never funds, because blocks and
   transactions are validated independently of who relayed them.
+  Authentication can't provide integrity *after* the handshake if both KEMs
+  fall. Node identities are signature keys, which give two peers no shared
+  secret to mix into the key schedule, so an attacker holding the session
+  key could forge records. Per-record signatures would cost about 16 KB
+  each. That is why the design relies on consensus validation, not on the
+  transport, for safety.
+
+**Handshake admission (protocol v3).** Before authenticating anyone, a
+responder spends about 9.4 ms (measured on mainnet parameters): 8 ms for
+the hybrid encapsulation, plus 1.4 ms to reject a garbage SLH-DSA-192s
+signature. Without a defence, an attacker could make us spend that for
+almost nothing. So:
+1. On accepting a connection, the responder sends a **challenge** (M0),
+   SHAKE256 of a per-node secret and the current 60-second time bucket.
+   It is stateless: nothing is stored per connection.
+2. The first message (M1) must echo a current challenge from *this*
+   responder (this bucket or the previous one), plus a **work puzzle**:
+   SHAKE256 over (a commitment to the whole of M1, a nonce) must have
+   `p2p_puzzle_bits` leading zero bits. That is 18 on mainnet, about 2^18
+   small hashes or ~90 ms for the initiator, ~10× the responder's cost;
+   regtest uses 8.
+3. The responder checks both before any expensive work, at the cost of one
+   hash of the ~20 KB message plus a few small hashes. It then admits the
+   message into a **replay record**, which refuses any M1 seen before.
+
+**What the work buys.** Because the puzzle commits to the responder's own
+challenge, a solution is spent on one responder: it is useless at any other
+node, and at this one after a single use. Precomputing solutions is limited
+to the challenge's 60–120 s lifetime. An earlier version had no challenge,
+so one solved M1 could be presented once to every node in the network,
+spreading its cost across all of them.
+
+**Replay record.** Entries expire 120 s after admission, which is when their
+challenge expires anyway. They are kept in admission order, which is also
+expiry order, so purging pops only expired entries from the front. A full
+record (100,000 live entries) answers `Busy` immediately, without scanning,
+and fails closed until entries expire.
+
+The challenge costs half a round trip, and honest nodes don't notice the
+~90 ms next to ~3 s of SLH-DSA signing. Clock skew no longer matters,
+because only the responder's own clock is used. A v3 initiator talking to a
+pre-v3 responder waits for a challenge that never comes and times out
+(30 s), with no ban.
 
 ### Toolchain note: LLVM miscompilation workaround
 
@@ -345,7 +444,7 @@ make an honest or operator-pinned endpoint lead to the attacker, or
 re-point an address at an identity that will never answer there.
 
 **Gossip.**
-* Protocol version 2. The handshake rejects a version mismatch before any
+* Protocol version 3 (2 added discovery messages; 3 added the responder challenge and work puzzle). The handshake rejects a version mismatch before any
   message is exchanged, so old and new nodes part ways without decode
   errors, and without bans.
 * `Version` carries the sender's listening port. The receiver pairs it with

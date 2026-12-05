@@ -82,6 +82,17 @@ pub fn load_or_create_identity(dir: &Path, params: &Params) -> io::Result<KeyPai
     Ok(KeyPair::from_seed(params.p2p_identity_scheme, &seed))
 }
 
+/// Default for [`NodeConfig::max_pending_headers`]: lower-work headers
+/// buffered per peer while waiting to see whether its branch overtakes ours
+/// (~1.6 MiB). A branch that hasn't claimed more work than ours within this
+/// many headers is abandoned.
+pub const MAX_PENDING_HEADERS: usize = 10_000;
+
+/// Default for [`NodeConfig::download_window`]: block hashes queued or in
+/// flight per peer. Further verified headers wait in a backlog and are moved
+/// into the window as bodies arrive (requests go out 16 at a time).
+pub const DOWNLOAD_WINDOW: usize = 1024;
+
 /// Outbound queue depth per peer. A peer that can't keep up is dropped.
 const SEND_QUEUE: usize = 1024;
 const BAN_DURATION: Duration = Duration::from_secs(24 * 60 * 60);
@@ -123,6 +134,11 @@ pub struct NodeConfig {
     pub accept_private_addrs: bool,
     /// At most one outbound connection per network group (IPv4 /16).
     pub outbound_netgroup_diversity: bool,
+    /// Lower-work headers buffered per peer before giving up on its branch.
+    pub max_pending_headers: usize,
+    /// Block hashes queued or in flight per peer; the rest of a verified
+    /// branch waits in a backlog until the window has room.
+    pub download_window: usize,
 }
 
 impl NodeConfig {
@@ -145,6 +161,8 @@ impl NodeConfig {
             // one network group; public networks reject both.
             accept_private_addrs: local,
             outbound_netgroup_diversity: !local,
+            max_pending_headers: MAX_PENDING_HEADERS,
+            download_window: DOWNLOAD_WINDOW,
         }
     }
 }
@@ -211,6 +229,8 @@ struct Shared {
     next_id: AtomicU64,
     handshakes: AtomicUsize,
     shutdown: AtomicBool,
+    /// Headers submitted for PoW verification (for tests).
+    pow_headers: AtomicU64,
     addrs: Mutex<AddrBook>,
     /// Outbound dials in progress.
     dialing: Mutex<HashSet<SocketAddr>>,
@@ -219,6 +239,8 @@ struct Shared {
     seed_tries: Mutex<HashMap<SocketAddr, Instant>>,
     /// Operator-configured identity pins, keyed by canonical endpoint.
     pins: HashMap<SocketAddr, Address>,
+    /// Handshake challenges and admitted first messages (anti-DoS).
+    admission: handshake::Admission,
     local_addr: Option<SocketAddr>,
 }
 
@@ -269,6 +291,8 @@ impl Shared {
             identity: &self.config.identity,
             chain_id: self.config.params.chain_id(),
             identity_scheme: self.config.params.p2p_identity_scheme,
+            puzzle_bits: self.config.params.p2p_puzzle_bits,
+            admission: Some(&self.admission),
         }
     }
 
@@ -408,11 +432,36 @@ struct SyncState {
     /// request continues from here, along the peer's branch, rather than
     /// from our own tip, which a side-branch page leaves unchanged.
     continue_from: Option<Hash512>,
+    /// Pre-checked headers of a branch from this peer whose claimed work
+    /// does not (yet) exceed our tip's. Neither their PoW nor their blocks
+    /// are fetched until it does: a lower-work fork costs us only cheap
+    /// checks and bounded memory, never PoW evaluations or disk.
+    pending: Vec<crate::block::BlockHeader>,
+    /// Height of the last pending header, and the cumulative work the
+    /// pending branch claims up to it. Kept so each new page is checked and
+    /// summed on its own, not together with everything already buffered.
+    pending_tip_height: u32,
+    pending_work: u128,
+    /// Every header whose body is queued or in flight from this peer, with
+    /// its height and claimed cumulative work. A header in here is neither
+    /// new nor re-verified when announced again, and later pages may extend
+    /// it before its body arrives.
+    scheduled: HashMap<Hash512, Scheduled>,
+    /// Verified, scheduled hashes not yet in the download window, in order.
+    backlog: VecDeque<Hash512>,
+}
+
+struct Scheduled {
+    header: crate::block::BlockHeader,
+    height: u32,
+    work: u128,
 }
 
 enum Verdict {
     Ok,
     Misbehaved(String),
+    /// Drop the connection without a ban (unhelpful, not malicious).
+    Disconnect(String),
 }
 
 struct PeerCtx {
@@ -433,25 +482,44 @@ impl PeerCtx {
     /// Request the next batch of queued blocks, or the next round of
     /// headers once the queue has drained.
     fn pump(&mut self) {
-        if !self.sync.in_flight.is_empty() {
-            return;
-        }
-        let mut want = vec![];
-        {
-            let st = self.shared.lock();
-            while want.len() < MAX_BLOCK_REQUEST {
-                let Some(h) = self.sync.queue.pop_front() else {
+        let window = self.shared.config.download_window.max(1);
+        loop {
+            // Refill the download window from the backlog.
+            while self.sync.queue.len() + self.sync.in_flight.len() < window {
+                let Some(h) = self.sync.backlog.pop_front() else {
                     break;
                 };
-                if !st.chain.contains(&h) {
-                    want.push(h);
+                self.sync.queue.push_back(h);
+            }
+            if !self.sync.in_flight.is_empty() {
+                return;
+            }
+            let mut want = vec![];
+            {
+                let st = self.shared.lock();
+                while want.len() < MAX_BLOCK_REQUEST {
+                    let Some(h) = self.sync.queue.pop_front() else {
+                        break;
+                    };
+                    if st.chain.contains(&h) {
+                        self.sync.scheduled.remove(&h); // arrived via another peer
+                    } else {
+                        want.push(h);
+                    }
                 }
             }
+            if !want.is_empty() {
+                self.sync.in_flight.extend(want.iter().copied());
+                self.send(Message::GetBlocks(want));
+                return;
+            }
+            // Nothing to fetch in the window (all already stored): continue
+            // with the backlog, if any.
+            if self.sync.queue.is_empty() && self.sync.backlog.is_empty() {
+                break;
+            }
         }
-        if !want.is_empty() {
-            self.sync.in_flight.extend(want.iter().copied());
-            self.send(Message::GetBlocks(want));
-        } else if self.sync.more_headers {
+        if self.sync.more_headers {
             self.sync.more_headers = false;
             let mut locator: Vec<Hash512> = self.sync.continue_from.into_iter().collect();
             locator.extend(self.shared.lock().chain.locator());
@@ -515,7 +583,9 @@ impl PeerCtx {
             Message::Block(b) => return self.on_block(b),
             Message::NotFound(hs) => {
                 for h in hs {
-                    self.sync.in_flight.remove(&h);
+                    if self.sync.in_flight.remove(&h) {
+                        self.sync.scheduled.remove(&h);
+                    }
                 }
                 self.pump();
             }
@@ -641,20 +711,26 @@ impl PeerCtx {
 
     fn on_headers(&mut self, hs: Vec<crate::block::BlockHeader>) -> Verdict {
         let sh = self.shared.clone();
+        let Some(last) = hs.last().map(|h| h.hash()) else {
+            // Empty page: the peer has nothing beyond our locator. Whatever
+            // is still pending never overtook our chain; drop it.
+            self.sync.more_headers = false;
+            self.sync.continue_from = None;
+            self.sync.pending.clear();
+            self.pump();
+            return Verdict::Ok;
+        };
         let new: Vec<_> = {
             let st = sh.lock();
-            let first_new = hs.iter().position(|h| !st.chain.contains(&h.hash()));
+            // New = neither stored nor already scheduled for download.
+            let first_new = hs.iter().position(|h| {
+                let hash = h.hash();
+                !st.chain.contains(&hash) && !self.sync.scheduled.contains_key(&hash)
+            });
             match first_new {
                 Some(i) => hs[i..].to_vec(),
                 None => vec![],
             }
-        };
-        let Some(last) = hs.last().map(|h| h.hash()) else {
-            // Empty page: the peer has nothing beyond our locator.
-            self.sync.more_headers = false;
-            self.sync.continue_from = None;
-            self.pump();
-            return Verdict::Ok;
         };
         if new.is_empty() {
             // Every header is already known, but the peer's branch may
@@ -667,7 +743,50 @@ impl PeerCtx {
             self.pump();
             return Verdict::Ok;
         }
-        let pre = sh.lock().chain.precheck_headers(&new);
+        // Either this page continues this peer's pending lower-work branch
+        // (then only the page is checked, against the branch's last header),
+        // or it starts afresh from a stored block.
+        let continues_pending = self
+            .sync
+            .pending
+            .last()
+            .is_some_and(|p| p.hash() == new[0].prev);
+        if !continues_pending {
+            self.sync.pending.clear();
+        }
+        let page_work = new.iter().fold(0u128, |w, h| {
+            w.saturating_add(crate::block::work_for_target(h.target))
+        });
+        let (pre, base_height, base_work, tip_work) = {
+            let st = sh.lock();
+            if continues_pending {
+                let prev = self.sync.pending.last().expect("non-empty");
+                (
+                    st.chain
+                        .precheck_extension(prev, self.sync.pending_tip_height, &new),
+                    self.sync.pending_tip_height,
+                    self.sync.pending_work,
+                    st.chain.tip_work(),
+                )
+            } else if let Some(sc) = self.sync.scheduled.get(&new[0].prev) {
+                // Extends a header whose body is still on its way: check
+                // against it rather than treating the page as an orphan
+                // (which would re-fetch, and re-verify, what's scheduled).
+                (
+                    st.chain.precheck_extension(&sc.header, sc.height, &new),
+                    sc.height,
+                    sc.work,
+                    st.chain.tip_work(),
+                )
+            } else {
+                (
+                    st.chain.precheck_headers(&new),
+                    st.chain.height_of(&new[0].prev).unwrap_or(0),
+                    st.chain.work_of(&new[0].prev).unwrap_or(0),
+                    st.chain.tip_work(),
+                )
+            }
+        };
         match pre {
             Ok(()) => {}
             Err(ChainError::Orphan) => {
@@ -681,14 +800,101 @@ impl PeerCtx {
             }
             Err(e) => return Verdict::Misbehaved(format!("bad headers: {e}")),
         }
-        // Expensive part, done without holding the state lock.
-        if let Err(i) = pow::verify_headers(&new, &sh.config.params.pow) {
-            return Verdict::Misbehaved(format!("header {i} fails proof-of-work"));
+        // Work the branch claims, from its (pre-checked) targets. PoW is not
+        // evaluated until this exceeds our tip's work.
+        let claimed = base_work.saturating_add(page_work);
+        let run_len = self.sync.pending.len() + new.len();
+        if claimed <= tip_work {
+            if run_len > sh.config.max_pending_headers {
+                self.sync.pending.clear();
+                return Verdict::Disconnect(format!(
+                    "{run_len} headers without overtaking our chain's work"
+                ));
+            }
+            log!(
+                sh,
+                "peer {}: {run_len} header(s) on a branch with less work than ours; not fetching yet",
+                self.info.id
+            );
+            // base_height is the height just before this page.
+            self.sync.pending_tip_height = base_height + new.len() as u32;
+            self.sync.pending.extend(new);
+            self.sync.pending_work = claimed;
+            self.sync.continue_from = Some(last);
+            self.sync.more_headers = true;
+            self.pump();
+            return Verdict::Ok;
         }
-        let hashes: Vec<_> = new.iter().map(|h| h.hash()).collect();
+        let new_len = new.len();
+        let mut run = std::mem::take(&mut self.sync.pending);
+        run.extend(new);
+        // Memory cap on verified-but-unfetched headers. The largest run the
+        // work gate can hand us is `max_pending_headers` buffered headers
+        // plus one page, so an honest heavier fork always fits; one more
+        // page of slack covers new-tip announcements during a long
+        // download. Only a peer pushing beyond that is dropped.
+        let cap = sh.config.max_pending_headers + 2 * MAX_HEADERS;
+        if self.sync.scheduled.len() + run.len() > cap {
+            return Verdict::Disconnect(format!(
+                "{} verified headers awaiting download",
+                self.sync.scheduled.len() + run.len()
+            ));
+        }
+        // Heights and cumulative claimed work of each header in the run:
+        // the run ends at base_height + new_len with total `claimed`.
+        let end_height = base_height + new_len as u32;
+        let start_height = end_height + 1 - run.len() as u32;
+        let mut works = vec![0u128; run.len()];
+        let mut w = claimed;
+        for (k, h) in run.iter().enumerate().rev() {
+            works[k] = w;
+            w = w.saturating_sub(crate::block::work_for_target(h.target));
+        }
+        // PoW only for headers not already verified (e.g. by another peer's
+        // sync). Expensive part, done without holding the state lock.
+        let need: Vec<crate::block::BlockHeader> = {
+            let st = sh.lock();
+            run.iter()
+                .filter(|h| !st.chain.is_pow_verified(&h.hash()))
+                .cloned()
+                .collect()
+        };
+        sh.pow_headers
+            .fetch_add(need.len() as u64, Ordering::Relaxed);
+        match pow::verify_headers(&need, &sh.config.params.pow) {
+            Ok(()) => {}
+            Err(pow::VerifyError::Invalid(i)) => {
+                return Verdict::Misbehaved(format!("header {i} fails proof-of-work"));
+            }
+            Err(pow::VerifyError::Internal) => {
+                // Our verifier failed, not the peer: cache and schedule
+                // nothing, keep the connection, and ask again later.
+                eprintln!(
+                    "PoW verification failed internally; dropping {} header(s) from peer {}",
+                    run.len(),
+                    self.info.id
+                );
+                self.sync.continue_from = None;
+                self.sync.more_headers = true;
+                self.pump();
+                return Verdict::Ok;
+            }
+        }
+        let hashes: Vec<_> = run.iter().map(|h| h.hash()).collect();
         sh.lock().chain.mark_pow_verified(hashes.iter().copied());
         log!(sh, "peer {}: {} new header(s)", self.info.id, hashes.len());
-        self.sync.queue.extend(hashes);
+        for (k, h) in run.into_iter().enumerate() {
+            let hash = hashes[k];
+            self.sync.scheduled.insert(
+                hash,
+                Scheduled {
+                    header: h,
+                    height: start_height + k as u32,
+                    work: works[k],
+                },
+            );
+            self.sync.backlog.push_back(hash);
+        }
         self.sync.continue_from = Some(last);
         self.sync.more_headers = true;
         self.pump();
@@ -698,7 +904,22 @@ impl PeerCtx {
     fn on_block(&mut self, block: Block) -> Verdict {
         let sh = self.shared.clone();
         let hash = block.hash();
-        self.sync.in_flight.remove(&hash);
+        // Only bodies we asked for are processed. Blocks are fetched solely
+        // through the header-first path, which has already applied the
+        // claimed-work gate and verified the PoW; an unsolicited body would
+        // bypass both (PoW evaluation under the chain lock, then storage).
+        if self.sync.in_flight.remove(&hash) {
+            self.sync.scheduled.remove(&hash);
+        } else {
+            log!(
+                sh,
+                "peer {}: ignoring unrequested block {}…",
+                self.info.id,
+                &hash.to_hex()[..12]
+            );
+            self.pump();
+            return Verdict::Ok;
+        }
         let header = block.header.clone();
         let res = {
             let mut guard = sh.lock();
@@ -837,9 +1058,16 @@ fn run_peer(
                     break;
                 }
             };
-            if let Verdict::Misbehaved(why) = ctx.handle(msg) {
-                sh.ban(&info2, &why);
-                break;
+            match ctx.handle(msg) {
+                Verdict::Ok => {}
+                Verdict::Misbehaved(why) => {
+                    sh.ban(&info2, &why);
+                    break;
+                }
+                Verdict::Disconnect(why) => {
+                    log!(sh, "disconnecting peer {}: {why}", info2.id);
+                    break;
+                }
             }
         }
         sh.disconnect(info2.id);
@@ -1137,11 +1365,13 @@ impl Node {
             next_id: AtomicU64::new(1),
             handshakes: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
+            pow_headers: AtomicU64::new(0),
             addrs: Mutex::new(book),
             dialing: Mutex::new(HashSet::new()),
             anchors: Mutex::new(anchors),
             seed_tries: Mutex::new(HashMap::new()),
             pins,
+            admission: handshake::Admission::new(),
             local_addr,
         });
         let mut threads = vec![];
@@ -1180,6 +1410,12 @@ impl Node {
         expected: Option<Address>,
     ) -> Result<PeerInfo, NodeError> {
         connect_outbound(&self.shared, addr, Requested::Explicit(expected))
+    }
+
+    /// Headers this node has submitted for PoW verification.
+    #[doc(hidden)]
+    pub fn pow_headers_verified(&self) -> u64 {
+        self.shared.pow_headers.load(Ordering::Relaxed)
     }
 
     /// Number of addresses in the address book.

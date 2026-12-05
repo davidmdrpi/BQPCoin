@@ -166,6 +166,9 @@ pub struct Chain {
     /// Header hashes whose PoW was already verified (e.g. in parallel
     /// during header sync), so block submission doesn't evaluate it twice.
     pow_verified: HashSet<Hash512>,
+    /// Headers examined by the header pre-checks (for tests: sync must
+    /// check each header once, not re-check buffered runs).
+    headers_prechecked: std::sync::atomic::AtomicU64,
 }
 
 impl Chain {
@@ -213,6 +216,7 @@ impl Chain {
             sig_cache: HashSet::new(),
             last_error: None,
             pow_verified: HashSet::new(),
+            headers_prechecked: std::sync::atomic::AtomicU64::new(0),
         };
         let genesis = genesis_block(&chain.params);
         let ghash = genesis.hash();
@@ -397,6 +401,10 @@ impl Chain {
     pub fn tip_work(&self) -> u128 {
         self.entries[&self.tip()].chain_work
     }
+    /// Cumulative work of the chain ending at a stored block.
+    pub fn work_of(&self, hash: &Hash512) -> Option<u128> {
+        self.entries.get(hash).map(|e| e.chain_work)
+    }
     /// The active-chain block at `height`, read from the store.
     pub fn block_at(&self, height: u32) -> Option<Block> {
         self.active.get(height as usize).and_then(|h| self.block(h))
@@ -524,13 +532,29 @@ impl Chain {
         }
         self.check_header_basic(first)?;
         self.check_header_context(first, None)?;
-        for (i, pair) in hs.windows(2).enumerate() {
-            let (prev, h) = (&pair[0], &pair[1]);
+        self.count_prechecked(1);
+        self.precheck_extension(first, parent_height + 1, &hs[1..])
+    }
+
+    /// Pre-check headers `hs` that continue an already pre-checked run
+    /// ending in `prev` at height `prev_height`: continuity and target
+    /// rules, each header relative to its predecessor. Lets sync check a
+    /// buffered branch page by page in linear total work, without
+    /// re-checking what came before.
+    pub fn precheck_extension(
+        &self,
+        prev: &BlockHeader,
+        prev_height: u32,
+        hs: &[BlockHeader],
+    ) -> Result<(), ChainError> {
+        let mut prev = prev;
+        for (i, h) in hs.iter().enumerate() {
+            self.count_prechecked(1);
             self.check_header_basic(h)?;
             if h.prev != prev.hash() {
                 return Err(ChainError::DisconnectedHeaders);
             }
-            let height = parent_height + 2 + i as u32;
+            let height = prev_height + 1 + i as u32;
             let ok = if height.is_multiple_of(self.params.retarget_interval) {
                 // Bounds from the same function full validation uses.
                 let (hardest, easiest) = self.params.retarget_bounds(prev.target, height);
@@ -541,8 +565,27 @@ impl Chain {
             if !ok {
                 return Err(ChainError::BadTarget);
             }
+            prev = h;
         }
         Ok(())
+    }
+
+    fn count_prechecked(&self, n: u64) {
+        self.headers_prechecked
+            .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Total headers examined by the pre-checks so far.
+    #[doc(hidden)]
+    pub fn headers_prechecked(&self) -> u64 {
+        self.headers_prechecked
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether this header's PoW has already been verified (and not yet
+    /// consumed by block submission).
+    pub fn is_pow_verified(&self, hash: &Hash512) -> bool {
+        self.pow_verified.contains(hash)
     }
 
     /// Record headers whose PoW the caller has verified.

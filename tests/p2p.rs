@@ -168,6 +168,8 @@ fn peer_sending_bad_pow_is_banned() {
         identity: &me,
         chain_id: params.chain_id(),
         identity_scheme: params.p2p_identity_scheme,
+        puzzle_bits: params.p2p_puzzle_bits,
+        admission: None,
     };
     let mut est = handshake::initiate(&mut s, &cfg, Some(&a.node_id())).unwrap();
 
@@ -430,6 +432,8 @@ fn raw_client(n: &Node, tag: &str) -> (TcpStream, bqpcoin::net::handshake::Estab
         identity: &me,
         chain_id: params.chain_id(),
         identity_scheme: params.p2p_identity_scheme,
+        puzzle_bits: params.p2p_puzzle_bits,
+        admission: None,
     };
     let est = handshake::initiate(&mut s, &cfg, Some(&n.node_id())).unwrap();
     (s, est)
@@ -592,6 +596,8 @@ fn mixed_protocol_versions_part_without_ban() {
         identity: &old,
         chain_id: params.chain_id(),
         identity_scheme: params.p2p_identity_scheme,
+        puzzle_bits: params.p2p_puzzle_bits,
+        admission: None,
     };
     let old_version = handshake::PROTOCOL_VERSION - 1;
     assert!(handshake::initiate_with_version(&mut s, &cfg, None, old_version).is_err());
@@ -776,4 +782,292 @@ fn link_local_pins_on_different_interfaces_coexist() {
         Node::start(c).is_ok(),
         "distinct interfaces must not collapse into one pin"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Low-work header gate
+// ---------------------------------------------------------------------------
+
+/// A branch with less work than ours costs only cheap header checks: its
+/// PoW is never evaluated and its blocks are never fetched or stored.
+#[test]
+fn lower_work_branch_is_not_downloaded() {
+    let a = node("a-lowwork");
+    let b = node("b-lowwork");
+    mine(&a, 5, identity("ra-lw").address());
+    mine(&b, 3, identity("rb-lw").address());
+    let b_first = b.with_state(|s| s.chain.block_at(1).unwrap().hash());
+    connect(&a, &b);
+    // b reorganises onto a's heavier chain (so sync has run both ways)...
+    assert!(same_tip(&b, a.tip()));
+    std::thread::sleep(Duration::from_millis(500));
+    // ...but a never fetched b's lighter branch, and kept the peer.
+    assert!(
+        a.with_state(|s| !s.chain.contains(&b_first)),
+        "lower-work block was stored"
+    );
+    assert_eq!(a.peers().len(), 1);
+}
+
+/// A lower-work branch longer than the buffer gets the peer disconnected,
+/// not banned. Headers come from a raw client, one page at a time, taken
+/// from another node's (lighter) chain.
+#[test]
+fn oversized_lower_work_branch_disconnects_without_ban() {
+    let a = node_with("a-cap", |c| c.max_pending_headers = 2);
+    let other = node("other-cap");
+    mine(&a, 6, identity("ra-cap").address());
+    mine(&other, 4, identity("rb-cap").address());
+    let headers: Vec<BlockHeader> = other.with_state(|s| {
+        (1..=4)
+            .map(|h| s.chain.block_at(h).unwrap().header)
+            .collect()
+    });
+
+    let (mut s, mut est) = raw_client(&a, "low-work-feeder");
+    let mut dropped = false;
+    for h in &headers {
+        if est
+            .send
+            .write_record(&mut s, &Message::Headers(vec![h.clone()]).encode())
+            .is_err()
+        {
+            dropped = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        dropped || eventually(|| a.peers().is_empty()),
+        "a dropped the feeder"
+    );
+    assert!(
+        a.with_state(|s| !s.chain.contains(&headers[0].hash())),
+        "nothing stored"
+    );
+    // Not banned: the same IP can complete a handshake again.
+    let _ = raw_client(&a, "low-work-feeder-2");
+}
+
+/// Send messages on a raw connection, then wait for the node to answer a
+/// ping (so everything before it has been processed).
+fn send_and_sync(
+    s: &mut TcpStream,
+    est: &mut bqpcoin::net::handshake::Established,
+    msgs: Vec<Message>,
+    nonce: u64,
+) {
+    for m in msgs {
+        est.send.write_record(s, &m.encode()).unwrap();
+    }
+    est.send
+        .write_record(s, &Message::Ping(nonce).encode())
+        .unwrap();
+    loop {
+        if Message::decode(&est.recv.read_record(s).unwrap()).unwrap() == Message::Pong(nonce) {
+            break;
+        }
+    }
+}
+
+/// A block body nobody asked for (here: valid PoW, on a lower-work branch)
+/// is ignored: it would otherwise bypass the header gate and cost PoW
+/// evaluation and storage.
+#[test]
+fn unrequested_block_body_is_ignored() {
+    let a = node("a-unreq");
+    let other = node("other-unreq");
+    mine(&a, 5, identity("ra-unreq").address());
+    mine(&other, 2, identity("rb-unreq").address());
+    let lighter = other.with_state(|s| s.chain.block_at(1).unwrap());
+    let tip = a.tip();
+    let (mut s, mut est) = raw_client(&a, "unreq-feeder");
+    send_and_sync(&mut s, &mut est, vec![Message::Block(lighter.clone())], 1);
+    assert!(
+        a.with_state(|s| !s.chain.contains(&lighter.hash())),
+        "block index unchanged"
+    );
+    assert_eq!(a.tip(), tip);
+    assert_eq!(a.peers().len(), 1, "not a bannable offence");
+}
+
+/// Pages continuing a buffered lower-work branch are checked on their own:
+/// the number of header checks equals the number of headers, whatever the
+/// page size (re-checking the whole buffer per page would be quadratic).
+#[test]
+fn buffered_branch_is_checked_in_linear_work() {
+    let other = node("other-linear");
+    mine(&other, 6, identity("rb-linear").address());
+    let headers: Vec<BlockHeader> = other.with_state(|s| {
+        (1..=6)
+            .map(|h| s.chain.block_at(h).unwrap().header)
+            .collect()
+    });
+    for page in [1usize, 2, 3] {
+        let a = node(&format!("a-linear-{page}"));
+        mine(&a, 10, identity("ra-linear").address());
+        let before = a.with_state(|s| s.chain.headers_prechecked());
+        let (mut s, mut est) = raw_client(&a, &format!("linear-feeder-{page}"));
+        let msgs = headers
+            .chunks(page)
+            .map(|c| Message::Headers(c.to_vec()))
+            .collect();
+        send_and_sync(&mut s, &mut est, msgs, 9);
+        let checked = a.with_state(|s| s.chain.headers_prechecked()) - before;
+        assert_eq!(checked, headers.len() as u64, "page size {page}");
+        assert!(a.with_state(|s| !s.chain.contains(&headers[0].hash())));
+    }
+}
+
+/// Like `send_and_sync`, but returns every message the node sent meanwhile.
+fn send_and_collect(
+    s: &mut TcpStream,
+    est: &mut bqpcoin::net::handshake::Established,
+    msgs: Vec<Message>,
+    nonce: u64,
+) -> Vec<Message> {
+    for m in msgs {
+        est.send.write_record(s, &m.encode()).unwrap();
+    }
+    est.send
+        .write_record(s, &Message::Ping(nonce).encode())
+        .unwrap();
+    let mut seen = vec![];
+    loop {
+        let m = Message::decode(&est.recv.read_record(s).unwrap()).unwrap();
+        if m == Message::Pong(nonce) {
+            return seen;
+        }
+        seen.push(m);
+    }
+}
+
+fn block_requests(msgs: &[Message], hash: &Hash512) -> usize {
+    msgs.iter()
+        .filter(|m| matches!(m, Message::GetBlocks(hs) if hs.contains(hash)))
+        .count()
+}
+
+/// If a verification job fails internally (no result), the batch is not
+/// verified: nothing is cached as PoW-verified, nothing is downloaded, and
+/// the peer isn't blamed. Once verification works again, it recovers.
+#[test]
+fn internal_verification_failure_caches_nothing_and_blames_no_one() {
+    let a = node("a-fault");
+    let other = node("other-fault");
+    mine(&other, 1, identity("rb-fault").address());
+    let b1 = other.with_state(|s| s.chain.block_at(1).unwrap().header);
+    let h = b1.hash();
+    let (mut s, mut est) = raw_client(&a, "fault-feeder");
+
+    bqpcoin::pow::inject_verification_fault(h, true);
+    let seen = send_and_collect(
+        &mut s,
+        &mut est,
+        vec![Message::Headers(vec![b1.clone()])],
+        1,
+    );
+    bqpcoin::pow::inject_verification_fault(h, false);
+    assert!(
+        a.with_state(|st| !st.chain.is_pow_verified(&h)),
+        "not marked verified"
+    );
+    assert_eq!(block_requests(&seen, &h), 0, "nothing scheduled");
+    assert_eq!(a.peers().len(), 1, "peer not blamed");
+
+    let seen = send_and_collect(&mut s, &mut est, vec![Message::Headers(vec![b1])], 2);
+    assert!(a.with_state(|st| st.chain.is_pow_verified(&h)));
+    assert_eq!(
+        block_requests(&seen, &h),
+        1,
+        "recovers once verification works"
+    );
+}
+
+/// Announcing the same valid header twice before its body arrives costs one
+/// PoW verification and one body request.
+#[test]
+fn repeated_announcement_is_verified_and_requested_once() {
+    let a = node("a-dup");
+    let other = node("other-dup");
+    mine(&other, 1, identity("rb-dup").address());
+    let block = other.with_state(|s| s.chain.block_at(1).unwrap());
+    let h = block.hash();
+    let (mut s, mut est) = raw_client(&a, "dup-feeder");
+    let before = a.pow_headers_verified();
+    let seen = send_and_collect(
+        &mut s,
+        &mut est,
+        vec![
+            Message::Headers(vec![block.header.clone()]),
+            Message::Headers(vec![block.header.clone()]),
+        ],
+        1,
+    );
+    assert_eq!(a.pow_headers_verified() - before, 1, "one PoW verification");
+    assert_eq!(block_requests(&seen, &h), 1, "one body request");
+    // Delivering the body completes it.
+    send_and_collect(&mut s, &mut est, vec![Message::Block(block)], 2);
+    assert!(a.with_state(|st| st.chain.contains(&h)));
+}
+
+/// The reviewer's scenario, scaled down through `download_window`: our
+/// branch has 4 blocks after the fork, the peer's has 5 at the same
+/// difficulty, served in pages of 2, 2 and 1. The first two pages only tie
+/// our work and are buffered; the fifth header overtakes it, one block
+/// beyond the window. The node must not drop the peer: it schedules the
+/// whole verified branch, fetches through the window, then the backlog,
+/// and reorganises.
+#[test]
+fn heavier_fork_longer_than_download_window_drains() {
+    let a = node_with("a-window", |c| c.download_window = 4);
+    let other = node("other-window");
+    mine(&a, 4, identity("ra-window").address());
+    mine(&other, 5, identity("rb-window").address());
+    let blocks: Vec<Block> =
+        other.with_state(|s| (1..=5).map(|h| s.chain.block_at(h).unwrap()).collect());
+    let headers: Vec<BlockHeader> = blocks.iter().map(|b| b.header.clone()).collect();
+    let by_hash: std::collections::HashMap<Hash512, Block> =
+        blocks.iter().map(|b| (b.hash(), b.clone())).collect();
+
+    let (mut s, mut est) = raw_client(&a, "window-feeder");
+    let pages = vec![
+        Message::Headers(headers[0..2].to_vec()),
+        Message::Headers(headers[2..4].to_vec()),
+        Message::Headers(headers[4..5].to_vec()),
+    ];
+    let mut requested = send_and_collect(&mut s, &mut est, pages, 1);
+    let mut max_batch = 0;
+    let mut nonce = 2;
+    // Serve every requested body until the node has nothing outstanding.
+    loop {
+        let wanted: Vec<Hash512> = requested
+            .iter()
+            .filter_map(|m| match m {
+                Message::GetBlocks(hs) => Some(hs.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        if wanted.is_empty() {
+            break;
+        }
+        max_batch = max_batch.max(wanted.len());
+        let bodies = wanted
+            .iter()
+            .map(|h| Message::Block(by_hash[h].clone()))
+            .collect();
+        requested = send_and_collect(&mut s, &mut est, bodies, nonce);
+        nonce += 1;
+    }
+    assert!(
+        max_batch <= 4,
+        "never more than the window outstanding ({max_batch})"
+    );
+    assert_eq!(
+        a.tip(),
+        (5, headers[4].hash()),
+        "reorganised onto the heavier fork"
+    );
+    assert_eq!(a.peers().len(), 1, "peer kept");
 }

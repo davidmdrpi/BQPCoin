@@ -26,6 +26,28 @@ nothing but SHAKE256:
 | Peer discovery | Identity-pinned address gossip, keyed new/tried address book (eclipse-resistant), one outbound per /16, persisted anchors |
 | Commitments | Domain-separated Merkle trees (no CVE-2012-2459 duplication) |
 
+**Signature-scheme agility.** An address commits to `(scheme ‖ public key)`,
+and the scheme byte is only revealed when the output is spent. The scheme
+IDs are:
+* `0x01` SLH-DSA-SHAKE-128f
+* `0x02` 192s
+* `0x03` 256s
+* `0x04` 128s
+
+Mainnet currently accepts 192s and 256s. New schemes can be added as new
+IDs without touching existing outputs, and an output can never be
+reinterpreted under a different parameter set.
+
+**Security levels by layer, deliberately different.**
+* **Consensus** protects permanent value, so it is sized for NIST
+  category 5: 512-bit SHAKE256 digests and SLH-DSA-256s by default (192s,
+  category 3, also accepted).
+* **P2P transport** protects ephemeral session privacy, and a break costs
+  privacy, never coins. It uses category-3 KEMs (FrodoKEM-976 ⊕ HQC-192)
+  and ChaCha20-Poly1305, whose 256-bit keys leave 128-bit security against
+  Grover. Category-5 KEMs would add ~25 KB to every handshake for a
+  property consensus doesn't depend on.
+
 * **[docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)**: the two adversaries,
   and which primitives fall or survive against each.
 * **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**: the design (consensus
@@ -111,9 +133,16 @@ crash-safe persistent storage, and an encrypted, authenticated P2P network
 with header-first sync and peer discovery. What does not exist yet: a
 persisted mempool, a mainnet seed list and an RPC/wallet interface.
 
-The P2P KEM crates (`frodo-kem-rs`, `hqc-kem` release candidate) are
-unaudited. `.cargo/config.toml` works around an LLVM miscompilation seen in
-release builds; see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §5.
+The P2P KEM crates (`frodo-kem-rs`, and `hqc-kem`, a release candidate)
+are pure Rust and unaudited. Their Fujisaki–Okamoto re-encryption checks use
+constant-time comparison and selection at the source level; constant-time
+behaviour of the compiled code is not yet verified.
+
+Separately, `.cargo/config.toml` works around an LLVM miscompilation that
+rustc 1.97 produced in release builds of *our own* SLH-DSA wrapper
+(`PublicKey::verify_with_context`), not in the KEM crates. CI runs the full
+suite in release mode for this reason. See
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §5.
 
 ## Roadmap
 

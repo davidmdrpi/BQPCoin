@@ -87,6 +87,17 @@ See ARCHITECTURE.md §6 for claims based on seed knowledge instead.
 | SLH-DSA-SHAKE-192s (mainnet allowed) | n = 24 B | Category 3 | Category 3 |
 | SLH-DSA-SHAKE-128s / 128f | n = 16 B | Category 1 | Category 1 (AES-128 equivalent). Not spendable on mainnet; see ARCHITECTURE.md §2 |
 
+**On the BHT figure.** "≥ 170-bit" is the *query* bound for
+Brassard–Høyer–Tapp collision search on a 512-bit digest: 2^(512/3) quantum
+queries. It is a conservative floor, because BHT needs those queries made
+against a table of about 2^(n/3) entries held in quantum-accessible memory
+(QRAM). Under realistic cost models that charge for hardware as well as
+time (time × area), BHT does not beat classical parallel collision search,
+which costs about 2^(n/2) = 2^256 for a 512-bit digest (Bernstein, "Cost
+analysis of hash collisions", 2009). The practical collision margin is
+therefore well above 170 bits; the table quotes the conservative
+query-model number.
+
 ## 4. What no design survives
 
 * **P = NP.** One-way functions would not exist, and no cryptocurrency of
