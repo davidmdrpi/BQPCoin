@@ -27,6 +27,8 @@ fn node_with(tag: &str, f: impl FnOnce(&mut NodeConfig)) -> Node {
     // Automatic outbound connections are off unless a test turns them on,
     // so that peer sets in the other tests stay deterministic.
     c.target_outbound = 0;
+    c.target_block_relay = 0;
+    c.feeler_interval = None;
     f(&mut c);
     Node::start(c).unwrap()
 }
@@ -1070,4 +1072,235 @@ fn heavier_fork_longer_than_download_window_drains() {
         "reorganised onto the heavier fork"
     );
     assert_eq!(a.peers().len(), 1, "peer kept");
+}
+
+// ---------------------------------------------------------------------------
+// Eclipse resistance: claim correction, block-relay-only, feelers, eviction
+// ---------------------------------------------------------------------------
+
+/// Start a node with a data dir whose address book is pre-seeded with
+/// `entries` (as if learned from gossip).
+fn node_with_book(
+    tag: &str,
+    entries: Vec<bqpcoin::net::addrman::PeerAddr>,
+    f: impl FnOnce(&mut NodeConfig),
+) -> (Node, std::path::PathBuf) {
+    use bqpcoin::net::addrman::AddrBook;
+    use bqpcoin::net::node::load_or_create_identity;
+    let mut rnd = [0u8; 8];
+    getrandom::fill(&mut rnd).unwrap();
+    let dir = std::env::temp_dir().join(format!("bqpcoin-{tag}-{}", u64::from_le_bytes(rnd)));
+    let params = Params::regtest();
+    let id = load_or_create_identity(&dir, &params).unwrap();
+    let mut book = AddrBook::new(true);
+    for pa in entries {
+        book.add(pa, "10.99.0.1".parse().unwrap(), now_secs());
+    }
+    std::fs::write(dir.join("peers.dat"), book.encode()).unwrap();
+    let mut c = NodeConfig::new(params, id);
+    c.data_dir = Some(dir.clone());
+    c.listen = Some("127.0.0.1:0".parse().unwrap());
+    c.target_outbound = 0;
+    c.target_block_relay = 0;
+    c.feeler_interval = None;
+    f(&mut c);
+    (Node::start(c).unwrap(), dir)
+}
+
+/// Gossip named a synthetic identity for an honest, never-verified
+/// address. The first dial meets the real (authenticated) identity: the
+/// false claim is corrected without charging the address, and the next dial
+/// connects right away instead of waiting out a retry backoff.
+#[test]
+fn false_gossip_claim_is_corrected_and_peer_reached() {
+    use bqpcoin::net::addrman::PeerAddr;
+    let honest = node("honest-claim");
+    let ep = honest.local_addr().unwrap();
+    let lie = PeerAddr {
+        addr: ep,
+        node_id: Some(identity("synthetic").address()),
+        last_seen: now_secs(),
+    };
+    let (b, dir) = node_with_book("claim", vec![lie], |c| c.target_outbound = 1);
+    assert!(
+        eventually(|| has_peer(&b, honest.node_id())),
+        "reached despite the false claim"
+    );
+    let (pa, verified, _) = b.address_status(&ep).unwrap();
+    assert_eq!(pa.node_id, Some(honest.node_id()));
+    assert!(verified);
+    drop(b);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A real block-relay-only outbound connection: flagged on both sides,
+/// carries blocks, not transactions. A full-relay peer is the control.
+#[test]
+fn block_relay_only_links_carry_blocks_not_transactions() {
+    let a = node("a-br");
+    let full = node("full-br");
+    connect(&full, &a);
+    let b = node_with("b-br", |c| {
+        c.target_block_relay = 1;
+        c.seeds = vec![(a.local_addr().unwrap(), Some(a.node_id()))];
+    });
+    assert!(eventually(|| has_peer(&b, a.node_id())));
+    assert!(b.peers()[0].block_relay_only && !b.peers()[0].inbound);
+    assert!(eventually(|| a
+        .peers()
+        .iter()
+        .any(|p| p.identity == b.node_id() && p.block_relay_only)));
+
+    let alice = Wallet::from_seed([1; 64], SigScheme::SlhDsaShake128f);
+    mine(&a, 3, alice.primary_address());
+    assert!(same_tip(&b, a.tip()), "blocks flow");
+    assert!(same_tip(&full, a.tip()));
+
+    let tx = a
+        .with_state(|s| alice.pay(&s.chain, identity("payee").address(), COIN, 0))
+        .unwrap();
+    let txid = a.submit_tx(tx).unwrap();
+    assert!(
+        full.wait_until(WAIT, |s| s.mempool.contains(&txid)),
+        "control peer gets the tx"
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        b.with_state(|s| !s.mempool.contains(&txid)),
+        "block-relay peer doesn't"
+    );
+}
+
+/// Address and transaction gossip skip a peer that declared its link
+/// block-relay-only. Raw clients advertise no listening address, so the
+/// node's address book is empty when `d` arrives and `d` is always stored
+/// fresh: the relay decision is deterministic.
+#[test]
+fn block_relay_only_peer_gets_no_address_or_tx_gossip() {
+    let a = node("a-br2");
+    let version = |block_relay_only| Message::Version {
+        best_height: 0,
+        best_hash: bqpcoin::chain::genesis_block(&Params::regtest()).hash(),
+        user_agent: "raw".into(),
+        listen_port: 0,
+        block_relay_only,
+    };
+    let (mut sb, mut eb) = raw_client(&a, "raw-block-relay");
+    let (mut sf, mut ef) = raw_client(&a, "raw-full-relay");
+    send_and_collect(&mut sb, &mut eb, vec![version(true)], 1);
+    send_and_collect(&mut sf, &mut ef, vec![version(false)], 1);
+    assert!(eventually(|| a
+        .peers()
+        .iter()
+        .filter(|p| p.block_relay_only)
+        .count()
+        == 1));
+
+    // A newcomer announces itself; a transaction is announced too.
+    let d = node("d-br2");
+    connect(&d, &a);
+    let d_addr = d.local_addr().unwrap();
+    assert!(eventually(|| a.known_address(&d_addr).is_some()));
+    let alice = Wallet::from_seed([3; 64], SigScheme::SlhDsaShake128f);
+    mine(&a, 3, alice.primary_address());
+    let tx = a
+        .with_state(|s| alice.pay(&s.chain, identity("payee2").address(), COIN, 0))
+        .unwrap();
+    let txid = a.submit_tx(tx).unwrap();
+
+    let got_addr = |msgs: &[Message]| {
+        msgs.iter()
+            .any(|m| matches!(m, Message::Addr(l) if l.iter().any(|p| p.addr == d_addr)))
+    };
+    let got_inv = |msgs: &[Message]| {
+        msgs.iter()
+            .any(|m| matches!(m, Message::InvTx(ids) if ids.contains(&txid)))
+    };
+    let full_seen = send_and_collect(&mut sf, &mut ef, vec![], 2);
+    let block_seen = send_and_collect(&mut sb, &mut eb, vec![], 2);
+    assert!(
+        got_addr(&full_seen) && got_inv(&full_seen),
+        "full-relay peer gets both"
+    );
+    assert!(
+        !block_seen
+            .iter()
+            .any(|m| matches!(m, Message::Addr(_) | Message::InvTx(_))),
+        "block-relay peer gets neither"
+    );
+    assert!(
+        block_seen.iter().any(|m| matches!(m, Message::Headers(_))),
+        "but does get block announcements"
+    );
+}
+
+/// A feeler tests an unverified address, promotes it to the tried table,
+/// and disconnects.
+#[test]
+fn feeler_verifies_and_promotes_then_disconnects() {
+    use bqpcoin::net::addrman::PeerAddr;
+    let h = node("feeler-target");
+    let ep = h.local_addr().unwrap();
+    let entry = PeerAddr {
+        addr: ep,
+        node_id: Some(h.node_id()),
+        last_seen: now_secs(),
+    };
+    let (a, dir) = node_with_book("feeler", vec![entry], |c| {
+        c.feeler_interval = Some(Duration::from_millis(100));
+    });
+    assert!(!a.address_status(&ep).unwrap().2, "starts in the new table");
+    assert!(
+        eventually(|| a.address_status(&ep).is_some_and(|(_, v, t)| v && t)),
+        "verified and tried"
+    );
+    assert!(
+        eventually(|| a.peers().is_empty() && h.peers().is_empty()),
+        "feeler disconnected"
+    );
+    drop(a);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn connect_in_order(a: &Node, tags: &[&str]) -> Vec<Node> {
+    tags.iter()
+        .map(|t| {
+            let p = node(t);
+            connect(&p, a);
+            assert!(eventually(|| has_peer(a, p.node_id())));
+            std::thread::sleep(Duration::from_millis(20)); // distinct ages
+            p
+        })
+        .collect()
+}
+
+/// With inbound slots full, a newcomer (after its handshake) evicts the
+/// youngest unprotected inbound peer.
+#[test]
+fn full_node_evicts_for_newcomer() {
+    let a = node_with("a-evict", |c| c.max_inbound = 4);
+    let ps = connect_in_order(&a, &["p1-ev", "p2-ev", "p3-ev", "p4-ev"]);
+    let p5 = node("p5-ev");
+    connect(&p5, &a);
+    assert!(eventually(
+        || has_peer(&a, p5.node_id()) && !has_peer(&a, ps[3].node_id())
+    ));
+    assert_eq!(a.peers().len(), 4);
+}
+
+/// A peer that recently gave us a new block is protected from eviction.
+#[test]
+fn recent_block_relayer_survives_eviction() {
+    let a = node_with("a-evict2", |c| c.max_inbound = 4);
+    let ps = connect_in_order(&a, &["q1-ev", "q2-ev", "q3-ev", "q4-ev"]);
+    // q4, the youngest, delivers a new tip.
+    ps[3].mine_block(identity("q4-reward").address()).unwrap();
+    assert!(same_tip(&a, ps[3].tip()));
+    let q5 = node("q5-ev");
+    connect(&q5, &a);
+    assert!(eventually(
+        || has_peer(&a, q5.node_id()) && !has_peer(&a, ps[2].node_id())
+    ));
+    assert!(has_peer(&a, ps[3].node_id()), "block relayer kept");
+    assert_eq!(a.peers().len(), 4);
 }

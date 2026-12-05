@@ -23,20 +23,24 @@ nothing but SHAKE256:
 | Proof-of-work | SeqMem-SHAKE: 8 MiB data-dependent scratchpad, 2^18 chained hashes per evaluation, to limit Grover miners |
 | Consensus | Most-cumulative-work fork choice, retargeting, undo-based reorgs |
 | P2P transport | FrodoKEM-976 ⊕ HQC-192 ephemeral KEM, SLH-DSA node identities, ChaCha20-Poly1305 records, header-first sync |
-| Peer discovery | Identity-pinned address gossip, keyed new/tried address book (eclipse-resistant), one outbound per /16, persisted anchors |
+| Peer discovery | Identity-pinned address gossip, keyed new/tried address book (eclipse-resistant), one outbound per network group (IPv4 /16, IPv6 /32), persisted anchors, block-relay-only and feeler connections, diversity-based inbound eviction |
 | Commitments | Domain-separated Merkle trees (no CVE-2012-2459 duplication) |
 
 **Signature-scheme agility.** An address commits to `(scheme ‖ public key)`,
-and the scheme byte is only revealed when the output is spent. The scheme
-IDs are:
-* `0x01` SLH-DSA-SHAKE-128f
-* `0x02` 192s
-* `0x03` 256s
-* `0x04` 128s
+and the scheme byte is only revealed when the output is spent. The
+SLH-DSA-SHAKE scheme IDs are:
+* `0x01` (128f)
+* `0x02` (192s)
+* `0x03` (256s)
+* `0x04` (128s)
 
-Mainnet currently accepts 192s and 256s. New schemes can be added as new
-IDs without touching existing outputs, and an output can never be
-reinterpreted under a different parameter set.
+Mainnet consensus currently accepts `0x02` (192s) and `0x03` (256s). This is
+a validity rule (`Params::allowed_schemes`), not mempool policy. `0x01`
+(128f) and `0x04` (128s) are enabled on regtest only, where the tests use
+128f because it signs fastest.
+
+New schemes can be added as new IDs without touching existing outputs, and
+an output can never be reinterpreted under a different parameter set.
 
 **Security levels by layer, deliberately different.**
 * **Consensus** protects permanent value, so it is sized for NIST
@@ -123,7 +127,7 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `src/net/addrman.rs` | Address book: keyed new/tried buckets, network groups, persistence |
 | `tests/chain.rs` | Tests: payments, double-spends, forgeries, replay, reorgs, invalid branches, bad PoW, retargeting, sync helpers |
 | `tests/storage.rs` | Persistence: restart, reorg after restart, invalid status, failure injection, network binding |
-| `tests/p2p.rs` | Networking tests over localhost: sync, batched headers, tx/block relay, multi-hop, cross-node reorg, identity pinning, banning, discovery, seeds, anchors, address flooding |
+| `tests/p2p.rs` | Networking tests over localhost: sync, batched headers, tx/block relay, multi-hop, cross-node reorg, identity pinning, banning, discovery, seeds, anchors, address flooding, block-relay-only links, feelers, inbound eviction, false-claim correction |
 
 ## Status
 
@@ -148,10 +152,8 @@ suite in release mode for this reason. See
 
 Details and status are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-1. Further eclipse resistance: block-relay-only and feeler connections,
-   inbound eviction by peer diversity.
-2. A zero-knowledge FRI-STARK proof of seed possession for claiming BTC
+1. A zero-knowledge FRI-STARK proof of seed possession for claiming BTC
    snapshot balances without ECDSA.
-3. A block-wide STARK aggregating SLH-DSA signatures, for throughput.
-4. Hash-based multisig and timelock scripts.
-5. Re-tuning PoW parameters from concrete quantum resource estimates.
+2. A block-wide STARK aggregating SLH-DSA signatures, for throughput.
+3. Hash-based multisig and timelock scripts.
+4. Re-tuning PoW parameters from concrete quantum resource estimates.
