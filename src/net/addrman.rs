@@ -98,6 +98,19 @@ pub fn decode_socket_addr(r: &mut Reader) -> Result<SocketAddr, DecodeError> {
     Ok(SocketAddr::new(ip, port))
 }
 
+/// The canonical form of an endpoint: an IPv4-mapped IPv6 address
+/// (`[::ffff:a.b.c.d]:p`) becomes plain IPv4 (`a.b.c.d:p`). Both forms
+/// reach the same listener, so everything keyed by endpoint (the address
+/// book, identity pins, bans) uses this form.
+pub fn canonical_endpoint(a: SocketAddr) -> SocketAddr {
+    SocketAddr::new(canonical(a.ip()), a.port())
+}
+
+/// Canonical form of an IP address (see [`canonical_endpoint`]).
+pub fn canonical_ip(ip: IpAddr) -> IpAddr {
+    canonical(ip)
+}
+
 fn canonical(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => v6
@@ -266,17 +279,21 @@ impl AddrBook {
     }
 
     pub fn get(&self, addr: &SocketAddr) -> Option<&PeerAddr> {
-        self.entries.get(addr).map(|e| &e.pa)
+        self.entries.get(&canonical_endpoint(*addr)).map(|e| &e.pa)
     }
 
     /// Whether the entry's node ID has been proven by a handshake.
     pub fn is_verified(&self, addr: &SocketAddr) -> bool {
-        self.entries.get(addr).is_some_and(|e| e.verified)
+        self.entries
+            .get(&canonical_endpoint(*addr))
+            .is_some_and(|e| e.verified)
     }
 
     /// Whether the entry is in the tried table.
     pub fn is_tried(&self, addr: &SocketAddr) -> bool {
-        self.entries.get(addr).is_some_and(|e| e.tried)
+        self.entries
+            .get(&canonical_endpoint(*addr))
+            .is_some_and(|e| e.tried)
     }
 
     /// Bucket indices (new or tried) currently occupied.
@@ -372,7 +389,8 @@ impl AddrBook {
     /// claim stands until a handshake verifies an identity. Otherwise a
     /// peer could re-point an honest address at an identity that will
     /// never answer there, burning its retries.
-    pub fn add(&mut self, pa: PeerAddr, source: IpAddr, now: u64) -> bool {
+    pub fn add(&mut self, mut pa: PeerAddr, source: IpAddr, now: u64) -> bool {
+        pa.addr = canonical_endpoint(pa.addr);
         if !self.acceptable(&pa.addr) || !timestamp_ok(pa.last_seen, now) {
             return false;
         }
@@ -398,7 +416,7 @@ impl AddrBook {
 
     /// Record a connection attempt (call before dialling).
     pub fn mark_attempt(&mut self, addr: &SocketAddr, now: u64) {
-        if let Some(e) = self.entries.get_mut(addr) {
+        if let Some(e) = self.entries.get_mut(&canonical_endpoint(*addr)) {
             e.attempts = e.attempts.saturating_add(1);
             e.last_try = now;
         }
@@ -411,33 +429,58 @@ impl AddrBook {
     /// incumbent. Then the incumbent keeps its slot, its verified ID, and
     /// its place, and the newcomer stays verified in the new table. Only a
     /// terrible incumbent is replaced.
+    ///
+    /// An endpoint the book didn't know yet (a seed or manual connection)
+    /// goes straight to the tried table when its tried slot is free; it is
+    /// only placed in the new table if the tried slot is held by a healthy
+    /// incumbent. It is left out only if both slots hold healthy entries.
     pub fn mark_good(&mut self, addr: &SocketAddr, node_id: Address, now: u64) {
-        if !self.acceptable(addr) {
+        let addr = canonical_endpoint(*addr);
+        if !self.acceptable(&addr) {
             return;
         }
-        if !self.entries.contains_key(addr) {
+        let tslot = self.tried_slot(&addr);
+        let tried_free = |b: &AddrBook| match b.tried_slots[tslot] {
+            None => true,
+            Some(occ) => occ == addr || b.entries.get(&occ).is_none_or(|o| o.is_terrible(now)),
+        };
+        if !self.entries.contains_key(&addr) {
             let e = Entry {
                 pa: PeerAddr {
-                    addr: *addr,
+                    addr,
                     node_id: Some(node_id),
                     last_seen: now,
                 },
-                last_try: 0,
-                last_success: 0,
+                last_try: now,
+                last_success: now,
                 attempts: 0,
                 tried: false,
                 slot: 0,
                 source_group: netgroup(&addr.ip()),
-                verified: false,
+                verified: true,
             };
-            if !self.place_new(e, now) {
-                // No room anywhere without evicting a healthy entry; the
-                // connection itself is unaffected (and anchors persist it).
-                return;
+            if tried_free(self) {
+                if let Some(occ) = self.tried_slots[tslot] {
+                    self.remove(&occ); // terrible incumbent
+                }
+                self.tried_slots[tslot] = Some(addr);
+                self.entries.insert(
+                    addr,
+                    Entry {
+                        tried: true,
+                        slot: tslot,
+                        ..e
+                    },
+                );
+            } else {
+                // Healthy tried incumbent: fall back to the new table, and
+                // give up only if that slot is healthy too.
+                self.place_new(e, now);
             }
+            return;
         }
         {
-            let e = self.entries.get_mut(addr).expect("present");
+            let e = self.entries.get_mut(&addr).expect("present");
             e.pa.node_id = Some(node_id);
             e.verified = true;
             e.pa.last_seen = now;
@@ -448,21 +491,20 @@ impl AddrBook {
                 return;
             }
         }
-        let slot = self.tried_slot(addr);
-        if let Some(occ) = self.tried_slots[slot] {
-            if self.entries.get(&occ).is_some_and(|o| !o.is_terrible(now)) {
-                return; // healthy incumbent wins; newcomer stays in new
-            }
+        if !tried_free(self) {
+            return; // healthy incumbent wins; newcomer stays (verified) in new
+        }
+        if let Some(occ) = self.tried_slots[tslot] {
             self.remove(&occ);
         }
-        let mut e = self.entries.remove(addr).expect("present");
-        if self.new_slots[e.slot] == Some(*addr) {
+        let mut e = self.entries.remove(&addr).expect("present");
+        if self.new_slots[e.slot] == Some(addr) {
             self.new_slots[e.slot] = None;
         }
         e.tried = true;
-        e.slot = slot;
-        self.tried_slots[slot] = Some(*addr);
-        self.entries.insert(*addr, e);
+        e.slot = tslot;
+        self.tried_slots[tslot] = Some(addr);
+        self.entries.insert(addr, e);
     }
 
     /// Pick an address to dial: tried and new tables with equal chance,
@@ -553,7 +595,8 @@ impl AddrBook {
         let n = r.count(1 + 4 + 2 + 1 + 8 + 8 + 8 + 4 + 1 + 1 + 1)?;
         let mut tried = vec![];
         for _ in 0..n {
-            let pa = PeerAddr::decode(&mut r)?;
+            let mut pa = PeerAddr::decode(&mut r)?;
+            pa.addr = canonical_endpoint(pa.addr);
             let (last_try, last_success, attempts) = (r.u64()?, r.u64()?, r.u32()?);
             let in_tried = r.u8()? == 1;
             let verified = r.u8()? == 1;
@@ -843,6 +886,69 @@ mod tests {
         assert!(b.get(&y).is_none(), "newcomer not stored");
         assert!(b.is_tried(&x) && b.get(&x).unwrap().node_id == Some(id(1)));
         assert_eq!(b.get(&z).unwrap().node_id, Some(id(3)));
+    }
+
+    /// A seed or manual connection to an endpoint the book didn't know,
+    /// whose new-table slot is taken but whose tried slot is free, is
+    /// recorded in tried (it was previously dropped).
+    #[test]
+    fn unknown_verified_endpoint_uses_free_tried_slot() {
+        let mut b = AddrBook::new(false);
+        let y: SocketAddr = "44.44.0.1:9333".parse().unwrap();
+        let ys = b.new_slot(&y, &netgroup(&y.ip()));
+        let z = (0..65_536u32)
+            .map(|i| SocketAddr::new(Ipv4Addr::new(44, 44, (i >> 8) as u8, i as u8).into(), 9333))
+            .find(|a| *a != y && b.new_slot(a, &netgroup(&y.ip())) == ys)
+            .expect("slot collision exists");
+        assert!(b.add(
+            PeerAddr {
+                addr: z,
+                node_id: Some(id(3)),
+                last_seen: NOW
+            },
+            y.ip(),
+            NOW
+        ));
+        assert!(b.tried_slots[b.tried_slot(&y)].is_none());
+        b.mark_good(&y, id(2), NOW);
+        assert!(b.is_tried(&y) && b.is_verified(&y));
+        assert_eq!(b.get(&y).unwrap().node_id, Some(id(2)));
+        assert_eq!(
+            b.get(&z).unwrap().node_id,
+            Some(id(3)),
+            "new-table occupant untouched"
+        );
+    }
+
+    /// Both forms of an IPv4 endpoint are one entry.
+    #[test]
+    fn mapped_and_plain_ipv4_are_one_entry() {
+        let mut b = AddrBook::new(false);
+        let plain: SocketAddr = "8.8.4.4:9333".parse().unwrap();
+        let mapped: SocketAddr = "[::ffff:8.8.4.4]:9333".parse().unwrap();
+        assert_eq!(canonical_endpoint(mapped), plain);
+        assert!(b.add(
+            PeerAddr {
+                addr: mapped,
+                node_id: Some(id(1)),
+                last_seen: NOW
+            },
+            "9.9.9.9".parse().unwrap(),
+            NOW
+        ));
+        assert!(!b.add(
+            PeerAddr {
+                addr: plain,
+                node_id: Some(id(2)),
+                last_seen: NOW
+            },
+            "9.9.9.9".parse().unwrap(),
+            NOW
+        ));
+        assert_eq!(b.len(), 1);
+        assert_eq!(b.get(&plain).unwrap().node_id, Some(id(1)));
+        b.mark_good(&mapped, id(1), NOW);
+        assert!(b.is_verified(&plain) && b.is_tried(&plain));
     }
 
     /// A terrible incumbent is replaced.

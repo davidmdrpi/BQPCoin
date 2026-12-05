@@ -324,8 +324,17 @@ Implemented in `src/net/addrman.rs` (the address book) and
   identity expected there. An entry without one is a protocol violation.
 * The connection manager only dials book entries that have an ID, and pins
   it in the handshake.
-* An operator-configured pin (`--seed ID@host:port`) overrides whatever the
-  book or anchors say about that endpoint.
+* An operator-configured pin (`--seed ID@host:port`) overrides any learned
+  identity on **every** dial path (book, anchors, seeds and manual
+  `connect`). The pin is resolved once, in the common outbound handshake
+  path, on the *canonical* endpoint. An IPv4-mapped IPv6 address is the
+  same endpoint as its IPv4 form, and is dialled as IPv4.
+* A manual dial that requests a different identity than the configured pin
+  is refused (`PinConflict`). Conflicting pins for one endpoint, in any
+  address form, are a startup configuration error.
+* The address book, peer addresses and the ban list all key on canonical
+  endpoints, so the mapped form can't dodge a ban or create a duplicate
+  entry.
 * An entry's ID is set by the first claim and never changed by later
   gossip. Once a handshake proves it, the entry is *verified*. Verification
   is tracked independently of table membership, so it survives an entry
@@ -362,6 +371,9 @@ re-point an address at an identity that will never answer there.
 * An occupied slot is only taken over from a "terrible" entry (stale for 30
   days, or failing repeatedly). A test floods 50,000 addresses from one /16
   and checks that no honest entry is evicted.
+* **A verified endpoint the book didn't know** (from a seed or a manual
+  connection) goes straight to the tried table if its tried slot is free,
+  even when its new-table slot is taken.
 * **Tried-slot collisions keep a healthy incumbent.** The newly verified
   address stays, still verified, in the new table. Only a terrible
   incumbent is replaced, and nothing healthy is ever dropped to make room.

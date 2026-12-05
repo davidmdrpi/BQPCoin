@@ -25,7 +25,10 @@
 //! persist in the data directory, so a restarted node reconnects to the
 //! peers it trusted before rather than to whatever it hears first.
 
-use super::addrman::{AddrBook, Exclusions, PeerAddr, is_fresh, netgroup, random_u64};
+use super::addrman::{
+    AddrBook, Exclusions, PeerAddr, canonical_endpoint, canonical_ip, is_fresh, netgroup,
+    random_u64,
+};
 use super::handshake::{self, Established, HandshakeConfig, HandshakeError};
 use super::message::{MAX_ADDR, MAX_BLOCK_REQUEST, MAX_HEADERS, MAX_LOCATOR, Message};
 use super::transport::CipherState;
@@ -152,6 +155,13 @@ pub enum NodeError {
     Handshake(HandshakeError),
     Banned,
     AlreadyConnected(Address),
+    /// A dial asked for a different identity than the one the operator
+    /// configured for that endpoint.
+    PinConflict {
+        endpoint: SocketAddr,
+        configured: Box<Address>,
+        requested: Box<Address>,
+    },
     TooManyPeers,
     ShuttingDown,
 }
@@ -207,6 +217,8 @@ struct Shared {
     /// Anchors from the last run, tried before the address book.
     anchors: Mutex<Vec<PeerAddr>>,
     seed_tries: Mutex<HashMap<SocketAddr, Instant>>,
+    /// Operator-configured identity pins, keyed by canonical endpoint.
+    pins: HashMap<SocketAddr, Address>,
     local_addr: Option<SocketAddr>,
 }
 
@@ -261,11 +273,12 @@ impl Shared {
     }
 
     fn is_banned(&self, ip: &IpAddr) -> bool {
+        let ip = canonical_ip(*ip);
         let mut b = self.banned.lock().unwrap();
-        match b.get(ip) {
+        match b.get(&ip) {
             Some(until) if *until > Instant::now() => true,
             Some(_) => {
-                b.remove(ip);
+                b.remove(&ip);
                 false
             }
             None => false,
@@ -282,7 +295,7 @@ impl Shared {
         self.banned
             .lock()
             .unwrap()
-            .insert(peer.addr.ip(), Instant::now() + BAN_DURATION);
+            .insert(canonical_ip(peer.addr.ip()), Instant::now() + BAN_DURATION);
         self.disconnect(peer.id);
     }
 
@@ -754,7 +767,7 @@ fn run_peer(
     est: Established,
     inbound: bool,
 ) -> Result<PeerInfo, NodeError> {
-    let addr = stream.peer_addr()?;
+    let addr = canonical_endpoint(stream.peer_addr()?);
     let identity = est.peer_address();
     let id = shared.next_id.fetch_add(1, Ordering::Relaxed);
     let info = PeerInfo {
@@ -880,6 +893,13 @@ fn accept_loop(shared: Arc<Shared>, listener: TcpListener) {
 
 /// Dial `addr`, run the handshake (pinning `expected` if given) and start
 /// the peer. Successful outbound connections are recorded as tried.
+///
+/// This is the single place every outbound dial (address book, anchors,
+/// seeds, manual `connect`) goes through, so it is where the identity pin
+/// is resolved: the endpoint is canonicalised (an IPv4-mapped IPv6 address
+/// becomes plain IPv4, and is dialled in that form), and an
+/// operator-configured pin for it overrides a learned identity. A request
+/// for a *different* identity than the configured one is refused.
 fn connect_outbound(
     shared: &Arc<Shared>,
     addr: SocketAddr,
@@ -888,6 +908,18 @@ fn connect_outbound(
     if shared.shutdown.load(Ordering::Relaxed) {
         return Err(NodeError::ShuttingDown);
     }
+    let addr = canonical_endpoint(addr);
+    let expected = match (shared.pins.get(&addr), expected) {
+        (Some(pin), Some(req)) if *pin != req => {
+            return Err(NodeError::PinConflict {
+                endpoint: addr,
+                configured: Box::new(*pin),
+                requested: Box::new(req),
+            });
+        }
+        (Some(pin), _) => Some(*pin),
+        (None, req) => req,
+    };
     if shared.is_banned(&addr.ip()) {
         return Err(NodeError::Banned);
     }
@@ -942,39 +974,31 @@ fn next_dial(shared: &Shared) -> Option<(SocketAddr, Option<Address>)> {
             && !id.is_some_and(|i| ex.node_ids.contains(&i))
             && !ex.groups.contains(&netgroup(&a.ip()))
     };
-    // An operator-configured pin for an endpoint takes precedence over
-    // whatever the book (gossip) or anchors say about it.
-    let pin = |addr: &SocketAddr, learned: Option<Address>| {
-        shared
-            .config
-            .seeds
-            .iter()
-            .find_map(|(a, id)| if a == addr { *id } else { None })
-            .or(learned)
-    };
+    // Identities returned here are what was *learned*; connect_outbound
+    // replaces them with any configured pin for the endpoint.
     // 1. Anchors from the previous run.
     {
         let mut anchors = shared.anchors.lock().unwrap();
         while let Some(a) = anchors.pop() {
-            let id = pin(&a.addr, a.node_id);
-            if id.is_some() && usable(&a.addr, &id) {
-                return Some((a.addr, id));
+            let ep = canonical_endpoint(a.addr);
+            if a.node_id.is_some() && usable(&ep, &a.node_id) {
+                return Some((ep, a.node_id));
             }
         }
     }
-    // 2. The address book (entries always carry an ID to pin).
+    // 2. The address book (entries always carry an ID).
     let now = now_secs();
     if let Some(pa) = shared.addrs.lock().unwrap().select(now, &ex) {
-        let id = pin(&pa.addr, pa.node_id);
-        return Some((pa.addr, id));
+        return Some((pa.addr, pa.node_id));
     }
     // 3. Seeds, with a retry delay.
     let mut tries = shared.seed_tries.lock().unwrap();
     for (addr, id) in &shared.config.seeds {
-        let due = tries.get(addr).is_none_or(|t| t.elapsed() >= SEED_RETRY);
-        if due && usable(addr, id) {
-            tries.insert(*addr, Instant::now());
-            return Some((*addr, *id));
+        let ep = canonical_endpoint(*addr);
+        let due = tries.get(&ep).is_none_or(|t| t.elapsed() >= SEED_RETRY);
+        if due && usable(&ep, id) {
+            tries.insert(ep, Instant::now());
+            return Some((ep, *id));
         }
     }
     None
@@ -1058,6 +1082,19 @@ impl Node {
             None => None,
         };
         let now = now_secs();
+        // Identity pins from configuration, by canonical endpoint. Two
+        // pins for the same endpoint (in any address form) must agree.
+        let mut pins: HashMap<SocketAddr, Address> = HashMap::new();
+        for (addr, id) in &config.seeds {
+            if let Some(id) = id {
+                let ep = canonical_endpoint(*addr);
+                if pins.insert(ep, *id).is_some_and(|prev| prev != *id) {
+                    return Err(invalid(format!(
+                        "conflicting identity pins configured for {ep}"
+                    )));
+                }
+            }
+        }
         let accept_private = config.accept_private_addrs;
         let (book, anchors) = match &config.data_dir {
             Some(dir) => {
@@ -1086,6 +1123,7 @@ impl Node {
             dialing: Mutex::new(HashSet::new()),
             anchors: Mutex::new(anchors),
             seed_tries: Mutex::new(HashMap::new()),
+            pins,
             local_addr,
         });
         let mut threads = vec![];

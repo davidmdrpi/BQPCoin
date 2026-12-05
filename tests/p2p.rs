@@ -638,3 +638,79 @@ fn hostile_addr_timestamp_leaves_node_usable() {
     );
     assert_eq!(a.peers().len(), 1);
 }
+
+/// The operator pins an endpoint to an honest identity, written in one
+/// address form; an impostor listens there. Every dial path (address
+/// book, seed list, manual connect) through the *other* form (IPv4 vs
+/// IPv4-mapped IPv6) must still enforce the pin. Conflicting configured
+/// pins are refused at startup.
+#[test]
+fn configured_pin_applies_to_every_dial_path_and_address_form() {
+    use bqpcoin::net::addrman::{AddrBook, PeerAddr};
+    use bqpcoin::net::node::load_or_create_identity;
+    let honest = identity("honest-2").address();
+    let impostor = node("impostor-2");
+    let plain = impostor.local_addr().unwrap();
+    let mapped: std::net::SocketAddr = format!("[::ffff:127.0.0.1]:{}", plain.port())
+        .parse()
+        .unwrap();
+    let params = Params::regtest();
+
+    // Conflicting pins for one endpoint, in different forms, are refused.
+    let mut c = NodeConfig::new(params.clone(), identity("conflict"));
+    c.seeds = vec![(plain, Some(honest)), (mapped, Some(impostor.node_id()))];
+    assert_eq!(
+        Node::start(c).err().unwrap().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+
+    for (pinned_form, other_form) in [(plain, mapped), (mapped, plain)] {
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd).unwrap();
+        let dir = std::env::temp_dir().join(format!("bqpcoin-pin2-{}", u64::from_le_bytes(rnd)));
+        let id = load_or_create_identity(&dir, &params).unwrap();
+        // Address book: gossip named the impostor's ID under the other form.
+        let mut book = AddrBook::new(true);
+        book.add(
+            PeerAddr {
+                addr: other_form,
+                node_id: Some(impostor.node_id()),
+                last_seen: now_secs(),
+            },
+            "127.0.0.1".parse().unwrap(),
+            now_secs(),
+        );
+        std::fs::write(dir.join("peers.dat"), book.encode()).unwrap();
+
+        let mut c = NodeConfig::new(params.clone(), id);
+        c.data_dir = Some(dir.clone());
+        c.target_outbound = 1;
+        // Seed list: the pin in one form, and the other form unpinned.
+        c.seeds = vec![(pinned_form, Some(honest)), (other_form, None)];
+        let b = Node::start(c).unwrap();
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(
+            !has_peer(&b, impostor.node_id()),
+            "book/seed dial reached the impostor (pin written as {pinned_form})"
+        );
+
+        // Manual connect through the other form.
+        assert!(matches!(
+            b.connect(other_form, Some(impostor.node_id())),
+            Err(NodeError::PinConflict { .. })
+        ));
+        match b.connect(other_form, None) {
+            Err(NodeError::Handshake(handshake::HandshakeError::UnexpectedPeer {
+                expected,
+                got,
+            })) => {
+                assert_eq!(*expected, honest);
+                assert_eq!(*got, impostor.node_id());
+            }
+            other => panic!("manual unpinned dial via {other_form}: {other:?}"),
+        }
+        assert!(!has_peer(&b, impostor.node_id()));
+        drop(b);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
