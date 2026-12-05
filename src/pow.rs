@@ -212,24 +212,92 @@ pub fn mine_header(header: &mut BlockHeader, p: &PowParams, max_tries: u64) -> O
     None
 }
 
-/// Verify the PoW of many headers using all cores. Work proceeds in
-/// batches of one header per core and stops at the first failure, so a
-/// peer sending invalid headers wastes at most one batch of our time.
+// ---------------------------------------------------------------------------
+// Process-wide verification workers
+// ---------------------------------------------------------------------------
+//
+// Header PoW is verified by a fixed set of worker threads (one per core),
+// shared by every caller. Concurrent syncs from many peers queue jobs here
+// instead of each spawning its own threads, so the number of verification
+// threads (and their stacks) is bounded as well as the scratchpads.
+
+type Job = Box<dyn FnOnce() + Send + 'static>;
+
+struct Workers {
+    tx: Mutex<std::sync::mpsc::Sender<Job>>,
+    size: usize,
+    active: std::sync::atomic::AtomicUsize,
+    peak: std::sync::atomic::AtomicUsize,
+}
+
+static WORKERS: OnceLock<Workers> = OnceLock::new();
+
+fn workers() -> &'static Workers {
+    WORKERS.get_or_init(|| {
+        let size = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        let rx = std::sync::Arc::new(Mutex::new(rx));
+        for i in 0..size {
+            let rx = rx.clone();
+            std::thread::Builder::new()
+                .name(format!("bqp-pow-{i}"))
+                .spawn(move || {
+                    loop {
+                        let job = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                        match job {
+                            Ok(job) => job(),
+                            Err(_) => break,
+                        }
+                    }
+                })
+                .expect("spawn PoW worker");
+        }
+        Workers {
+            tx: Mutex::new(tx),
+            size,
+            active: Default::default(),
+            peak: Default::default(),
+        }
+    })
+}
+
+/// (worker threads, peak simultaneously running verification jobs).
+#[doc(hidden)]
+pub fn worker_stats() -> (usize, usize) {
+    let w = workers();
+    (w.size, w.peak.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Verify the PoW of many headers on the shared worker set. Work proceeds
+/// in batches of one header per worker and stops at the first failure, so
+/// a peer sending invalid headers wastes at most one batch of our time.
 /// Returns the index of the first invalid header.
 pub fn verify_headers(headers: &[BlockHeader], p: &PowParams) -> Result<(), usize> {
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
-    for (b, batch) in headers.chunks(threads).enumerate() {
-        let bad = std::thread::scope(|s| {
-            let hs: Vec<_> = batch
-                .iter()
-                .map(|h| s.spawn(move || meets_target(h, p)))
-                .collect();
-            hs.into_iter().position(|h| !h.join().unwrap())
-        });
-        if let Some(i) = bad {
-            return Err(b * threads + i);
+    use std::sync::atomic::Ordering::Relaxed;
+    let w = workers();
+    for (b, batch) in headers.chunks(w.size).enumerate() {
+        let (rtx, rrx) = std::sync::mpsc::channel();
+        for (i, h) in batch.iter().enumerate() {
+            let (h, p, rtx) = (h.clone(), *p, rtx.clone());
+            let job: Job = Box::new(move || {
+                let w = workers();
+                let now = w.active.fetch_add(1, Relaxed) + 1;
+                w.peak.fetch_max(now, Relaxed);
+                let ok = meets_target(&h, &p);
+                w.active.fetch_sub(1, Relaxed);
+                let _ = rtx.send((i, ok));
+            });
+            w.tx.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .send(job)
+                .expect("PoW workers alive");
+        }
+        drop(rtx);
+        let first_bad = rrx.iter().filter(|(_, ok)| !ok).map(|(i, _)| i).min();
+        if let Some(i) = first_bad {
+            return Err(b * w.size + i);
         }
     }
     Ok(())
@@ -323,6 +391,33 @@ mod tests {
         });
         let (_, peak) = pool_stats();
         assert!(peak <= cap, "peak {peak} > cap {cap}");
+    }
+
+    /// Many concurrent header syncs share the fixed worker set: the number
+    /// of verification threads, and of jobs running at once, never exceeds
+    /// one per core.
+    #[test]
+    fn concurrent_header_verification_uses_bounded_workers() {
+        let mut hs = vec![];
+        for n in 0..6 {
+            let mut h = header(n * 1000);
+            mine_header(&mut h, &P, 1000).unwrap();
+            hs.push(h);
+        }
+        let (size, _) = worker_stats();
+        assert_eq!(
+            size,
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+        );
+        std::thread::scope(|s| {
+            for _ in 0..size * 4 {
+                s.spawn(|| assert_eq!(verify_headers(&hs, &P), Ok(())));
+            }
+        });
+        let (_, peak) = worker_stats();
+        assert!(peak <= size, "peak running jobs {peak} > workers {size}");
     }
 
     #[test]

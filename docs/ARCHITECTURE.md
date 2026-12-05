@@ -162,17 +162,28 @@ addresses those directly. AI-driven cryptanalysis is a threat to
   address.
 
   Two further bounds:
-  * **Memory.** Every network-triggered PoW check leases a scratchpad from
-    one process-wide pool holding at most one per core (`pow::with_scratchpad`).
-    PoW memory is therefore at most cores × 8 MiB, however many peers sync
-    at once, and the buffers are reused. Previously it was
-    peers × cores × 8 MiB.
+  * **Memory and threads.** Every network-triggered PoW check leases a
+    scratchpad from one process-wide pool holding at most one per core
+    (`pow::with_scratchpad`). Header batches run on one fixed, process-wide
+    set of verification workers, also one per core, instead of threads
+    spawned per call. Concurrent syncs from many peers queue jobs rather than
+    multiplying threads. PoW memory is at most cores × 8 MiB and PoW threads
+    at most one per core, however many peers sync at once. Previously both
+    were peers × cores.
   * **Lower-work branches.** A peer's headers are pre-checked and buffered,
     and their PoW is evaluated, and blocks fetched, only once the branch's
     *claimed* work (from its pre-checked targets) exceeds our tip's. A
     lower-work fork therefore costs only cheap checks and at most 10,000
     buffered headers (about 1.6 MiB) per peer. A peer that exceeds that is
     disconnected without a ban.
+    Each new page is checked only against the last buffered header, and its
+    work is added to a running total, so a branch costs one check per
+    header whatever the page size. The previous version re-checked the
+    whole buffer for every page, which was quadratic.
+  * **Only requested blocks.** A block body is processed only if we asked
+    this peer for it, which happens only after the header gate and PoW
+    verification. An unsolicited body is ignored, so it can't bypass the
+    gate to cost a PoW evaluation and storage.
     **[open]** As a result, a heavier fork that diverged more than about
     10,000 blocks back is not followed automatically. Fixing that needs
     header-only storage.
@@ -329,26 +340,42 @@ signatures. That is acceptable for long-lived peer connections.
   each. That is why the design relies on consensus validation, not on the
   transport, for safety.
 
-**Handshake anti-DoS (protocol v3).** Before authenticating anyone, a
+**Handshake admission (protocol v3).** Before authenticating anyone, a
 responder spends about 9.4 ms (measured on mainnet parameters): 8 ms for
 the hybrid encapsulation, plus 1.4 ms to reject a garbage SLH-DSA-192s
-signature. Without a defence, an attacker replaying one first message and
-one garbage signature could make us spend that for almost nothing. So the
-first message now carries:
-* a **timestamp**, which must be within ±5 minutes;
-* a **work puzzle**: SHAKE256 over (a commitment to the message, a nonce)
-  must have `p2p_puzzle_bits` leading zero bits. That is 18 on mainnet,
-  about 2^18 small hashes or ~90 ms for the initiator, ~10× the
-  responder's cost; regtest uses 8.
+signature. Without a defence, an attacker could make us spend that for
+almost nothing. So:
+1. On accepting a connection, the responder sends a **challenge** (M0),
+   SHAKE256 of a per-node secret and the current 60-second time bucket.
+   It is stateless: nothing is stored per connection.
+2. The first message (M1) must echo a current challenge from *this*
+   responder (this bucket or the previous one), plus a **work puzzle**:
+   SHAKE256 over (a commitment to the whole of M1, a nonce) must have
+   `p2p_puzzle_bits` leading zero bits. That is 18 on mainnet, about 2^18
+   small hashes or ~90 ms for the initiator, ~10× the responder's cost;
+   regtest uses 8.
+3. The responder checks both before any expensive work, at the cost of one
+   hash of the ~20 KB message plus a few small hashes. It then admits the
+   message into a **replay record**, which refuses any M1 seen before.
 
-The responder checks both before any expensive work. It costs one hash of
-the ~20 KB message, plus one small hash. A **replay cache** keyed by the
-message commitment refuses any first message seen before. The solution is
-bound to the message's fresh ephemeral key and nonce, so it can't be
-reused. The cache holds at most 100,000 entries, purges entries older than
-the window, and fails closed (`Busy`) when full of live ones. No extra round
-trip is needed. Honest nodes don't notice the ~90 ms next to the ~3 s of
-SLH-DSA signing.
+**What the work buys.** Because the puzzle commits to the responder's own
+challenge, a solution is spent on one responder: it is useless at any other
+node, and at this one after a single use. Precomputing solutions is limited
+to the challenge's 60–120 s lifetime. An earlier version had no challenge,
+so one solved M1 could be presented once to every node in the network,
+spreading its cost across all of them.
+
+**Replay record.** Entries expire 120 s after admission, which is when their
+challenge expires anyway. They are kept in admission order, which is also
+expiry order, so purging pops only expired entries from the front. A full
+record (100,000 live entries) answers `Busy` immediately, without scanning,
+and fails closed until entries expire.
+
+The challenge costs half a round trip, and honest nodes don't notice the
+~90 ms next to ~3 s of SLH-DSA signing. Clock skew no longer matters,
+because only the responder's own clock is used. A v3 initiator talking to a
+pre-v3 responder waits for a challenge that never comes and times out
+(30 s), with no ban.
 
 ### Toolchain note: LLVM miscompilation workaround
 
@@ -394,7 +421,7 @@ make an honest or operator-pinned endpoint lead to the attacker, or
 re-point an address at an identity that will never answer there.
 
 **Gossip.**
-* Protocol version 3 (2 added discovery messages; 3 added the handshake puzzle). The handshake rejects a version mismatch before any
+* Protocol version 3 (2 added discovery messages; 3 added the responder challenge and work puzzle). The handshake rejects a version mismatch before any
   message is exchanged, so old and new nodes part ways without decode
   errors, and without bans.
 * `Version` carries the sender's listening port. The receiver pairs it with

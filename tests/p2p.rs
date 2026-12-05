@@ -169,7 +169,7 @@ fn peer_sending_bad_pow_is_banned() {
         chain_id: params.chain_id(),
         identity_scheme: params.p2p_identity_scheme,
         puzzle_bits: params.p2p_puzzle_bits,
-        replay: None,
+        admission: None,
     };
     let mut est = handshake::initiate(&mut s, &cfg, Some(&a.node_id())).unwrap();
 
@@ -433,7 +433,7 @@ fn raw_client(n: &Node, tag: &str) -> (TcpStream, bqpcoin::net::handshake::Estab
         chain_id: params.chain_id(),
         identity_scheme: params.p2p_identity_scheme,
         puzzle_bits: params.p2p_puzzle_bits,
-        replay: None,
+        admission: None,
     };
     let est = handshake::initiate(&mut s, &cfg, Some(&n.node_id())).unwrap();
     (s, est)
@@ -597,7 +597,7 @@ fn mixed_protocol_versions_part_without_ban() {
         chain_id: params.chain_id(),
         identity_scheme: params.p2p_identity_scheme,
         puzzle_bits: params.p2p_puzzle_bits,
-        replay: None,
+        admission: None,
     };
     let old_version = handshake::PROTOCOL_VERSION - 1;
     assert!(handshake::initiate_with_version(&mut s, &cfg, None, old_version).is_err());
@@ -847,4 +847,74 @@ fn oversized_lower_work_branch_disconnects_without_ban() {
     );
     // Not banned: the same IP can complete a handshake again.
     let _ = raw_client(&a, "low-work-feeder-2");
+}
+
+/// Send messages on a raw connection, then wait for the node to answer a
+/// ping (so everything before it has been processed).
+fn send_and_sync(
+    s: &mut TcpStream,
+    est: &mut bqpcoin::net::handshake::Established,
+    msgs: Vec<Message>,
+    nonce: u64,
+) {
+    for m in msgs {
+        est.send.write_record(s, &m.encode()).unwrap();
+    }
+    est.send
+        .write_record(s, &Message::Ping(nonce).encode())
+        .unwrap();
+    loop {
+        if Message::decode(&est.recv.read_record(s).unwrap()).unwrap() == Message::Pong(nonce) {
+            break;
+        }
+    }
+}
+
+/// A block body nobody asked for (here: valid PoW, on a lower-work branch)
+/// is ignored: it would otherwise bypass the header gate and cost PoW
+/// evaluation and storage.
+#[test]
+fn unrequested_block_body_is_ignored() {
+    let a = node("a-unreq");
+    let other = node("other-unreq");
+    mine(&a, 5, identity("ra-unreq").address());
+    mine(&other, 2, identity("rb-unreq").address());
+    let lighter = other.with_state(|s| s.chain.block_at(1).unwrap());
+    let tip = a.tip();
+    let (mut s, mut est) = raw_client(&a, "unreq-feeder");
+    send_and_sync(&mut s, &mut est, vec![Message::Block(lighter.clone())], 1);
+    assert!(
+        a.with_state(|s| !s.chain.contains(&lighter.hash())),
+        "block index unchanged"
+    );
+    assert_eq!(a.tip(), tip);
+    assert_eq!(a.peers().len(), 1, "not a bannable offence");
+}
+
+/// Pages continuing a buffered lower-work branch are checked on their own:
+/// the number of header checks equals the number of headers, whatever the
+/// page size (re-checking the whole buffer per page would be quadratic).
+#[test]
+fn buffered_branch_is_checked_in_linear_work() {
+    let other = node("other-linear");
+    mine(&other, 6, identity("rb-linear").address());
+    let headers: Vec<BlockHeader> = other.with_state(|s| {
+        (1..=6)
+            .map(|h| s.chain.block_at(h).unwrap().header)
+            .collect()
+    });
+    for page in [1usize, 2, 3] {
+        let a = node(&format!("a-linear-{page}"));
+        mine(&a, 10, identity("ra-linear").address());
+        let before = a.with_state(|s| s.chain.headers_prechecked());
+        let (mut s, mut est) = raw_client(&a, &format!("linear-feeder-{page}"));
+        let msgs = headers
+            .chunks(page)
+            .map(|c| Message::Headers(c.to_vec()))
+            .collect();
+        send_and_sync(&mut s, &mut est, msgs, 9);
+        let checked = a.with_state(|s| s.chain.headers_prechecked()) - before;
+        assert_eq!(checked, headers.len() as u64, "page size {page}");
+        assert!(a.with_state(|s| !s.chain.contains(&headers[0].hash())));
+    }
 }

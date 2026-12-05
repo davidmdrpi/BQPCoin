@@ -5,7 +5,9 @@
 //! rests on SHAKE256 alone: the same assumption as consensus.
 //!
 //! ```text
-//! I → R  M1: magic, version, chain_id, nonce_i, ephemeral hybrid KEM public key
+//! R → I  M0: challenge = H(responder secret, time bucket)       (stateless)
+//! I → R  M1: magic, version, chain_id, nonce_i, ephemeral hybrid KEM public key,
+//!            challenge, puzzle nonce                          (I: solves puzzle)
 //! R → I  M2: nonce_r, hybrid ciphertext                       (R: encapsulate, ~ms)
 //!            K = hybrid shared secret; handshake keys = XOF(K, H(M1‖M2))
 //! I → R  M3: AEAD{ id_I, SLH-DSA_I(H(M1‖M2)) }               (I: signs first)
@@ -25,6 +27,11 @@
 //! * **DoS ordering:** the responder's only work before the initiator has
 //!   paid for an SLH-DSA signature is one hybrid encapsulation (milliseconds).
 //! * **Network separation:** the chain ID is in M1 and in every signature.
+//! * **Admission control:** before the ~8 ms encapsulation, the responder
+//!   requires M1 to echo one of *its own* current challenges and to solve a
+//!   work puzzle over M1, and it never accepts the same M1 twice. The
+//!   puzzle's work is therefore spent per responder: a solved M1 is useless
+//!   at any other node, and at this node after one use.
 
 use super::kem::{self, EphemeralKeyPair, HybridCiphertext, HybridPublicKey, KemError};
 use super::transport::{CipherState, TransportError};
@@ -39,11 +46,13 @@ use std::io::{self, Read, Write};
 /// any incompatible message change, so mismatched nodes part ways in the
 /// handshake (no ban) rather than failing to decode each other's traffic.
 /// v2: `Version` carries a listening port; `GetAddr`/`Addr` added.
-/// v3: the first handshake message carries a timestamp and a work puzzle.
+/// v3: the responder opens with a challenge; the first message echoes it
+/// and carries a work puzzle.
 pub const PROTOCOL_VERSION: u32 = 3;
-/// A puzzle's timestamp may differ from the responder's clock by this much.
-pub const PUZZLE_WINDOW_SECS: u64 = 300;
-/// Most remembered puzzle solutions (one per first message, ~80 bytes each).
+/// Responder challenges rotate this often. The current and the previous
+/// one are accepted, so a challenge stays valid for 60–120 s.
+pub const CHALLENGE_SECS: u64 = 60;
+/// Most remembered first messages (one 64-byte key each, plus overhead).
 const REPLAY_CACHE_CAP: usize = 100_000;
 const MAGIC: &[u8; 4] = b"BQP\x01";
 /// Handshake messages are at most ~45 KB (signatures up to 30 KB).
@@ -69,8 +78,9 @@ pub enum HandshakeError {
     SelfConnection,
     /// The first message's work puzzle is unsolved (or too weak).
     PuzzleUnsolved,
-    /// The first message's timestamp is outside the accepted window.
-    StaleTimestamp,
+    /// The first message doesn't echo a current challenge from this
+    /// responder (expired, or issued by another node).
+    BadChallenge,
     /// This exact first message was already presented.
     Replay,
     /// Too many recent handshakes to remember; try again shortly.
@@ -134,39 +144,84 @@ pub struct HandshakeConfig<'a> {
     /// Leading zero bits required of the first message's work puzzle.
     /// The initiator solves to this; the responder demands it.
     pub puzzle_bits: u32,
-    /// Responder only: remembers solved first messages so none is accepted
-    /// twice. Share one cache across all inbound connections.
-    pub replay: Option<&'a ReplayCache>,
+    /// Responder only: issues challenges and remembers admitted first
+    /// messages. Share one across all inbound connections (without one, a
+    /// fresh one is used per call, which gives no replay protection).
+    pub admission: Option<&'a Admission>,
 }
 
-/// Remembers recently accepted first messages (keyed by their puzzle
-/// prefix, which commits to the whole message) for the timestamp window.
+/// Responder-side admission control: a secret for stateless challenges,
+/// and a bounded record of admitted first messages.
+pub struct Admission {
+    secret: [u8; 32],
+    replay: std::sync::Mutex<ReplayState>,
+}
+
+/// Admitted first-message keys, with expiries in insertion order. Expiry is
+/// always `admission time + 2 × CHALLENGE_SECS` (after which the echoed
+/// challenge is invalid anyway), so the queue is ordered by expiry and
+/// purging pops only from the front: amortised O(1) per admission, and a
+/// full cache of live entries answers `Busy` without scanning.
 #[derive(Default)]
-pub struct ReplayCache {
-    seen: std::sync::Mutex<std::collections::HashMap<Hash512, u64>>,
+struct ReplayState {
+    seen: std::collections::HashSet<Hash512>,
+    order: std::collections::VecDeque<(u64, Hash512)>,
+    /// Entries examined by purging (for tests).
+    purged: u64,
 }
 
-impl ReplayCache {
+impl Default for Admission {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Admission {
     pub fn new() -> Self {
-        Self::default()
+        Admission {
+            secret: random32(),
+            replay: Default::default(),
+        }
     }
 
-    /// Record `key` (timestamped `ts`). Err if already present, or if the
-    /// cache is full of unexpired entries (fail closed).
-    fn check_and_insert(&self, key: Hash512, ts: u64, now: u64) -> Result<(), HandshakeError> {
-        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        if seen.contains_key(&key) {
+    fn challenge(&self, bucket: u64) -> Hash512 {
+        tagged_hash(
+            "BQPCOIN/p2p-challenge/v1",
+            &[&self.secret, &bucket.to_le_bytes()],
+        )
+    }
+
+    fn current_challenge(&self, now: u64) -> Hash512 {
+        self.challenge(now / CHALLENGE_SECS)
+    }
+
+    fn challenge_valid(&self, c: &Hash512, now: u64) -> bool {
+        let b = now / CHALLENGE_SECS;
+        *c == self.challenge(b) || (b > 0 && *c == self.challenge(b - 1))
+    }
+
+    /// Admit the first message with commitment `key`. Err if it was admitted
+    /// before (`Replay`), or if the cache is full of unexpired entries
+    /// (`Busy`, fail closed).
+    fn admit(&self, key: Hash512, now: u64) -> Result<(), HandshakeError> {
+        let mut st = self.replay.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some(&(expiry, k)) = st.order.front() {
+            if expiry > now {
+                break;
+            }
+            st.order.pop_front();
+            st.seen.remove(&k);
+            st.purged += 1;
+        }
+        if st.seen.contains(&key) {
             return Err(HandshakeError::Replay);
         }
-        if seen.len() >= REPLAY_CACHE_CAP {
-            // Entries older than the window can no longer be replayed
-            // (their timestamps would be rejected), so forget them.
-            seen.retain(|_, t| t.saturating_add(PUZZLE_WINDOW_SECS) >= now);
-            if seen.len() >= REPLAY_CACHE_CAP {
-                return Err(HandshakeError::Busy);
-            }
+        if st.seen.len() >= REPLAY_CACHE_CAP {
+            return Err(HandshakeError::Busy);
         }
-        seen.insert(key, ts);
+        st.seen.insert(key);
+        st.order
+            .push_back((now.saturating_add(2 * CHALLENGE_SECS), key));
         Ok(())
     }
 }
@@ -178,8 +233,9 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// Commitment to the first message minus its trailing puzzle nonce. Hashed
-/// once; each puzzle attempt then hashes only this and a nonce.
+/// Commitment to the first message minus its trailing puzzle nonce (and so
+/// to the responder's challenge it echoes). Hashed once; each puzzle
+/// attempt then hashes only this and a nonce.
 fn puzzle_prefix(m1_without_nonce: &[u8]) -> Hash512 {
     tagged_hash("BQPCOIN/p2p-puzzle-prefix/v1", &[m1_without_nonce])
 }
@@ -205,9 +261,14 @@ fn solve_puzzle(prefix: &Hash512, bits: u32) -> u64 {
     nonce
 }
 
-/// Build the first handshake message: the fields, a timestamp, and a nonce
-/// solving the work puzzle.
-fn build_m1(cfg: &HandshakeConfig, epk: &HybridPublicKey, version: u32, ts: u64) -> Vec<u8> {
+/// Build the first handshake message: the fields, the responder's
+/// challenge, and a nonce solving the work puzzle over all of it.
+fn build_m1(
+    cfg: &HandshakeConfig,
+    epk: &HybridPublicKey,
+    version: u32,
+    challenge: &Hash512,
+) -> Vec<u8> {
     let mut w = Writer::new();
     w.raw(MAGIC)
         .u32(version)
@@ -215,7 +276,7 @@ fn build_m1(cfg: &HandshakeConfig, epk: &HybridPublicKey, version: u32, ts: u64)
         .raw(&random32())
         .bytes(&epk.frodo)
         .bytes(&epk.hqc)
-        .u64(ts);
+        .raw(challenge.as_bytes());
     let mut m1 = w.finish();
     let nonce = solve_puzzle(&puzzle_prefix(&m1), cfg.puzzle_bits);
     m1.extend_from_slice(&nonce.to_le_bytes());
@@ -329,7 +390,14 @@ pub fn initiate_with_version<S: Read + Write>(
     let mut t = Transcript::default();
     let eph = EphemeralKeyPair::generate();
 
-    let m1 = build_m1(cfg, eph.public(), version, unix_now());
+    let m0 = read_frame(stream)?;
+    let challenge = Hash512(
+        m0.as_slice()
+            .try_into()
+            .map_err(|_| HandshakeError::Decode(DecodeError::Invalid("challenge")))?,
+    );
+    t.add(&m0);
+    let m1 = build_m1(cfg, eph.public(), version, &challenge);
     write_frame(stream, &m1)?;
     t.add(&m1);
 
@@ -384,6 +452,18 @@ pub fn respond<S: Read + Write>(
     cfg: &HandshakeConfig,
 ) -> Result<Established, HandshakeError> {
     let mut t = Transcript::default();
+    let own;
+    let guard = match cfg.admission {
+        Some(g) => g,
+        None => {
+            own = Admission::new();
+            &own
+        }
+    };
+    let m0 = guard.current_challenge(unix_now());
+    write_frame(stream, m0.as_bytes())?;
+    t.add(m0.as_bytes());
+
     let m1 = read_frame(stream)?;
     t.add(&m1);
     let mut r = Reader::new(&m1);
@@ -402,23 +482,22 @@ pub fn respond<S: Read + Write>(
         frodo: r.bytes()?,
         hqc: r.bytes()?,
     };
-    let ts = r.u64()?;
+    let challenge = Hash512(r.array()?);
     let nonce = r.u64()?;
     r.finish()?;
 
-    // Anti-DoS, before any expensive work (the hybrid encapsulation below
-    // costs ~8 ms): fresh timestamp, solved puzzle, never seen before.
+    // Admission, before any expensive work (the hybrid encapsulation below
+    // costs ~8 ms): our own current challenge, a solved puzzle over the
+    // whole message, and a message never admitted before.
     let now = unix_now();
-    if ts.abs_diff(now) > PUZZLE_WINDOW_SECS {
-        return Err(HandshakeError::StaleTimestamp);
+    if !guard.challenge_valid(&challenge, now) {
+        return Err(HandshakeError::BadChallenge);
     }
     let prefix = puzzle_prefix(&m1[..m1.len() - 8]);
     if !puzzle_ok(&prefix, nonce, cfg.puzzle_bits) {
         return Err(HandshakeError::PuzzleUnsolved);
     }
-    if let Some(cache) = cfg.replay {
-        cache.check_and_insert(prefix, ts, now)?;
-    }
+    guard.admit(prefix, now)?;
 
     let (ct, k) = kem::encapsulate(&epk)?;
     let mut w = Writer::new();
@@ -485,7 +564,7 @@ mod tests {
             chain_id,
             identity_scheme: SigScheme::SlhDsaShake128f,
             puzzle_bits: 8,
-            replay: None,
+            admission: None,
         }
     }
 
@@ -574,7 +653,7 @@ mod tests {
                 chain_id: chain,
                 identity_scheme: SigScheme::SlhDsaShake192s,
                 puzzle_bits: 8,
-                replay: None,
+                admission: None,
             };
             respond(&mut s, &c)
         });
@@ -640,40 +719,64 @@ mod tests {
         assert!(matches!(resp.join().unwrap(), Err(HandshakeError::Decrypt)));
     }
 
-    /// Run a responder that requires `bits`, sharing `cache`, on one
+    /// Run a responder that requires `bits`, sharing `guard`, on one
     /// connection; return its result.
     fn respond_once(
         l: &TcpListener,
         bits: u32,
-        cache: &ReplayCache,
+        guard: &Admission,
     ) -> Result<Established, HandshakeError> {
         let (mut s, _) = l.accept().unwrap();
         s.set_read_timeout(T).unwrap();
         let kr = key(b"r");
         let mut c = cfg(&kr, Params::regtest().chain_id());
         c.puzzle_bits = bits;
-        c.replay = Some(cache);
+        c.admission = Some(guard);
         respond(&mut s, &c)
     }
 
-    fn send_raw_m1(addr: std::net::SocketAddr, m1: &[u8]) -> TcpStream {
+    /// Connect, read the responder's challenge, and send the M1 that `make`
+    /// builds from it.
+    fn send_m1(addr: std::net::SocketAddr, make: impl FnOnce(&Hash512) -> Vec<u8>) -> TcpStream {
         let mut s = TcpStream::connect(addr).unwrap();
         s.set_read_timeout(T).unwrap();
-        write_frame(&mut s, m1).unwrap();
+        let m0 = read_frame(&mut s).unwrap();
+        let m1 = make(&Hash512(m0.try_into().unwrap()));
+        write_frame(&mut s, &m1).unwrap();
         s
+    }
+
+    fn m1_with(challenge: &Hash512, bits: u32) -> Vec<u8> {
+        let ki = key(b"i");
+        let mut c = cfg(&ki, Params::regtest().chain_id());
+        c.puzzle_bits = bits;
+        build_m1(
+            &c,
+            EphemeralKeyPair::generate().public(),
+            PROTOCOL_VERSION,
+            challenge,
+        )
+    }
+
+    fn nonce_of(m1: &[u8]) -> u64 {
+        u64::from_le_bytes(m1[m1.len() - 8..].try_into().unwrap())
     }
 
     #[test]
     fn unsolved_puzzle_rejected_before_encapsulation() {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
-        let h = thread::spawn(move || respond_once(&l, 20, &ReplayCache::new()));
-        let ki = key(b"i");
-        let mut c = cfg(&ki, Params::regtest().chain_id());
-        c.puzzle_bits = 0; // doesn't do the work
-        let eph = EphemeralKeyPair::generate();
-        let m1 = build_m1(&c, eph.public(), PROTOCOL_VERSION, unix_now());
-        let mut s = send_raw_m1(addr, &m1);
+        let h = thread::spawn(move || respond_once(&l, 20, &Admission::new()));
+        let mut s = send_m1(addr, |c| {
+            loop {
+                // A zero-work M1 whose nonce is *known* to fail the 20-bit target
+                // (a random one passes with probability 2^-20).
+                let m1 = m1_with(c, 0);
+                if !puzzle_ok(&puzzle_prefix(&m1[..m1.len() - 8]), nonce_of(&m1), 20) {
+                    break m1;
+                }
+            }
+        });
         assert!(matches!(
             h.join().unwrap(),
             Err(HandshakeError::PuzzleUnsolved)
@@ -684,73 +787,101 @@ mod tests {
     }
 
     #[test]
-    fn stale_timestamp_rejected() {
+    fn expired_challenge_rejected() {
+        let guard = std::sync::Arc::new(Admission::new());
+        let g = guard.clone();
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
-        let h = thread::spawn(move || respond_once(&l, 8, &ReplayCache::new()));
-        let ki = key(b"i");
-        let eph = EphemeralKeyPair::generate();
-        let old = unix_now() - PUZZLE_WINDOW_SECS - 60;
-        let m1 = build_m1(
-            &cfg(&ki, Params::regtest().chain_id()),
-            eph.public(),
-            PROTOCOL_VERSION,
-            old,
-        );
-        let _s = send_raw_m1(addr, &m1);
+        let h = thread::spawn(move || respond_once(&l, 8, &g));
+        let old = guard.challenge(unix_now() / CHALLENGE_SECS - 2);
+        let _s = send_m1(addr, |_| m1_with(&old, 8));
         assert!(matches!(
             h.join().unwrap(),
-            Err(HandshakeError::StaleTimestamp)
+            Err(HandshakeError::BadChallenge)
         ));
     }
 
-    /// Replaying a captured first message (the cheap way to dodge the
-    /// puzzle) is refused, also across connections.
+    /// The puzzle's work is bound to the responder: a solved M1 accepted by
+    /// one node is refused by another (whose challenge it doesn't echo).
+    #[test]
+    fn solution_for_one_responder_is_useless_at_another() {
+        let (la, lb) = (
+            TcpListener::bind("127.0.0.1:0").unwrap(),
+            TcpListener::bind("127.0.0.1:0").unwrap(),
+        );
+        let (aa, ab) = (la.local_addr().unwrap(), lb.local_addr().unwrap());
+        let ha = thread::spawn(move || respond_once(&la, 8, &Admission::new()));
+        let hb = thread::spawn(move || respond_once(&lb, 8, &Admission::new()));
+        let mut captured = vec![];
+        let sa = send_m1(aa, |c| {
+            captured = m1_with(c, 8);
+            captured.clone()
+        });
+        thread::sleep(std::time::Duration::from_millis(200));
+        drop(sa); // A admitted it and proceeded; then sees EOF
+        let _sb = send_m1(ab, |_| captured.clone());
+        assert!(!matches!(
+            ha.join().unwrap(),
+            Err(HandshakeError::BadChallenge
+                | HandshakeError::PuzzleUnsolved
+                | HandshakeError::Replay)
+        ));
+        assert!(matches!(
+            hb.join().unwrap(),
+            Err(HandshakeError::BadChallenge)
+        ));
+    }
+
+    /// Replaying a captured first message at the same responder is refused.
     #[test]
     fn replayed_first_message_rejected() {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
-        let cache = std::sync::Arc::new(ReplayCache::new());
-        let c2 = cache.clone();
-        let h = thread::spawn(move || {
-            let first = respond_once(&l, 8, &c2);
-            let second = respond_once(&l, 8, &c2);
-            (first, second)
+        let guard = std::sync::Arc::new(Admission::new());
+        let g = guard.clone();
+        let h = thread::spawn(move || (respond_once(&l, 8, &g), respond_once(&l, 8, &g)));
+        let mut captured = vec![];
+        let s1 = send_m1(addr, |c| {
+            captured = m1_with(c, 8);
+            captured.clone()
         });
-        let ki = key(b"i");
-        let eph = EphemeralKeyPair::generate();
-        let m1 = build_m1(
-            &cfg(&ki, Params::regtest().chain_id()),
-            eph.public(),
-            PROTOCOL_VERSION,
-            unix_now(),
-        );
-        let s1 = send_raw_m1(addr, &m1);
         thread::sleep(std::time::Duration::from_millis(200));
-        drop(s1); // first responder got past M1, then sees EOF
-        let _s2 = send_raw_m1(addr, &m1);
+        drop(s1);
+        let _s2 = send_m1(addr, |_| captured.clone());
         let (first, second) = h.join().unwrap();
         assert!(!matches!(
             first,
-            Err(HandshakeError::Replay | HandshakeError::PuzzleUnsolved)
+            Err(HandshakeError::Replay | HandshakeError::BadChallenge)
         ));
         assert!(matches!(second, Err(HandshakeError::Replay)));
     }
 
+    /// When the cache is full of live entries, admission answers `Busy`
+    /// without scanning anything, repeatedly; once entries expire they are
+    /// purged (each exactly once) and admission recovers.
     #[test]
-    fn replay_cache_fails_closed_when_full_of_live_entries() {
-        let c = ReplayCache::new();
-        let now = unix_now();
+    fn full_admission_cache_is_busy_in_constant_time() {
+        let g = Admission::new();
+        let now = 1_800_000_000;
         for i in 0..REPLAY_CACHE_CAP as u64 {
-            c.check_and_insert(tagged_hash("t", &[&i.to_le_bytes()]), now, now)
-                .unwrap();
+            g.admit(tagged_hash("t", &[&i.to_le_bytes()]), now).unwrap();
         }
-        assert!(matches!(
-            c.check_and_insert(Hash512([1; 64]), now, now),
-            Err(HandshakeError::Busy)
-        ));
-        // Once the entries expire, they are purged and room is made.
-        let later = now + PUZZLE_WINDOW_SECS + 1;
-        assert!(c.check_and_insert(Hash512([1; 64]), later, later).is_ok());
+        let purged = |g: &Admission| g.replay.lock().unwrap().purged;
+        for t in 0..1_000u64 {
+            let later = now + t % (2 * CHALLENGE_SECS); // before the earliest expiry
+            assert!(matches!(
+                g.admit(Hash512([7; 64]), later),
+                Err(HandshakeError::Busy)
+            ));
+        }
+        assert_eq!(purged(&g), 0, "no entries examined while all are live");
+        let expired = now + 2 * CHALLENGE_SECS;
+        assert!(g.admit(Hash512([7; 64]), expired).is_ok());
+        assert_eq!(
+            purged(&g),
+            REPLAY_CACHE_CAP as u64,
+            "each entry purged once"
+        );
+        assert_eq!(g.replay.lock().unwrap().seen.len(), 1);
     }
 }

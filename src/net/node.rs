@@ -228,8 +228,8 @@ struct Shared {
     seed_tries: Mutex<HashMap<SocketAddr, Instant>>,
     /// Operator-configured identity pins, keyed by canonical endpoint.
     pins: HashMap<SocketAddr, Address>,
-    /// First handshake messages already accepted (anti-replay).
-    replay: handshake::ReplayCache,
+    /// Handshake challenges and admitted first messages (anti-DoS).
+    admission: handshake::Admission,
     local_addr: Option<SocketAddr>,
 }
 
@@ -281,7 +281,7 @@ impl Shared {
             chain_id: self.config.params.chain_id(),
             identity_scheme: self.config.params.p2p_identity_scheme,
             puzzle_bits: self.config.params.p2p_puzzle_bits,
-            replay: Some(&self.replay),
+            admission: Some(&self.admission),
         }
     }
 
@@ -426,6 +426,11 @@ struct SyncState {
     /// are fetched until it does: a lower-work fork costs us only cheap
     /// checks and bounded memory, never PoW evaluations or disk.
     pending: Vec<crate::block::BlockHeader>,
+    /// Height of the last pending header, and the cumulative work the
+    /// pending branch claims up to it. Kept so each new page is checked and
+    /// summed on its own, not together with everything already buffered.
+    pending_tip_height: u32,
+    pending_work: u128,
 }
 
 enum Verdict {
@@ -689,29 +694,39 @@ impl PeerCtx {
             self.pump();
             return Verdict::Ok;
         }
-        // The run to evaluate: this page, continuing this peer's pending
-        // lower-work branch if it attaches to it, or starting afresh from a
-        // stored block.
+        // Either this page continues this peer's pending lower-work branch
+        // (then only the page is checked, against the branch's last header),
+        // or it starts afresh from a stored block.
         let continues_pending = self
             .sync
             .pending
             .last()
             .is_some_and(|p| p.hash() == new[0].prev);
-        let run = if continues_pending {
-            let mut r = std::mem::take(&mut self.sync.pending);
-            r.extend(new);
-            r
-        } else {
+        if !continues_pending {
             self.sync.pending.clear();
-            new
-        };
-        let (pre, parent_work, tip_work) = {
+        }
+        let page_work = new.iter().fold(0u128, |w, h| {
+            w.saturating_add(crate::block::work_for_target(h.target))
+        });
+        let (pre, base_height, base_work, tip_work) = {
             let st = sh.lock();
-            (
-                st.chain.precheck_headers(&run),
-                st.chain.work_of(&run[0].prev),
-                st.chain.tip_work(),
-            )
+            if continues_pending {
+                let prev = self.sync.pending.last().expect("non-empty");
+                (
+                    st.chain
+                        .precheck_extension(prev, self.sync.pending_tip_height, &new),
+                    self.sync.pending_tip_height,
+                    self.sync.pending_work,
+                    st.chain.tip_work(),
+                )
+            } else {
+                (
+                    st.chain.precheck_headers(&new),
+                    st.chain.height_of(&new[0].prev).unwrap_or(0),
+                    st.chain.work_of(&new[0].prev).unwrap_or(0),
+                    st.chain.tip_work(),
+                )
+            }
         };
         match pre {
             Ok(()) => {}
@@ -728,28 +743,31 @@ impl PeerCtx {
         }
         // Work the branch claims, from its (pre-checked) targets. PoW is not
         // evaluated until this exceeds our tip's work.
-        let claimed = run.iter().fold(parent_work.unwrap_or(0), |w, h| {
-            w.saturating_add(crate::block::work_for_target(h.target))
-        });
+        let claimed = base_work.saturating_add(page_work);
+        let run_len = self.sync.pending.len() + new.len();
         if claimed <= tip_work {
-            if run.len() > sh.config.max_pending_headers {
+            if run_len > sh.config.max_pending_headers {
+                self.sync.pending.clear();
                 return Verdict::Disconnect(format!(
-                    "{} headers without overtaking our chain's work",
-                    run.len()
+                    "{run_len} headers without overtaking our chain's work"
                 ));
             }
             log!(
                 sh,
-                "peer {}: {} header(s) on a branch with less work than ours; not fetching yet",
-                self.info.id,
-                run.len()
+                "peer {}: {run_len} header(s) on a branch with less work than ours; not fetching yet",
+                self.info.id
             );
-            self.sync.pending = run;
+            // base_height is the height just before this page.
+            self.sync.pending_tip_height = base_height + new.len() as u32;
+            self.sync.pending.extend(new);
+            self.sync.pending_work = claimed;
             self.sync.continue_from = Some(last);
             self.sync.more_headers = true;
             self.pump();
             return Verdict::Ok;
         }
+        let mut run = std::mem::take(&mut self.sync.pending);
+        run.extend(new);
         // Expensive part, done without holding the state lock.
         if let Err(i) = pow::verify_headers(&run, &sh.config.params.pow) {
             return Verdict::Misbehaved(format!("header {i} fails proof-of-work"));
@@ -767,7 +785,20 @@ impl PeerCtx {
     fn on_block(&mut self, block: Block) -> Verdict {
         let sh = self.shared.clone();
         let hash = block.hash();
-        self.sync.in_flight.remove(&hash);
+        // Only bodies we asked for are processed. Blocks are fetched solely
+        // through the header-first path, which has already applied the
+        // claimed-work gate and verified the PoW; an unsolicited body would
+        // bypass both (PoW evaluation under the chain lock, then storage).
+        if !self.sync.in_flight.remove(&hash) {
+            log!(
+                sh,
+                "peer {}: ignoring unrequested block {}…",
+                self.info.id,
+                &hash.to_hex()[..12]
+            );
+            self.pump();
+            return Verdict::Ok;
+        }
         let header = block.header.clone();
         let res = {
             let mut guard = sh.lock();
@@ -1218,7 +1249,7 @@ impl Node {
             anchors: Mutex::new(anchors),
             seed_tries: Mutex::new(HashMap::new()),
             pins,
-            replay: handshake::ReplayCache::new(),
+            admission: handshake::Admission::new(),
             local_addr,
         });
         let mut threads = vec![];
