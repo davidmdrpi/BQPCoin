@@ -17,6 +17,7 @@ pub mod hash;
 pub mod mempool;
 pub mod miner;
 pub mod params;
+pub mod pow;
 pub mod tx;
 pub mod wallet;
 

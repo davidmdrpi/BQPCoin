@@ -5,6 +5,7 @@ use std::time::Instant;
 fn parse_scheme(s: &str) -> Option<SigScheme> {
     match s {
         "128f" => Some(SigScheme::SlhDsaShake128f),
+        "128s" => Some(SigScheme::SlhDsaShake128s),
         "192s" => Some(SigScheme::SlhDsaShake192s),
         "256s" => Some(SigScheme::SlhDsaShake256s),
         _ => None,
@@ -16,9 +17,10 @@ fn usage() -> ! {
         "bqpcoin — a hash-based post-quantum blockchain (assumes P = BQP)
 
 USAGE:
-    bqpcoin demo   [--scheme 128f|192s|256s] [--blocks N]
-    bqpcoin keygen [--scheme 128f|192s|256s]
-    bqpcoin params"
+    bqpcoin demo   [--scheme 128f|128s|192s|256s] [--blocks N]
+    bqpcoin keygen [--scheme 128f|128s|192s|256s]
+    bqpcoin params
+    bqpcoin pow-bench [--evals N]"
     );
     std::process::exit(2)
 }
@@ -36,7 +38,7 @@ fn main() {
                     .and_then(|s| parse_scheme(s))
                     .unwrap_or_else(|| usage())
             }
-            "--blocks" => {
+            "--blocks" | "--evals" => {
                 blocks = it
                     .next()
                     .and_then(|s| s.parse().ok())
@@ -49,6 +51,7 @@ fn main() {
         Some("demo") => demo(scheme, blocks.max(3)),
         Some("keygen") => keygen(scheme),
         Some("params") => params(),
+        Some("pow-bench") => pow_bench(blocks.max(1)),
         _ => usage(),
     }
 }
@@ -81,6 +84,11 @@ fn params() {
         println!(
             "  block spacing:     {} s, retarget every {}",
             p.target_spacing_secs, p.retarget_interval
+        );
+        println!(
+            "  PoW:               {} MiB scratchpad, {} sequential SHAKE256 calls",
+            p.pow.memory_bytes() / (1024 * 1024),
+            p.pow.sequential_hashes()
         );
         println!(
             "  subsidy:           {} BQP, halving every {}",
@@ -120,14 +128,14 @@ fn demo(scheme: SigScheme, blocks: u32) {
     let mine_one = |chain: &mut Chain, pool: &mut Mempool, to: Address| {
         let time = t0 + 600 * (chain.height() as u64 + 1);
         let mut b = build_template(chain, pool, to, time);
-        let tries = mine(&mut b, u64::MAX).unwrap();
+        let tries = mine(&mut b, &chain.params().pow, u64::MAX).unwrap();
         let n = b.txs.len();
         let size = b.to_bytes().len();
         let t = Instant::now();
         let r = chain.submit_block(b, None).expect("valid block");
         pool.sync_with_chain(chain);
         println!(
-            "  block {:>3} {}… {:>2} tx {:>7} B  pow {:>3} hashes  validate {:?}  {:?}",
+            "  block {:>3} {}… {:>2} tx {:>7} B  pow {:>3} evals  validate {:?}  {:?}",
             chain.height(),
             &chain.tip().to_hex()[..16],
             n,
@@ -180,4 +188,23 @@ fn demo(scheme: SigScheme, blocks: u32) {
         bob.balance(&chain) as f64 / COIN as f64
     );
     println!("height {} | utxos {}", chain.height(), chain.utxo_count());
+}
+
+fn pow_bench(evals: u32) {
+    let p = Params::mainnet().pow;
+    let mut header = bqpcoin::chain::genesis_block(&Params::mainnet()).header;
+    let mut scratch = bqpcoin::pow::Scratchpad::new();
+    scratch.pow_hash(&header, &p); // warm up allocation
+    let t = Instant::now();
+    for i in 0..evals {
+        header.nonce = i as u64;
+        scratch.pow_hash(&header, &p);
+    }
+    let per = t.elapsed() / evals;
+    println!(
+        "mainnet PoW: {} MiB, {} chained SHAKE256 calls -> {:?} per evaluation (one core)",
+        p.memory_bytes() / (1024 * 1024),
+        p.sequential_hashes(),
+        per
+    );
 }

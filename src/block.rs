@@ -5,7 +5,7 @@ use crate::hash::{Hash512, tagged_hash};
 use crate::tx::Transaction;
 
 /// Proof-of-work target: a header is valid if the leading 128 bits of its
-/// hash, read big-endian, are `<= target`. 128 bits of target precision is
+/// PoW digest (see [`crate::pow`]), read big-endian, are `<= target`. 128 bits of target precision is
 /// far more range than any realistic network needs.
 pub type Target = u128;
 
@@ -48,13 +48,9 @@ impl BlockHeader {
         self.encode(&mut w);
         tagged_hash("BQPCOIN/block/v1", &[&w.buf])
     }
-
-    pub fn meets_target(&self) -> bool {
-        self.hash().leading_u128() <= self.target
-    }
 }
 
-/// Expected number of hashes to find a block at `target`.
+/// Expected number of PoW evaluations to find a block at `target`.
 pub fn work_for_target(target: Target) -> u128 {
     match target.checked_add(1) {
         Some(t) => (u128::MAX / t).saturating_add(1),

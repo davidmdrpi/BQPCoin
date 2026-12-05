@@ -3,6 +3,7 @@
 use crate::block::Target;
 use crate::crypto::SigScheme;
 use crate::hash::{Hash512, tagged_hash};
+use crate::pow::PowParams;
 use crate::tx::{Amount, COIN};
 
 #[derive(Clone, Debug)]
@@ -23,6 +24,9 @@ pub struct Params {
     /// so blocks are larger than Bitcoin's to keep a comparable tx count.
     pub max_block_bytes: usize,
     pub median_time_span: usize,
+    /// Sequential-memory PoW cost. See `docs/ARCHITECTURE.md` §4 for how
+    /// these are sized against a Grover miner.
+    pub pow: PowParams,
 }
 
 impl Params {
@@ -43,6 +47,13 @@ impl Params {
             genesis_time: 1_764_892_800, // 2025-12-05T00:00:00Z
             max_block_bytes: 16 * 1024 * 1024,
             median_time_span: 11,
+            // 8 MiB scratchpad, 2^18 + 2 chained SHAKE256 calls per
+            // evaluation: ~176 ms on one x86 core, measured with
+            // `bqpcoin pow-bench`. Header verification pays this too.
+            pow: PowParams {
+                memory_blocks: 1 << 17,
+                rounds: 1 << 17,
+            },
         }
     }
 
@@ -62,6 +73,10 @@ impl Params {
             genesis_time: 1_764_892_800,
             max_block_bytes: 16 * 1024 * 1024,
             median_time_span: 11,
+            pow: PowParams {
+                memory_blocks: 64,
+                rounds: 64,
+            },
         }
     }
 

@@ -3,7 +3,7 @@ name = "bqpcoin"
 version = "0.1.0"
 edition = "2024"
 description = "A post-quantum blockchain built on hash-based cryptography only, designed under the assumption P = BQP."
-repository = "https://github.com/davidmdrpi/QbitCoin"
+repository = "https://github.com/davidmdrpi/BQPCoin"
 rust-version = "1.85"
 
 [dependencies]

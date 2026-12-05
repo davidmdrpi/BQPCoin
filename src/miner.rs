@@ -1,13 +1,13 @@
 //! Block template construction and proof-of-work search.
 //!
-//! The PoW function is SHAKE256 over the header. A Grover-capable miner
-//! gets at most a quadratic speed-up, which affects *fairness* (and is
-//! absorbed by difficulty adjustment), not *safety*. See THREAT_MODEL.md.
+//! The PoW function is the sequential-memory construction in
+//! [`crate::pow`].
 
 use crate::block::{Block, BlockHeader, merkle_root};
 use crate::chain::Chain;
 use crate::crypto::Address;
 use crate::mempool::Mempool;
+use crate::pow::{PowParams, mine_header};
 use crate::tx::{Transaction, TxOut};
 
 /// Header + coinbase overhead reserved when filling a block.
@@ -54,13 +54,7 @@ pub fn build_template(chain: &Chain, mempool: &Mempool, reward_to: Address, time
 }
 
 /// Search nonces until the header meets its target. Returns the number of
-/// hashes tried, or `None` if `max_tries` was exhausted.
-pub fn mine(block: &mut Block, max_tries: u64) -> Option<u64> {
-    for i in 0..max_tries {
-        if block.header.meets_target() {
-            return Some(i + 1);
-        }
-        block.header.nonce = block.header.nonce.wrapping_add(1);
-    }
-    None
+/// PoW evaluations tried, or `None` if `max_tries` was exhausted.
+pub fn mine(block: &mut Block, pow: &PowParams, max_tries: u64) -> Option<u64> {
+    mine_header(&mut block.header, pow, max_tries)
 }

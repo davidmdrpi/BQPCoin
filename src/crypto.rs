@@ -13,7 +13,9 @@
 
 use crate::encoding::{DecodeError, Reader, Writer};
 use crate::hash::{Hash512, tagged_hash, tagged_xof, to_hex};
-use slh_dsa::{ParameterSet, Shake128f, Shake192s, Shake256s, Signature, SigningKey, VerifyingKey};
+use slh_dsa::{
+    ParameterSet, Shake128f, Shake128s, Shake192s, Shake256s, Signature, SigningKey, VerifyingKey,
+};
 use std::fmt;
 
 /// FIPS 205 context string bound into every transaction signature.
@@ -33,11 +35,15 @@ pub enum SigScheme {
     /// NIST category 5, small signatures. 29 792-byte signatures.
     /// The default for main-network wallets.
     SlhDsaShake256s = 0x03,
+    /// NIST category 1, small signatures. 7 856-byte signatures. Not
+    /// spendable on mainnet yet: see docs/ARCHITECTURE.md §2.
+    SlhDsaShake128s = 0x04,
 }
 
 impl SigScheme {
-    pub const ALL: [SigScheme; 3] = [
+    pub const ALL: [SigScheme; 4] = [
         SigScheme::SlhDsaShake128f,
+        SigScheme::SlhDsaShake128s,
         SigScheme::SlhDsaShake192s,
         SigScheme::SlhDsaShake256s,
     ];
@@ -49,6 +55,7 @@ impl SigScheme {
     pub fn name(self) -> &'static str {
         match self {
             SigScheme::SlhDsaShake128f => "SLH-DSA-SHAKE-128f",
+            SigScheme::SlhDsaShake128s => "SLH-DSA-SHAKE-128s",
             SigScheme::SlhDsaShake192s => "SLH-DSA-SHAKE-192s",
             SigScheme::SlhDsaShake256s => "SLH-DSA-SHAKE-256s",
         }
@@ -57,7 +64,7 @@ impl SigScheme {
     /// Security parameter n in bytes (seed / hash-chain width).
     pub fn n(self) -> usize {
         match self {
-            SigScheme::SlhDsaShake128f => 16,
+            SigScheme::SlhDsaShake128f | SigScheme::SlhDsaShake128s => 16,
             SigScheme::SlhDsaShake192s => 24,
             SigScheme::SlhDsaShake256s => 32,
         }
@@ -70,6 +77,7 @@ impl SigScheme {
     pub fn signature_len(self) -> usize {
         match self {
             SigScheme::SlhDsaShake128f => 17_088,
+            SigScheme::SlhDsaShake128s => 7_856,
             SigScheme::SlhDsaShake192s => 16_224,
             SigScheme::SlhDsaShake256s => 29_792,
         }
@@ -107,6 +115,7 @@ impl PublicKey {
         }
         match self.scheme {
             SigScheme::SlhDsaShake128f => go::<Shake128f>(&self.bytes, msg, sig),
+            SigScheme::SlhDsaShake128s => go::<Shake128s>(&self.bytes, msg, sig),
             SigScheme::SlhDsaShake192s => go::<Shake192s>(&self.bytes, msg, sig),
             SigScheme::SlhDsaShake256s => go::<Shake256s>(&self.bytes, msg, sig),
         }
@@ -126,6 +135,7 @@ impl fmt::Debug for PublicKey {
 
 enum SecretInner {
     S128f(SigningKey<Shake128f>),
+    S128s(SigningKey<Shake128s>),
     S192s(SigningKey<Shake192s>),
     S256s(SigningKey<Shake256s>),
 }
@@ -153,6 +163,11 @@ impl KeyPair {
                 let k = SigningKey::<Shake128f>::slh_keygen_internal(sk_seed, sk_prf, pk_seed);
                 let pk = k.as_ref().to_vec();
                 (SecretInner::S128f(k), pk)
+            }
+            SigScheme::SlhDsaShake128s => {
+                let k = SigningKey::<Shake128s>::slh_keygen_internal(sk_seed, sk_prf, pk_seed);
+                let pk = k.as_ref().to_vec();
+                (SecretInner::S128s(k), pk)
             }
             SigScheme::SlhDsaShake192s => {
                 let k = SigningKey::<Shake192s>::slh_keygen_internal(sk_seed, sk_prf, pk_seed);
@@ -196,6 +211,7 @@ impl KeyPair {
         let ctx = TX_SIG_CONTEXT;
         match &self.inner {
             SecretInner::S128f(k) => k.try_sign_with_context(msg, ctx, None).unwrap().to_vec(),
+            SecretInner::S128s(k) => k.try_sign_with_context(msg, ctx, None).unwrap().to_vec(),
             SecretInner::S192s(k) => k.try_sign_with_context(msg, ctx, None).unwrap().to_vec(),
             SecretInner::S256s(k) => k.try_sign_with_context(msg, ctx, None).unwrap().to_vec(),
         }
@@ -274,6 +290,17 @@ mod tests {
         let mut bad = sig.clone();
         bad[100] ^= 1;
         assert!(!kp.public_key().verify(b"msg", &bad));
+    }
+
+    #[test]
+    fn all_schemes_sizes_and_roundtrip() {
+        for scheme in SigScheme::ALL {
+            let kp = KeyPair::from_seed(scheme, b"sizes");
+            assert_eq!(kp.public_key().bytes.len(), scheme.public_key_len());
+            let sig = kp.sign(b"m");
+            assert_eq!(sig.len(), scheme.signature_len(), "{}", scheme.name());
+            assert!(kp.public_key().verify(b"m", &sig));
+        }
     }
 
     #[test]

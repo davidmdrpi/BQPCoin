@@ -9,6 +9,7 @@ use crate::block::{Block, BlockHeader, Target, merkle_root, work_for_target};
 use crate::crypto::{Address, PublicKey};
 use crate::hash::{Hash512, tagged_hash};
 use crate::params::Params;
+use crate::pow;
 use crate::tx::{Amount, MAX_MONEY, OutPoint, Transaction, TxOut};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -207,7 +208,9 @@ impl Chain {
         if self.entries.contains_key(&hash) {
             return Ok(Accepted::AlreadyKnown);
         }
-        self.check_block_sanity(&block)?;
+        // Cheapest checks first: PoW evaluation is deliberately expensive,
+        // so a header must pass every context check before we pay for it.
+        self.check_header_basic(&block.header)?;
         let parent = self
             .entries
             .get(&block.header.prev)
@@ -218,6 +221,10 @@ impl Chain {
         let height = parent.height + 1;
         let parent_work = parent.chain_work;
         self.check_header_context(&block.header, now)?;
+        if !pow::meets_target(&block.header, &self.params.pow) {
+            return Err(ChainError::BadProofOfWork);
+        }
+        self.check_block_body(&block)?;
 
         let work = parent_work.saturating_add(work_for_target(block.header.target));
         self.entries.insert(
@@ -246,18 +253,20 @@ impl Chain {
         })
     }
 
-    /// Checks that need no chain context.
-    fn check_block_sanity(&self, block: &Block) -> Result<(), ChainError> {
-        let h = &block.header;
+    /// Header checks that need no chain context.
+    fn check_header_basic(&self, h: &BlockHeader) -> Result<(), ChainError> {
         if h.version != 1 {
             return Err(ChainError::UnknownVersion);
         }
         if h.target == 0 || h.target > self.params.pow_limit {
             return Err(ChainError::BadTarget);
         }
-        if !h.meets_target() {
-            return Err(ChainError::BadProofOfWork);
-        }
+        Ok(())
+    }
+
+    /// Body checks that need no chain context.
+    fn check_block_body(&self, block: &Block) -> Result<(), ChainError> {
+        let h = &block.header;
         if block.to_bytes().len() > self.params.max_block_bytes {
             return Err(ChainError::BlockTooLarge);
         }
