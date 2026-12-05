@@ -102,8 +102,24 @@ pub fn decode_socket_addr(r: &mut Reader) -> Result<SocketAddr, DecodeError> {
 /// (`[::ffff:a.b.c.d]:p`) becomes plain IPv4 (`a.b.c.d:p`). Both forms
 /// reach the same listener, so everything keyed by endpoint (the address
 /// book, identity pins, bans) uses this form.
+///
+/// Native IPv6 addresses keep their scope ID: a link-local address such as
+/// `fe80::1%2` names a different endpoint on each interface, and Linux uses
+/// the scope ID to pick the interface. Only the flow label is cleared, as
+/// it is per-packet metadata rather than part of the endpoint.
 pub fn canonical_endpoint(a: SocketAddr) -> SocketAddr {
-    SocketAddr::new(canonical(a.ip()), a.port())
+    match a {
+        SocketAddr::V4(_) => a,
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::new(IpAddr::V4(v4), v6.port()),
+            None => SocketAddr::V6(std::net::SocketAddrV6::new(
+                *v6.ip(),
+                v6.port(),
+                0,
+                v6.scope_id(),
+            )),
+        },
+    }
 }
 
 /// Canonical form of an IP address (see [`canonical_endpoint`]).
@@ -918,6 +934,26 @@ mod tests {
             Some(id(3)),
             "new-table occupant untouched"
         );
+    }
+
+    /// Link-local IPv6 endpoints on different interfaces stay distinct; the
+    /// scope ID survives normalisation, the flow label does not.
+    #[test]
+    fn ipv6_scope_ids_are_preserved() {
+        use std::net::SocketAddrV6;
+        let ll: Ipv6Addr = "fe80::1".parse().unwrap();
+        let if2 = SocketAddr::V6(SocketAddrV6::new(ll, 9333, 0, 2));
+        let if3 = SocketAddr::V6(SocketAddrV6::new(ll, 9333, 0, 3));
+        assert_eq!(canonical_endpoint(if2), if2);
+        assert_ne!(canonical_endpoint(if2), canonical_endpoint(if3));
+        let SocketAddr::V6(c) = canonical_endpoint(if2) else {
+            panic!()
+        };
+        assert_eq!(c.scope_id(), 2);
+        let flow = SocketAddr::V6(SocketAddrV6::new(ll, 9333, 77, 2));
+        assert_eq!(canonical_endpoint(flow), if2, "flow label cleared");
+        let global: SocketAddr = "[2001:4860::8888]:1".parse().unwrap();
+        assert_eq!(canonical_endpoint(global), global);
     }
 
     /// Both forms of an IPv4 endpoint are one entry.

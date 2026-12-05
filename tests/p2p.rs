@@ -714,3 +714,66 @@ fn configured_pin_applies_to_every_dial_path_and_address_form() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Complement of the impostor test: the pinned endpoint serves the
+/// *correct* identity while the address book holds a stale one from
+/// gossip. Discovery must still connect, and the book ends up verified
+/// with the correct identity.
+#[test]
+fn stale_gossiped_identity_does_not_block_pinned_peer() {
+    use bqpcoin::net::addrman::{AddrBook, PeerAddr};
+    use bqpcoin::net::node::load_or_create_identity;
+    let honest = node("honest-stale");
+    let ep = honest.local_addr().unwrap();
+    let mut rnd = [0u8; 8];
+    getrandom::fill(&mut rnd).unwrap();
+    let dir = std::env::temp_dir().join(format!("bqpcoin-stale-{}", u64::from_le_bytes(rnd)));
+    let params = Params::regtest();
+    let id = load_or_create_identity(&dir, &params).unwrap();
+    let mut book = AddrBook::new(true);
+    book.add(
+        PeerAddr {
+            addr: ep,
+            node_id: Some(identity("stale-claim").address()),
+            last_seen: now_secs(),
+        },
+        "127.0.0.1".parse().unwrap(),
+        now_secs(),
+    );
+    std::fs::write(dir.join("peers.dat"), book.encode()).unwrap();
+    let mut c = NodeConfig::new(params, id);
+    c.data_dir = Some(dir.clone());
+    c.target_outbound = 1;
+    c.seeds = vec![(ep, Some(honest.node_id()))];
+    let b = Node::start(c).unwrap();
+    assert!(eventually(|| has_peer(&b, honest.node_id())));
+    assert!(eventually(|| b
+        .known_address(&ep)
+        .is_some_and(|pa| pa.node_id == Some(honest.node_id()))));
+    drop(b);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Pins for the same link-local IPv6 address on two interfaces are two
+/// endpoints, not a conflict (the scope ID is preserved).
+#[test]
+fn link_local_pins_on_different_interfaces_coexist() {
+    use std::net::{SocketAddr, SocketAddrV6};
+    let ll: std::net::Ipv6Addr = "fe80::1".parse().unwrap();
+    let mut c = NodeConfig::new(Params::regtest(), identity("scoped"));
+    c.target_outbound = 0;
+    c.seeds = vec![
+        (
+            SocketAddr::V6(SocketAddrV6::new(ll, 9333, 0, 2)),
+            Some(identity("if2").address()),
+        ),
+        (
+            SocketAddr::V6(SocketAddrV6::new(ll, 9333, 0, 3)),
+            Some(identity("if3").address()),
+        ),
+    ];
+    assert!(
+        Node::start(c).is_ok(),
+        "distinct interfaces must not collapse into one pin"
+    );
+}

@@ -891,6 +891,17 @@ fn accept_loop(shared: Arc<Shared>, listener: TcpListener) {
     }
 }
 
+/// Where the identity for an outbound dial came from.
+#[derive(Clone, Copy, Debug)]
+enum Requested {
+    /// The operator asked for it (manual `connect`); conflicting with a
+    /// configured pin is an error.
+    Explicit(Option<Address>),
+    /// Discovery learned it (address book, anchors, seed entry); a
+    /// configured pin for the endpoint silently takes precedence.
+    Learned(Option<Address>),
+}
+
 /// Dial `addr`, run the handshake (pinning `expected` if given) and start
 /// the peer. Successful outbound connections are recorded as tried.
 ///
@@ -898,27 +909,32 @@ fn accept_loop(shared: Arc<Shared>, listener: TcpListener) {
 /// seeds, manual `connect`) goes through, so it is where the identity pin
 /// is resolved: the endpoint is canonicalised (an IPv4-mapped IPv6 address
 /// becomes plain IPv4, and is dialled in that form), and an
-/// operator-configured pin for it overrides a learned identity. A request
-/// for a *different* identity than the configured one is refused.
+/// operator-configured pin for it overrides a learned identity (gossip,
+/// anchors). Only an *explicit* request (manual connect) for a different
+/// identity than the configured one is refused.
 fn connect_outbound(
     shared: &Arc<Shared>,
     addr: SocketAddr,
-    expected: Option<Address>,
+    requested: Requested,
 ) -> Result<PeerInfo, NodeError> {
     if shared.shutdown.load(Ordering::Relaxed) {
         return Err(NodeError::ShuttingDown);
     }
     let addr = canonical_endpoint(addr);
-    let expected = match (shared.pins.get(&addr), expected) {
-        (Some(pin), Some(req)) if *pin != req => {
+    let expected = match (shared.pins.get(&addr), requested) {
+        // The operator asked for one identity and configured another.
+        (Some(pin), Requested::Explicit(Some(req))) if *pin != req => {
             return Err(NodeError::PinConflict {
                 endpoint: addr,
                 configured: Box::new(*pin),
                 requested: Box::new(req),
             });
         }
+        // A configured pin wins over anything learned (gossip, anchors):
+        // a stale learned ID must not stop us dialling a peer that can
+        // prove the pinned identity.
         (Some(pin), _) => Some(*pin),
-        (None, req) => req,
+        (None, Requested::Explicit(id) | Requested::Learned(id)) => id,
     };
     if shared.is_banned(&addr.ip()) {
         return Err(NodeError::Banned);
@@ -1024,7 +1040,7 @@ fn maintenance_loop(shared: Arc<Shared>) {
             shared.dialing.lock().unwrap().insert(addr);
             let sh = shared.clone();
             thread::spawn(move || {
-                match connect_outbound(&sh, addr, expected) {
+                match connect_outbound(&sh, addr, Requested::Learned(expected)) {
                     Ok(p) => log!(
                         sh,
                         "discovery: connected to {addr} ({})",
@@ -1152,13 +1168,16 @@ impl Node {
 
     /// Connect to a peer. With `expected`, the peer must prove it holds
     /// that identity, which defeats man-in-the-middle attacks. Without it
-    /// the identity is learned on first use.
+    /// the identity is learned on first use, unless the endpoint has a
+    /// configured pin (`NodeConfig::seeds`), which is then enforced. An
+    /// `expected` identity that contradicts a configured pin is refused
+    /// with [`NodeError::PinConflict`].
     pub fn connect(
         &self,
         addr: SocketAddr,
         expected: Option<Address>,
     ) -> Result<PeerInfo, NodeError> {
-        connect_outbound(&self.shared, addr, expected)
+        connect_outbound(&self.shared, addr, Requested::Explicit(expected))
     }
 
     /// Number of addresses in the address book.
@@ -1289,5 +1308,63 @@ impl Node {
 impl Drop for Node {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::SigScheme;
+
+    fn node(tag: &str, seeds: Vec<(SocketAddr, Option<Address>)>) -> Node {
+        let params = Params::regtest();
+        let id = KeyPair::from_seed(SigScheme::SlhDsaShake128f, tag.as_bytes());
+        let mut c = NodeConfig::new(params, id);
+        c.listen = Some("127.0.0.1:0".parse().unwrap());
+        c.target_outbound = 0;
+        c.seeds = seeds;
+        Node::start(c).unwrap()
+    }
+
+    fn stale() -> Address {
+        KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"stale").address()
+    }
+
+    /// A stale *learned* identity (gossip, an old anchor) must not stop a
+    /// dial to a pinned endpoint that can prove the configured identity;
+    /// only an *explicit* contradicting request is a PinConflict.
+    #[test]
+    fn learned_identity_yields_to_pin_explicit_conflicts() {
+        let honest = node("honest-pin", vec![]);
+        let ep = honest.local_addr().unwrap();
+        let mapped: SocketAddr = format!("[::ffff:127.0.0.1]:{}", ep.port()).parse().unwrap();
+        for dial in [ep, mapped] {
+            let b = node("dialer-pin", vec![(ep, Some(honest.node_id()))]);
+            let p = connect_outbound(&b.shared, dial, Requested::Learned(Some(stale())))
+                .expect("learned stale ID yields to the pin");
+            assert_eq!(p.identity, honest.node_id());
+            b.disconnect(p.id);
+            assert!(matches!(
+                connect_outbound(&b.shared, dial, Requested::Explicit(Some(stale()))),
+                Err(NodeError::PinConflict { .. })
+            ));
+        }
+    }
+
+    /// The pin still protects: an impostor at the pinned endpoint is
+    /// refused whatever identity discovery learned.
+    #[test]
+    fn pin_still_refuses_impostor_on_learned_dial() {
+        let impostor = node("impostor-pin", vec![]);
+        let ep = impostor.local_addr().unwrap();
+        let honest_id =
+            KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"honest-elsewhere").address();
+        let b = node("dialer-pin2", vec![(ep, Some(honest_id))]);
+        for learned in [Some(impostor.node_id()), None] {
+            assert!(matches!(
+                connect_outbound(&b.shared, ep, Requested::Learned(learned)),
+                Err(NodeError::Handshake(HandshakeError::UnexpectedPeer { .. }))
+            ));
+        }
     }
 }
