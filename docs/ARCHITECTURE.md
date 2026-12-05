@@ -172,8 +172,25 @@ addresses those directly. AI-driven cryptanalysis is a threat to
   * Too high: the chain stalls until the first retarget, which with a 4×
     clamp per period can take years.
 
+  **Retarget rules** (consensus rules version 2, committed in
+  `Params::consensus_digest`):
+  * Arithmetic is exact: `floor(old · actual / expected)` with a 192-bit
+    intermediate. The previous overflow fallback divided first and could
+    land 241,983 below `floor(old/4)` at the mainnet genesis target.
+  * Header pre-checks take their bounds from the same `next_target`
+    function, so they can never reject what full validation accepts. That
+    disagreement used to get honest peers banned.
+  * The measurement window runs from block `max(h − 2016, 1)` to block
+    `h − 1`, and the expected time is spacing × the intervals actually
+    measured. The window never starts at genesis, whose timestamp is fixed
+    long before mining starts: a late launch would otherwise make the first
+    retarget 4× *easier* however fast the first period was mined. This also
+    removes Bitcoin's off-by-one between 2,016 blocks and 2,015 measured
+    intervals.
+
   **[decision]** Set this to the intended launch hash rate before any real
-  launch. Another option is a per-block difficulty algorithm, which adapts
+  launch. The genesis timestamp no longer affects difficulty, but should
+  still be set at launch. Another option is a per-block difficulty algorithm, which adapts
   within hours instead of 2,016-block periods.
 * **Classical ASIC resistance is modest.** An 8 MiB scratchpad fits in large
   on-die SRAM. Making it RandomX-class (GiB of DRAM) would make verification

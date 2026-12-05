@@ -6,6 +6,35 @@ use crate::hash::{Hash512, tagged_hash};
 use crate::pow::PowParams;
 use crate::tx::{Amount, COIN};
 
+/// Version of the consensus *rules* implemented by this code (as opposed
+/// to the parameters). Bumped whenever validation logic changes, and
+/// committed in [`Params::consensus_digest`].
+/// v2: exact retarget arithmetic; retarget windows exclude genesis.
+pub const CONSENSUS_RULES_VERSION: u32 = 2;
+
+/// `floor(a * b / c)`, computed exactly with a 192-bit intermediate.
+/// Saturates at `u128::MAX`. Panics if `c == 0`.
+pub fn mul_div(a: u128, b: u64, c: u64) -> u128 {
+    assert!(c != 0, "division by zero");
+    let (b, c) = (b as u128, c as u128);
+    // a * b as three 64-bit limbs [p2, p1, p0].
+    let lo = (a & u64::MAX as u128) * b;
+    let mid = (a >> 64) * b + (lo >> 64);
+    let limbs = [(mid >> 64) as u64, mid as u64, lo as u64];
+    // Schoolbook long division by a single 64-bit limb.
+    let mut q = [0u64; 3];
+    let mut rem: u128 = 0;
+    for (i, limb) in limbs.into_iter().enumerate() {
+        let cur = (rem << 64) | limb as u128;
+        q[i] = (cur / c) as u64;
+        rem = cur % c;
+    }
+    if q[0] != 0 {
+        return u128::MAX;
+    }
+    ((q[1] as u128) << 64) | q[2] as u128
+}
+
 /// Measured cost of one mainnet PoW evaluation on one x86 core
 /// (`bqpcoin pow-bench`), in milliseconds. Used to calibrate launch difficulty.
 pub const MAINNET_POW_EVAL_MS: u64 = 176;
@@ -142,7 +171,8 @@ impl Params {
             .u64(self.median_time_span as u64)
             .u32(self.pow.memory_blocks)
             .u32(self.pow.rounds);
-        tagged_hash("BQPCOIN/consensus-params/v1", &[&w.buf])
+        w.u32(CONSENSUS_RULES_VERSION);
+        tagged_hash("BQPCOIN/consensus-params/v2", &[&w.buf])
     }
 
     pub fn subsidy(&self, height: u32) -> Amount {
@@ -154,16 +184,36 @@ impl Params {
         }
     }
 
-    /// Bitcoin-style retarget, clamped to a factor of 4 either way.
-    pub fn next_target(&self, old: Target, actual_timespan: u64) -> Target {
-        let expected = self.target_spacing_secs * self.retarget_interval as u64;
-        let actual = actual_timespan.clamp(expected / 4, expected * 4) as u128;
-        let expected = expected as u128;
-        let new = match old.checked_mul(actual) {
-            Some(p) => p / expected,
-            None => (old / expected).saturating_mul(actual),
-        };
-        new.clamp(1, self.pow_limit)
+    /// Number of block intervals measured by the retarget at `height` (a
+    /// multiple of `retarget_interval`). The window runs from block
+    /// `max(height - retarget_interval, 1)` to block `height - 1`: it never
+    /// starts at genesis, whose timestamp is fixed long before mining
+    /// begins and would otherwise skew the first adjustment.
+    pub fn retarget_intervals(&self, height: u32) -> u32 {
+        debug_assert!(self.retarget_interval >= 3 && height >= self.retarget_interval);
+        let start = height.saturating_sub(self.retarget_interval).max(1);
+        height - 1 - start
+    }
+
+    /// Retarget over a window of `intervals` block intervals that took
+    /// `actual_timespan` seconds, clamped to 4× either way. The arithmetic
+    /// is exact (see [`mul_div`]); there is no lossy overflow fallback.
+    pub fn next_target(&self, old: Target, actual_timespan: u64, intervals: u32) -> Target {
+        let expected = self.target_spacing_secs * intervals.max(1) as u64;
+        let actual = actual_timespan.clamp(expected / 4, expected * 4);
+        mul_div(old, actual, expected).clamp(1, self.pow_limit)
+    }
+
+    /// The easiest and hardest targets a retarget at `height` can produce
+    /// from `old`. Header pre-checks use these, and they come from the same
+    /// [`Params::next_target`] that full validation uses, so the two paths
+    /// cannot disagree.
+    pub fn retarget_bounds(&self, old: Target, height: u32) -> (Target, Target) {
+        let k = self.retarget_intervals(height);
+        (
+            self.next_target(old, 0, k),
+            self.next_target(old, u64::MAX, k),
+        )
     }
 }
 
@@ -198,10 +248,8 @@ mod tests {
         // and genesis itself is valid under the limit.
         assert!(p.genesis_target < p.pow_limit);
         assert!(p.pow_limit / p.genesis_target >= 4);
-        let easier = p.next_target(
-            p.genesis_target,
-            p.target_spacing_secs * p.retarget_interval as u64 * 4,
-        );
+        let k = p.retarget_intervals(p.retarget_interval);
+        let easier = p.next_target(p.genesis_target, u64::MAX, k);
         assert!(
             easier > p.genesis_target * 3 && easier <= p.pow_limit,
             "a slow launch network retargets ~4x easier"
@@ -211,11 +259,63 @@ mod tests {
     #[test]
     fn retarget_clamps() {
         let p = Params::mainnet();
-        let exp = p.target_spacing_secs * p.retarget_interval as u64;
+        let k = p.retarget_interval - 1;
+        let exp = p.target_spacing_secs * k as u64;
         let t = 1u128 << 90;
-        assert_eq!(p.next_target(t, exp), t);
-        assert_eq!(p.next_target(t, exp * 100), t * 4);
-        assert_eq!(p.next_target(t, 1), t / 4);
-        assert_eq!(p.next_target(p.pow_limit, exp * 4), p.pow_limit);
+        assert_eq!(p.next_target(t, exp, k), t);
+        assert_eq!(p.next_target(t, exp * 100, k), t * 4);
+        assert_eq!(p.next_target(t, 1, k), t / 4);
+        assert_eq!(p.next_target(p.pow_limit, exp * 4, k), p.pow_limit);
+    }
+
+    #[test]
+    fn mul_div_is_exact() {
+        // Against plain u128 arithmetic where it doesn't overflow.
+        for (a, b, c) in [
+            (0u128, 5u64, 3u64),
+            (1, 1, 1),
+            (12345, 678, 9),
+            (u64::MAX as u128, u64::MAX, 7),
+        ] {
+            assert_eq!(mul_div(a, b, c), a * b as u128 / c as u128);
+        }
+        // Where a * b overflows u128: exact identities.
+        let a = u128::MAX >> 12;
+        assert_eq!(mul_div(a, 4, 4), a);
+        assert_eq!(mul_div(a, 1_000_000, 4_000_000), a / 4);
+        assert_eq!(mul_div(u128::MAX, 3, 3), u128::MAX);
+        assert_eq!(mul_div(u128::MAX, 2, 1), u128::MAX, "saturates");
+        // (2^127 * 6) / 4 = 3 * 2^126, exactly.
+        assert_eq!(mul_div(1 << 127, 6, 4), 3 << 126);
+    }
+
+    /// The reviewer's case: at the mainnet genesis target the fastest
+    /// permitted retarget must be exactly floor(old / 4); the previous
+    /// lossy fallback landed 241,983 below it.
+    #[test]
+    fn mainnet_fastest_retarget_is_exact() {
+        let p = Params::mainnet();
+        for height in [p.retarget_interval, 2 * p.retarget_interval] {
+            let k = p.retarget_intervals(height);
+            let expected = p.target_spacing_secs * k as u64;
+            assert_eq!(expected % 4, 0, "clamp bounds are exact quarters");
+            let (hardest, easiest) = p.retarget_bounds(p.genesis_target, height);
+            assert_eq!(hardest, p.genesis_target / 4);
+            assert_eq!(easiest, (p.genesis_target * 4).min(p.pow_limit));
+            assert_eq!(p.next_target(p.genesis_target, 0, k), p.genesis_target / 4);
+        }
+    }
+
+    #[test]
+    fn first_retarget_window_excludes_genesis() {
+        let p = Params::mainnet();
+        assert_eq!(
+            p.retarget_intervals(p.retarget_interval),
+            p.retarget_interval - 2
+        );
+        assert_eq!(
+            p.retarget_intervals(2 * p.retarget_interval),
+            p.retarget_interval - 1
+        );
     }
 }

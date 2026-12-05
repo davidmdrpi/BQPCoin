@@ -537,3 +537,151 @@ fn reorg_away_from_intra_block_spend_matches_fresh_chain() {
 fn pow_mine(chain: &Chain, b: &mut Block) {
     bqpcoin::miner::mine(b, &chain.params().pow, 1 << 20).unwrap();
 }
+
+/// A coinbase-only block on `prev` with an explicit timestamp.
+fn block_with_time(chain: &Chain, prev: Hash512, time: u64, reward: Address) -> Block {
+    let height = chain.height_of(&prev).unwrap() + 1;
+    let cb = Transaction::coinbase(
+        height,
+        vec![TxOut {
+            value: chain.params().subsidy(height),
+            address: reward,
+        }],
+    );
+    let mut b = Block {
+        header: BlockHeader {
+            version: 1,
+            prev,
+            merkle_root: merkle_root(&[cb.wtxid()]),
+            time,
+            target: chain.expected_target(&prev),
+            nonce: 0,
+        },
+        txs: vec![cb],
+    };
+    pow_mine(chain, &mut b);
+    b
+}
+
+/// The reviewer's merge blocker: with mainnet parameters, a retarget that
+/// falls *inside* a header page at the fastest permitted adjustment must
+/// pass the pre-check with exactly the value full validation computes.
+/// Pre-checks don't evaluate PoW, so the page can be built without mining.
+#[test]
+fn mainnet_retarget_inside_header_page_passes_precheck() {
+    let p = Params::mainnet();
+    let chain = Chain::new(p.clone());
+    let g = p.genesis_target;
+    let interval = p.retarget_interval;
+    let mut page: Vec<BlockHeader> = vec![];
+    let mut prev = chain.tip();
+    for h in 1..=interval {
+        let target = if h == interval {
+            // Window: block 1 .. block interval-1, mined one second apart:
+            // far faster than ten minutes, so the hardest permitted target.
+            let span = page[(interval - 2) as usize].time - page[0].time;
+            p.next_target(g, span, p.retarget_intervals(h))
+        } else {
+            g
+        };
+        let hdr = BlockHeader {
+            version: 1,
+            prev,
+            merkle_root: Hash512::ZERO,
+            time: p.genesis_time + h as u64,
+            target,
+            nonce: 0,
+        };
+        prev = hdr.hash();
+        page.push(hdr);
+    }
+    let boundary = page.last().unwrap().target;
+    assert_eq!(boundary, g / 4, "fastest adjustment is exactly a quarter");
+    assert_eq!(chain.precheck_headers(&page), Ok(()));
+
+    // Just outside the permitted range on either side is rejected.
+    let (hardest, easiest) = p.retarget_bounds(g, interval);
+    for bad in [hardest - 1, easiest + 1] {
+        let mut tampered = page.clone();
+        tampered.last_mut().unwrap().target = bad;
+        assert_eq!(
+            chain.precheck_headers(&tampered),
+            Err(ChainError::BadTarget)
+        );
+    }
+}
+
+/// The same real blocks, crossing a retarget at the fastest adjustment,
+/// go through full validation on one chain and pre-check-then-validate on
+/// another. Both paths must accept them.
+#[test]
+fn retarget_header_accepted_by_both_validation_paths() {
+    let addr = wallet(1).primary_address();
+    let mut full = Chain::new(Params::regtest());
+    let interval = full.params().retarget_interval;
+    let mut blocks = vec![];
+    for h in 1..=interval + 2 {
+        let b = block_with_time(&full, full.tip(), T0 + h as u64, addr);
+        assert!(
+            matches!(
+                full.submit_block(b.clone(), None),
+                Ok(Accepted::NewTip { .. })
+            ),
+            "full validation, height {h}"
+        );
+        blocks.push(b);
+    }
+    let g = full.params().genesis_target;
+    let boundary = &blocks[(interval - 1) as usize].header;
+    assert!(
+        boundary.target < g,
+        "fast first period must make mining harder"
+    );
+
+    let mut synced = Chain::new(Params::regtest());
+    let headers: Vec<_> = blocks.iter().map(|b| b.header.clone()).collect();
+    assert_eq!(
+        synced.precheck_headers(&headers),
+        Ok(()),
+        "pre-check with the retarget inside the page"
+    );
+    for b in blocks {
+        synced.submit_block(b, None).unwrap();
+    }
+    assert_eq!(synced.tip(), full.tip());
+}
+
+/// Launching long after the hard-coded genesis timestamp must not make the
+/// first retarget easier. The first window starts at block 1, not genesis.
+#[test]
+fn delayed_launch_first_retarget_goes_the_right_way() {
+    let addr = wallet(1).primary_address();
+    let year = 365 * 24 * 3600;
+    // A fast first period, one year after genesis: difficulty must rise.
+    let mut fast = Chain::new(Params::regtest());
+    let interval = fast.params().retarget_interval;
+    for h in 1..interval {
+        let b = block_with_time(&fast, fast.tip(), T0 + year + h as u64, addr);
+        fast.submit_block(b, None).unwrap();
+    }
+    let g = fast.params().genesis_target;
+    assert_eq!(fast.next_target(), g / 4, "fast first period → 4x harder");
+
+    // A slow first period (40 minutes per block), also a year late:
+    // difficulty must fall, by the measured ratio rather than because of
+    // the year-long gap since genesis.
+    let mut slow = Chain::new(Params::regtest());
+    for h in 1..interval {
+        let b = block_with_time(&slow, slow.tip(), T0 + year + 2400 * h as u64, addr);
+        slow.submit_block(b, None).unwrap();
+    }
+    assert!(slow.next_target() > g * 3, "slow first period → ~4x easier");
+
+    // On-schedule blocks keep difficulty unchanged, however late the launch.
+    let mut steady = Chain::new(Params::regtest());
+    for h in 1..interval {
+        let b = block_with_time(&steady, steady.tip(), T0 + year + 600 * h as u64, addr);
+        steady.submit_block(b, None).unwrap();
+    }
+    assert_eq!(steady.next_target(), g);
+}

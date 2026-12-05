@@ -489,7 +489,9 @@ impl Chain {
             }
             let height = parent_height + 2 + i as u32;
             let ok = if height.is_multiple_of(self.params.retarget_interval) {
-                h.target >= (prev.target / 4).max(1) && h.target <= prev.target.saturating_mul(4)
+                // Bounds from the same function full validation uses.
+                let (hardest, easiest) = self.params.retarget_bounds(prev.target, height);
+                (hardest..=easiest).contains(&h.target)
             } else {
                 h.target == prev.target
             };
@@ -638,12 +640,16 @@ impl Chain {
         if !height.is_multiple_of(interval) {
             return p.header.target;
         }
-        let first = self.ancestor(parent, height - interval);
+        // The window never starts at genesis (see Params::retarget_intervals).
+        let start = (height - interval).max(1);
+        let first = self.ancestor(parent, start);
         let span = p
             .header
             .time
             .saturating_sub(self.entries[&first].header.time);
-        self.params.next_target(p.header.target, span)
+        let intervals = self.params.retarget_intervals(height);
+        debug_assert_eq!(intervals, p.height - start);
+        self.params.next_target(p.header.target, span, intervals)
     }
 
     /// Median of the last `median_time_span` block times ending at `hash`.

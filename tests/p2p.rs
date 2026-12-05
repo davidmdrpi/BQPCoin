@@ -265,3 +265,48 @@ fn heavier_fork_spanning_several_header_pages_is_found() {
         );
     }
 }
+
+/// A retarget at the fastest permitted adjustment, falling inside one
+/// header page, must not get an honest peer banned.
+#[test]
+fn retarget_inside_header_page_syncs_without_ban() {
+    let a = node("a-retarget");
+    let params = Params::regtest();
+    let interval = params.retarget_interval;
+    // Blocks one second apart (far faster than target spacing), built with
+    // explicit timestamps so the first retarget is the hardest permitted.
+    for h in 1..=interval + 3 {
+        let mut b = a.with_state(|s| {
+            let c = &s.chain;
+            let height = c.height() + 1;
+            let cb = Transaction::coinbase(
+                height,
+                vec![TxOut {
+                    value: params.subsidy(height),
+                    address: reward(),
+                }],
+            );
+            Block {
+                header: BlockHeader {
+                    version: 1,
+                    prev: c.tip(),
+                    merkle_root: merkle_root(&[cb.wtxid()]),
+                    time: params.genesis_time + h as u64,
+                    target: c.next_target(),
+                    nonce: 0,
+                },
+                txs: vec![cb],
+            }
+        });
+        bqpcoin::miner::mine(&mut b, &params.pow, u64::MAX).unwrap();
+        a.submit_block(b).unwrap();
+    }
+    let g = params.genesis_target;
+    assert!(a.with_state(|s| s.chain.block_at(interval).unwrap().header.target) < g);
+
+    let b = node("b-retarget");
+    connect(&b, &a);
+    assert!(same_tip(&b, a.tip()), "b syncs across the retarget");
+    assert_eq!(b.peers().len(), 1, "a was not banned");
+    assert_eq!(a.peers().len(), 1);
+}
