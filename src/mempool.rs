@@ -42,6 +42,14 @@ impl Mempool {
         self.txs.is_empty()
     }
 
+    pub fn contains(&self, txid: &Hash512) -> bool {
+        self.txs.contains_key(txid)
+    }
+
+    pub fn get(&self, txid: &Hash512) -> Option<&Transaction> {
+        self.txs.get(txid).map(|e| &e.tx)
+    }
+
     pub fn add(&mut self, tx: Transaction, chain: &mut Chain) -> Result<Hash512, MempoolError> {
         let txid = tx.txid();
         if self.txs.contains_key(&txid) {

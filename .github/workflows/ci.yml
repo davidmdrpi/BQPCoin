@@ -11,3 +11,6 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      # Optimised builds have hit an LLVM miscompilation before (see
+      # .cargo/config.toml), so the suite also runs in release mode.
+      - run: cargo test --release

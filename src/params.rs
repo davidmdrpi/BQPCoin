@@ -27,6 +27,9 @@ pub struct Params {
     /// Sequential-memory PoW cost. See `docs/ARCHITECTURE.md` §4 for how
     /// these are sized against a Grover miner.
     pub pow: PowParams,
+    /// The only SLH-DSA parameter set accepted for P2P node identities.
+    pub p2p_identity_scheme: SigScheme,
+    pub default_port: u16,
 }
 
 impl Params {
@@ -54,6 +57,8 @@ impl Params {
                 memory_blocks: 1 << 17,
                 rounds: 1 << 17,
             },
+            p2p_identity_scheme: SigScheme::SlhDsaShake192s,
+            default_port: 9333,
         }
     }
 
@@ -77,6 +82,9 @@ impl Params {
                 memory_blocks: 64,
                 rounds: 64,
             },
+            // Fast-signing identities keep local multi-node tests quick.
+            p2p_identity_scheme: SigScheme::SlhDsaShake128f,
+            default_port: 19444,
         }
     }
 

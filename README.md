@@ -22,6 +22,7 @@ nothing but SHAKE256:
 | Ledger | UTXO, segregated witnesses, non-malleable txids |
 | Proof-of-work | SeqMem-SHAKE: 8 MiB data-dependent scratchpad, 2^18 chained hashes per evaluation, to limit Grover miners |
 | Consensus | Most-cumulative-work fork choice, retargeting, undo-based reorgs |
+| P2P transport | FrodoKEM-976 ⊕ HQC-192 ephemeral KEM, SLH-DSA node identities, ChaCha20-Poly1305 records, header-first sync |
 | Commitments | Domain-separated Merkle trees (no CVE-2012-2459 duplication) |
 
 * **[docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)**: the two adversaries,
@@ -52,6 +53,18 @@ cargo run --release -- keygen
 cargo run --release -- pow-bench
 ```
 
+Run a small local network. Start a mining node first; it prints its `node id`:
+
+```bash
+cargo run --release -- node --listen 127.0.0.1:19444 --identity-seed alpha --mine-to <bqp1… address from keygen> --mine-every 5
+```
+
+Then, in another terminal, start a second node pinned to the first node's identity:
+
+```bash
+cargo run --release -- node --listen 127.0.0.1:19445 --connect <node id>@127.0.0.1:19444
+```
+
 Example `demo` output (SLH-DSA-SHAKE-256s, release build):
 
 ```
@@ -75,22 +88,33 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `src/mempool.rs` | Fee-rate-ordered transaction pool |
 | `src/miner.rs` | Block templates and nonce search |
 | `src/wallet.rs` | Deterministic single-seed wallet, coin selection, signing |
-| `tests/chain.rs` | Tests: payments, double-spends, forgeries, replay, reorgs, invalid branches, bad PoW, retargeting |
+| `src/net/kem.rs` | Hybrid FrodoKEM-976-SHAKE ⊕ HQC-192 KEM |
+| `src/net/handshake.rs` | Mutually authenticated, forward-secret handshake (SLH-DSA identities) |
+| `src/net/transport.rs` | ChaCha20-Poly1305 record layer |
+| `src/net/message.rs` | Wire protocol |
+| `src/net/node.rs` | Node: peers, header-first sync, relay, banning |
+| `tests/chain.rs` | Tests: payments, double-spends, forgeries, replay, reorgs, invalid branches, bad PoW, retargeting, sync helpers |
+| `tests/p2p.rs` | Networking tests over localhost: sync, batched headers, tx/block relay, multi-hop, cross-node reorg, identity pinning, banning |
 
 ## Status
 
 This is a working prototype, **not audited and not for real value**.
 What exists: consensus rules, validation, reorgs, wallet, mempool, miner,
-and an in-process demo. What does not exist yet: networking and persistence.
+and an encrypted, authenticated P2P network with header-first sync. What
+does not exist yet: persistence, peer discovery and an RPC/wallet
+interface.
+
+The P2P KEM crates (`frodo-kem-rs`, `hqc-kem` release candidate) are
+unaudited. `.cargo/config.toml` works around an LLVM miscompilation seen in
+release builds; see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §5.
 
 ## Roadmap
 
 Details and status are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 1. Persistent block and UTXO storage.
-2. P2P networking: header-first sync with parallel PoW verification and
-   per-peer rate limits. Transport would use a FrodoKEM ⊕ HQC ephemeral KEM
-   combiner, with SLH-DSA (or Classic McEliece) peer identity.
+2. Peer discovery and eclipse resistance: address gossip, bucketed peer
+   tables, anchor connections.
 3. A zero-knowledge FRI-STARK proof of seed possession for claiming BTC
    snapshot balances without ECDSA.
 4. A block-wide STARK aggregating SLH-DSA signatures, for throughput.

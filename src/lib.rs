@@ -16,6 +16,7 @@ pub mod encoding;
 pub mod hash;
 pub mod mempool;
 pub mod miner;
+pub mod net;
 pub mod params;
 pub mod pow;
 pub mod tx;

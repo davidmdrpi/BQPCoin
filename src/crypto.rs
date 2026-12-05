@@ -21,6 +21,11 @@ use std::fmt;
 /// FIPS 205 context string bound into every transaction signature.
 pub const TX_SIG_CONTEXT: &[u8] = b"BQPCOIN/tx-sighash/v1";
 
+/// FIPS 205 context string for peer-authentication signatures in the P2P
+/// handshake. Distinct from [`TX_SIG_CONTEXT`], so a handshake signature
+/// can never be replayed as a transaction signature, or vice versa.
+pub const P2P_AUTH_CONTEXT: &[u8] = b"BQPCOIN/p2p-auth/v1";
+
 /// A consensus-recognised signature scheme. The byte value is committed to
 /// in every address, so a key can never be reinterpreted under a different
 /// (possibly weaker) parameter set.
@@ -96,17 +101,21 @@ impl PublicKey {
         Address::from_public_key(self)
     }
 
-    /// Verify a FIPS 205 signature (with BQPCoin's context string).
+    /// Verify a transaction signature (FIPS 205 with [`TX_SIG_CONTEXT`]).
     pub fn verify(&self, msg: &[u8], sig: &[u8]) -> bool {
-        fn go<P: ParameterSet>(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+        self.verify_with_context(TX_SIG_CONTEXT, msg, sig)
+    }
+
+    /// Verify a FIPS 205 signature under an explicit context string.
+    pub fn verify_with_context(&self, ctx: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+        fn go<P: ParameterSet>(ctx: &[u8], pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
             let Ok(vk) = VerifyingKey::<P>::try_from(pk) else {
                 return false;
             };
             let Ok(sig) = Signature::<P>::try_from(sig) else {
                 return false;
             };
-            vk.try_verify_with_context(msg, TX_SIG_CONTEXT, &sig)
-                .is_ok()
+            vk.try_verify_with_context(msg, ctx, &sig).is_ok()
         }
         if self.bytes.len() != self.scheme.public_key_len()
             || sig.len() != self.scheme.signature_len()
@@ -114,10 +123,10 @@ impl PublicKey {
             return false;
         }
         match self.scheme {
-            SigScheme::SlhDsaShake128f => go::<Shake128f>(&self.bytes, msg, sig),
-            SigScheme::SlhDsaShake128s => go::<Shake128s>(&self.bytes, msg, sig),
-            SigScheme::SlhDsaShake192s => go::<Shake192s>(&self.bytes, msg, sig),
-            SigScheme::SlhDsaShake256s => go::<Shake256s>(&self.bytes, msg, sig),
+            SigScheme::SlhDsaShake128f => go::<Shake128f>(ctx, &self.bytes, msg, sig),
+            SigScheme::SlhDsaShake128s => go::<Shake128s>(ctx, &self.bytes, msg, sig),
+            SigScheme::SlhDsaShake192s => go::<Shake192s>(ctx, &self.bytes, msg, sig),
+            SigScheme::SlhDsaShake256s => go::<Shake256s>(ctx, &self.bytes, msg, sig),
         }
     }
 }
@@ -208,7 +217,11 @@ impl KeyPair {
     /// (FIPS 205 "deterministic variant"), which removes any dependence on
     /// signing-time randomness quality.
     pub fn sign(&self, msg: &[u8]) -> Vec<u8> {
-        let ctx = TX_SIG_CONTEXT;
+        self.sign_with_context(TX_SIG_CONTEXT, msg)
+    }
+
+    /// Sign under an explicit FIPS 205 context string (at most 255 bytes).
+    pub fn sign_with_context(&self, ctx: &[u8], msg: &[u8]) -> Vec<u8> {
         match &self.inner {
             SecretInner::S128f(k) => k.try_sign_with_context(msg, ctx, None).unwrap().to_vec(),
             SecretInner::S128s(k) => k.try_sign_with_context(msg, ctx, None).unwrap().to_vec(),
@@ -301,6 +314,17 @@ mod tests {
             assert_eq!(sig.len(), scheme.signature_len(), "{}", scheme.name());
             assert!(kp.public_key().verify(b"m", &sig));
         }
+    }
+
+    #[test]
+    fn contexts_are_separated() {
+        let kp = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"ctx");
+        let sig = kp.sign_with_context(P2P_AUTH_CONTEXT, b"m");
+        assert!(
+            kp.public_key()
+                .verify_with_context(P2P_AUTH_CONTEXT, b"m", &sig)
+        );
+        assert!(!kp.public_key().verify(b"m", &sig));
     }
 
     #[test]

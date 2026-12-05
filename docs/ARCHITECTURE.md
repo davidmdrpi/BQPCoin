@@ -154,14 +154,17 @@ addresses those directly. AI-driven cryptanalysis is a threat to
   headers) to sync, and headers verify independently, so they can be checked
   in parallel. Halving M and R halves the cost but weakens the Grover margin.
   A further cost: an attacker can make a node evaluate PoW by sending
-  headers. `submit_block` runs every cheap check (parent known, expected
-  target, timestamp) *before* evaluating PoW. A real P2P layer also needs
-  per-peer rate limits.
+  headers. Two defences are built. `submit_block` and
+  `precheck_headers` run every cheap check (parent known, continuity,
+  expected target, timestamp) *before* evaluating PoW. And the node verifies
+  header batches one header per core, banning the peer at the first
+  failure, so an attacker wastes at most one batch of our time per IP
+  address.
 * **Classical ASIC resistance is modest.** An 8 MiB scratchpad fits in large
   on-die SRAM. Making it RandomX-class (GiB of DRAM) would make verification
   impractical without a light-verification mode. **[open]**
 
-## 5. P2P transport **[planned]**
+## 5. P2P transport **[built]**
 
 ### Corrections to the proposed "ring-free" handshake
 
@@ -175,35 +178,109 @@ addresses those directly. AI-driven cryptanalysis is a threat to
   Classic McEliece. McEliece's binary Goppa codes are a hidden algebraic
   trapdoor, but one that has gone unbroken for decades.
 
-### Proposed design
+### Design (implemented in `src/net/`)
 
 | Role | Primitive | Public key | Ciphertext / signature |
 |---|---|---|---|
-| Ephemeral KEM (forward secrecy) | FrodoKEM-976-SHAKE ⊕ HQC-192 | 15,632 B + 4,522 B | 15,744 B + 9,026 B |
-| Static peer identity, option 1 | **SLH-DSA-SHAKE-192s** signature over the handshake transcript | 48 B | 16,224 B per handshake |
-| Static peer identity, option 2 | Classic McEliece-460896 (KEM-based authentication) | 524,160 B (cached) | 156 B per connection |
+| Ephemeral KEM (forward secrecy) | FrodoKEM-976-SHAKE ⊕ HQC-192 | 15,632 B + 4,514 B | 15,792 B + 8,978 B |
+| Peer identity (mainnet) | SLH-DSA-SHAKE-192s over the handshake transcript | 48 B | 16,224 B per handshake |
+| Peer identity (regtest) | SLH-DSA-SHAKE-128f, for fast local tests | 32 B | 17,088 B |
+| Record layer | ChaCha20-Poly1305, one key per direction, counter nonces | 32 B keys | +16 B per record |
 
-**Combiner.** `K = SHAKE256("BQPCOIN/p2p-kem/v1" ‖ K₁ ‖ K₂ ‖ ct₁ ‖ ct₂ ‖ pk₁ ‖ pk₂)`.
+Notes on the choices:
+
+* **Peer identity is SLH-DSA, as decided.** Authentication therefore rests on
+  SHAKE256 alone, the same assumption as consensus. A node ID is the
+  `bqp1…` address of its identity key. Peers are given as `NODEID@host:port`
+  to pin identities; given only `host:port`, the identity is learned on
+  first use.
+* **Frodo ciphertext size.** FrodoKEM is the salted (non-ephemeral) variant:
+  48 B larger than eFrodoKEM, but safe even if a key were accidentally
+  reused.
+* **HQC sizes** are from HQC v5 (the FIPS 207 draft). They replace the
+  round-4 figures this document gave earlier.
+* **ChaCha20-Poly1305** is a symmetric primitive with no algebraic trapdoor.
+  256-bit keys leave 128-bit security against Grover.
+
+**Combiner.** `K = SHAKE256("BQPCOIN/p2p-kem/v1" ‖ lengths ‖ K₁ ‖ K₂ ‖ ct₁ ‖ ct₂ ‖ pk₁ ‖ pk₂)`.
 Binding both ciphertexts and both public keys keeps the session key secure
 under chosen-ciphertext attack as long as *either* KEM is secure.
 
-**[decision] Peer identity: SLH-DSA or McEliece?** I recommend SLH-DSA (option
-1). It authenticates peers using *only the consensus assumption*, with no
-half-megabyte keys to gossip or cache. The cost is ~16 KB per handshake,
-which is negligible next to the 25 KB of ephemeral KEM data. McEliece's
-advantage is 156 B per connection once the key is cached.
+**Handshake** (`src/net/handshake.rs`):
+
+```text
+I → R  M1: magic, version, chain_id, nonce_i, ephemeral hybrid public key
+R → I  M2: nonce_r, hybrid ciphertext                     R: encapsulate (ms)
+I → R  M3: AEAD_hs{ id_I, SLH-DSA_I(H(M1‖M2)) }           I: pays for a signature first
+R → I  M4: AEAD_hs{ id_R, SLH-DSA_R(H(M1‖M2‖M3)) }        R: verifies (ms), then signs
+traffic keys = SHAKE256(K, H(M1‖M2‖M3‖M4)), one per direction
+```
+
+Its properties:
+
+* Forward secrecy: the ephemeral KEM keys are dropped after the handshake.
+* Mutual authentication over the whole transcript.
+* Identities are hidden from passive observers.
+* Network separation: the chain ID is part of M1 and the transcript.
+* Signatures use a P2P-only FIPS 205 context string, so they can never be
+  confused with transaction signatures.
+* No downgrade: only the network's identity scheme is accepted.
+* Self-connections and duplicate identities are refused.
+
+A mainnet handshake takes **~2.7 s**: two sequential SLH-DSA-192s
+signatures. That is acceptable for long-lived peer connections.
+
+**Node** (`src/net/node.rs`):
+
+* **Header-first sync.** It runs in rounds:
+  1. Ask for headers using a locator.
+  2. Pre-check them cheaply.
+  3. Verify their PoW in parallel, one header per core, banning at the
+     first failure.
+  4. Download the blocks in batches of 16.
+  5. Ask for headers again until the peer has nothing new.
+* **Relay.** New tips are announced as single headers. Transactions are
+  announced by ID and fetched on request.
+* **Misbehaviour.** These get a 24-hour IP ban:
+  * undecodable messages;
+  * headers that fail the pre-checks or PoW;
+  * invalid blocks;
+  * transactions with forged signatures.
+
+  Benign failures are tolerated: clock skew, orphans, double-spend races.
+* **Limits:**
+  * bounded per-peer send queues (a slow peer is dropped);
+  * a maximum of 32 inbound peers;
+  * at most 8 concurrent inbound handshakes;
+  * a 30 s handshake timeout;
+  * a 5-minute idle timeout, with pings every 60 s;
+  * every length prefix checked before allocating.
 
 **Implementation risks** (your open problem 4):
 
-* FrodoKEM and HQC have small but non-zero decryption-failure rates. Their
-  Fujisaki–Okamoto transforms with implicit rejection must run in constant
-  time, or adaptive probing can extract the secret key.
-* Choose crates for audit history and constant-time testing (e.g.
-  dudect-style), not for features.
-* I have not assessed the specific crates your proposal named, so the crate
-  choice is open.
-* Transport is the one layer where a library bug costs privacy rather than
-  coins, which is why it is allowed to depend on more code.
+* **Crate maturity.** FrodoKEM comes from `frodo-kem-rs` 0.10 and HQC from
+  `hqc-kem` **0.1.0-rc.0** (pinned exactly). Both are pure Rust, by the same
+  author, and both verify official known-answer test vectors according to
+  their documentation. **Neither has had an independent audit**, and I have
+  not verified their constant-time behaviour. The Fujisaki–Okamoto
+  implicit-rejection paths in particular need dudect-style testing before
+  mainnet. **[open]**
+* **This layer can fail without costing coins.** A complete transport break
+  costs privacy and eclipse resistance, never funds, because blocks and
+  transactions are validated independently of who relayed them.
+
+### Toolchain note: LLVM miscompilation workaround
+
+With rustc 1.97 on x86-64, an optimised build miscompiled
+`PublicKey::verify_with_context`. Shrink-wrapping placed the inline
+stack-probe loop *after* a value had been loaded into `r11`, and the probe
+loop uses `r11` as its scratch register. The result was a SIGSEGV on a wild
+table load, reproducible in release builds only.
+
+`.cargo/config.toml` disables shrink-wrapping
+(`-C llvm-args=-enable-shrink-wrap=false`) for the whole build, and CI now
+also runs the test suite in release mode. This should be reported upstream
+and removed once a fixed toolchain is confirmed.
 
 ## 6. Migrating BTC value: proof of seed possession **[planned / open]**
 
@@ -263,8 +340,9 @@ hash.
 | Hashes and commitments | SHAKE256-512, domain-separated | — | 64 B | Hash only | built |
 | PoW | SeqMem-SHAKE, M = R = 2^17 | 8 MiB scratchpad | 64 B digest | Hash only | built |
 | BTC claims | ZK FRI-STARK, non-algebraic hash | BIP-39 seed or *k* | tens to ~100 KB (to be measured) | Hash only | planned |
-| P2P ephemeral KEM | FrodoKEM-976-SHAKE ⊕ HQC-192 | 20.2 KB | 24.8 KB | Plain LWE ∨ QC syndrome decoding | planned |
-| P2P identity | SLH-DSA-192s (recommended) or McEliece-460896 | 48 B / 524 KB | 16 KB / 156 B | Hash / Goppa codes | decision |
+| P2P ephemeral KEM | FrodoKEM-976-SHAKE ⊕ HQC-192 | 20.1 KB | 24.8 KB | Plain LWE ∨ QC syndrome decoding | built |
+| P2P identity | SLH-DSA-SHAKE-192s | 48 B | 16,224 B per handshake | Hash only | built |
+| P2P records | ChaCha20-Poly1305 | 2 × 32 B keys | +16 B per record | Symmetric | built |
 
 ## 8. Open problems
 
@@ -277,3 +355,10 @@ hash.
    to set M and R from data rather than illustration (§4).
 6. **PoW verification cost vs. memory-hardness:** a light-verification mode
    would allow GiB-scale scratchpads (§4).
+7. **Peer discovery and eclipse resistance.** There is no address gossip
+   yet: peers come from the command line. Needed: address relay, bucketed
+   peer tables, outbound diversity, and anchor connections.
+8. **Persistence.** The chain and mempool live in memory, so a restarted
+   node re-syncs from its peers.
+9. **Independent review of the KEM crates,** including constant-time
+   testing (§5).

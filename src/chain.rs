@@ -37,7 +37,10 @@ pub enum ChainError {
     NoCoinbase,
     MultipleCoinbase,
     BadCoinbaseHeight,
-    CoinbaseOverpays { allowed: Amount, claimed: Amount },
+    CoinbaseOverpays {
+        allowed: Amount,
+        claimed: Amount,
+    },
     DuplicateTx,
     EmptyOutputs,
     ValueOutOfRange,
@@ -46,9 +49,14 @@ pub enum ChainError {
     ImmatureCoinbaseSpend(OutPoint),
     SchemeNotAllowed,
     AddressMismatch,
-    BadSignature { tx: Hash512, input: usize },
+    BadSignature {
+        tx: Hash512,
+        input: usize,
+    },
     InsufficientInputs,
     UnknownVersion,
+    /// A run of headers where one does not build on the previous one.
+    DisconnectedHeaders,
 }
 
 impl fmt::Display for ChainError {
@@ -116,6 +124,9 @@ pub struct Chain {
     sig_cache: HashSet<Hash512>,
     /// Error from the most recent failed connection during fork choice.
     last_error: Option<ChainError>,
+    /// Header hashes whose PoW was already verified (e.g. in parallel
+    /// during header sync), so block submission doesn't evaluate it twice.
+    pow_verified: HashSet<Hash512>,
 }
 
 impl Chain {
@@ -131,6 +142,7 @@ impl Chain {
             undo: HashMap::new(),
             sig_cache: HashSet::new(),
             last_error: None,
+            pow_verified: HashSet::new(),
         };
         let work = work_for_target(genesis.header.target);
         chain.entries.insert(
@@ -198,6 +210,99 @@ impl Chain {
     }
 
     // ------------------------------------------------------------------
+    // Sync helpers
+    // ------------------------------------------------------------------
+
+    /// Whether a block with this hash is stored (in any branch).
+    pub fn contains(&self, hash: &Hash512) -> bool {
+        self.entries.contains_key(hash)
+    }
+
+    pub fn height_of(&self, hash: &Hash512) -> Option<u32> {
+        self.entries.get(hash).map(|e| e.height)
+    }
+
+    /// Block locator: the last 10 active-chain hashes, then exponentially
+    /// sparser ones back to genesis.
+    pub fn locator(&self) -> Vec<Hash512> {
+        let mut out = vec![];
+        let mut h = self.height() as i64;
+        let mut step = 1i64;
+        while h > 0 {
+            out.push(self.active[h as usize]);
+            if out.len() >= 10 {
+                step *= 2;
+            }
+            h -= step;
+        }
+        out.push(self.active[0]);
+        out
+    }
+
+    /// Height of the first locator entry on our active chain (0 if none).
+    pub fn find_fork(&self, locator: &[Hash512]) -> u32 {
+        locator
+            .iter()
+            .find(|h| self.entries.contains_key(h) && self.is_active(h))
+            .map(|h| self.entries[h].height)
+            .unwrap_or(0)
+    }
+
+    /// Up to `max` active-chain headers after `height`.
+    pub fn headers_after(&self, height: u32, max: usize) -> Vec<BlockHeader> {
+        self.active
+            .iter()
+            .skip(height as usize + 1)
+            .take(max)
+            .map(|h| self.entries[h].block.header.clone())
+            .collect()
+    }
+
+    /// Cheap checks on a run of headers extending a stored block, done
+    /// before spending any PoW evaluations on them: version, target range,
+    /// continuity, and the exact expected target and timestamp rule for the
+    /// first header. For later headers, whose ancestors aren't stored yet,
+    /// the target must equal its parent's except at retarget boundaries,
+    /// where it must lie within the 4× clamp. Full validation still happens
+    /// when each block is submitted.
+    pub fn precheck_headers(&self, hs: &[BlockHeader]) -> Result<(), ChainError> {
+        let Some(first) = hs.first() else {
+            return Ok(());
+        };
+        let parent_height = self.height_of(&first.prev).ok_or(ChainError::Orphan)?;
+        if self.has_invalid_ancestry(&first.prev) {
+            return Err(ChainError::ParentInvalid);
+        }
+        self.check_header_basic(first)?;
+        self.check_header_context(first, None)?;
+        for (i, pair) in hs.windows(2).enumerate() {
+            let (prev, h) = (&pair[0], &pair[1]);
+            self.check_header_basic(h)?;
+            if h.prev != prev.hash() {
+                return Err(ChainError::DisconnectedHeaders);
+            }
+            let height = parent_height + 2 + i as u32;
+            let ok = if height.is_multiple_of(self.params.retarget_interval) {
+                h.target >= (prev.target / 4).max(1) && h.target <= prev.target.saturating_mul(4)
+            } else {
+                h.target == prev.target
+            };
+            if !ok {
+                return Err(ChainError::BadTarget);
+            }
+        }
+        Ok(())
+    }
+
+    /// Record headers whose PoW the caller has verified.
+    pub fn mark_pow_verified(&mut self, hashes: impl IntoIterator<Item = Hash512>) {
+        if self.pow_verified.len() > 100_000 {
+            self.pow_verified.clear();
+        }
+        self.pow_verified.extend(hashes);
+    }
+
+    // ------------------------------------------------------------------
     // Block submission
     // ------------------------------------------------------------------
 
@@ -221,7 +326,7 @@ impl Chain {
         let height = parent.height + 1;
         let parent_work = parent.chain_work;
         self.check_header_context(&block.header, now)?;
-        if !pow::meets_target(&block.header, &self.params.pow) {
+        if !self.pow_verified.remove(&hash) && !pow::meets_target(&block.header, &self.params.pow) {
             return Err(ChainError::BadProofOfWork);
         }
         self.check_block_body(&block)?;
@@ -304,10 +409,10 @@ impl Chain {
         if h.time <= self.median_time_past(&h.prev) {
             return Err(ChainError::TimeTooOld);
         }
-        if let Some(now) = now {
-            if h.time > now + MAX_FUTURE_BLOCK_TIME {
-                return Err(ChainError::TimeTooNew);
-            }
+        if let Some(now) = now
+            && h.time > now + MAX_FUTURE_BLOCK_TIME
+        {
+            return Err(ChainError::TimeTooNew);
         }
         Ok(())
     }
@@ -317,7 +422,7 @@ impl Chain {
         let p = &self.entries[parent];
         let height = p.height + 1;
         let interval = self.params.retarget_interval;
-        if height % interval != 0 {
+        if !height.is_multiple_of(interval) {
             return p.block.header.target;
         }
         let first = self.ancestor(parent, height - interval);

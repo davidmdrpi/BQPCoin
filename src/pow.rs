@@ -135,6 +135,29 @@ pub fn mine_header(header: &mut BlockHeader, p: &PowParams, max_tries: u64) -> O
     None
 }
 
+/// Verify the PoW of many headers using all cores. Work proceeds in
+/// batches of one header per core and stops at the first failure, so a
+/// peer sending invalid headers wastes at most one batch of our time.
+/// Returns the index of the first invalid header.
+pub fn verify_headers(headers: &[BlockHeader], p: &PowParams) -> Result<(), usize> {
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    for (b, batch) in headers.chunks(threads).enumerate() {
+        let bad = std::thread::scope(|s| {
+            let hs: Vec<_> = batch
+                .iter()
+                .map(|h| s.spawn(move || meets_target(h, p)))
+                .collect();
+            hs.into_iter().position(|h| !h.join().unwrap())
+        });
+        if let Some(i) = bad {
+            return Err(b * threads + i);
+        }
+    }
+    Ok(())
+}
+
 /// Expected PoW evaluations to find a block at `target`.
 pub fn expected_tries(target: Target) -> u128 {
     crate::block::work_for_target(target)
@@ -187,6 +210,21 @@ mod tests {
         assert_ne!(base, s.pow_hash(&h, &PowParams { rounds: 63, ..P }));
         // The PoW digest is distinct from the block identity hash.
         assert_ne!(base, h.hash());
+    }
+
+    #[test]
+    fn batch_verification_reports_first_failure() {
+        let mut hs = vec![];
+        for n in 0..10 {
+            let mut h = header(n * 1000);
+            mine_header(&mut h, &P, 1000).unwrap();
+            hs.push(h);
+        }
+        assert_eq!(verify_headers(&hs, &P), Ok(()));
+        while meets_target(&hs[7], &P) {
+            hs[7].nonce += 1;
+        }
+        assert_eq!(verify_headers(&hs, &P), Err(7));
     }
 
     #[test]

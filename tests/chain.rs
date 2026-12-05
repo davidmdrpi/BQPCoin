@@ -383,3 +383,46 @@ fn difficulty_retargets() {
     }
     assert!(chain.next_target() > start);
 }
+
+#[test]
+fn locator_fork_and_header_prechecks() {
+    let mut chain = Chain::new(Params::regtest());
+    let addr = wallet(1).primary_address();
+    for _ in 0..30 {
+        extend(&mut chain, vec![], addr);
+    }
+    let loc = chain.locator();
+    assert_eq!(loc[0], chain.tip());
+    assert_eq!(*loc.last().unwrap(), chain.block_at(0).unwrap().hash());
+    assert!(loc.len() < 20, "exponential spacing");
+    assert_eq!(chain.find_fork(&loc), 30);
+    assert_eq!(chain.find_fork(&[Hash512([9; 64])]), 0);
+    let hs = chain.headers_after(25, 100);
+    assert_eq!(hs.len(), 5);
+    assert_eq!(hs[0].prev, chain.block_at(25).unwrap().hash());
+
+    // Headers extending the tip: valid run, then broken variants.
+    let b1 = block_on(&chain, chain.tip(), vec![], addr, 0);
+    let mut c2 = Chain::new(Params::regtest());
+    for h in 1..=30 {
+        c2.submit_block(chain.block_at(h).unwrap().clone(), None)
+            .unwrap();
+    }
+    c2.submit_block(b1.clone(), None).unwrap();
+    let b2 = block_on(&c2, b1.hash(), vec![], addr, 0);
+    let run = vec![b1.header.clone(), b2.header.clone()];
+    assert_eq!(chain.precheck_headers(&run), Ok(()));
+
+    let mut gap = run.clone();
+    gap[1].prev = Hash512([1; 64]);
+    assert_eq!(
+        chain.precheck_headers(&gap),
+        Err(ChainError::DisconnectedHeaders)
+    );
+    let mut tgt = run.clone();
+    tgt[1].target /= 2;
+    assert_eq!(chain.precheck_headers(&tgt), Err(ChainError::BadTarget));
+    let mut orphan = run;
+    orphan[0].prev = Hash512([1; 64]);
+    assert_eq!(chain.precheck_headers(&orphan), Err(ChainError::Orphan));
+}

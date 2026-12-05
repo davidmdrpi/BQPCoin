@@ -20,13 +20,23 @@ USAGE:
     bqpcoin demo   [--scheme 128f|128s|192s|256s] [--blocks N]
     bqpcoin keygen [--scheme 128f|128s|192s|256s]
     bqpcoin params
-    bqpcoin pow-bench [--evals N]"
+    bqpcoin pow-bench [--evals N]
+    bqpcoin node   [--network regtest|main] [--listen HOST:PORT]
+                   [--connect [NODEID@]HOST:PORT]... [--identity-seed TEXT]
+                   [--mine-to ADDRESS [--mine-every SECS]] [--verbose]
+
+    NODEID is a peer's bqp1… identity address. When given, the peer must
+    prove it holds that identity (defeats man-in-the-middle); without it
+    the identity is learned on first use."
     );
     std::process::exit(2)
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("node") {
+        return run_node(&args[1..]);
+    }
     let mut scheme = SigScheme::SlhDsaShake256s;
     let mut blocks = 5u32;
     let mut it = args.iter().skip(1);
@@ -207,4 +217,99 @@ fn pow_bench(evals: u32) {
         p.sequential_hashes(),
         per
     );
+}
+
+fn run_node(args: &[String]) {
+    use bqpcoin::net::node::{Node, NodeConfig};
+    use std::net::{SocketAddr, ToSocketAddrs};
+    use std::time::Duration;
+
+    let mut params = Params::regtest();
+    let mut listen: Option<String> = None;
+    let mut connects: Vec<String> = vec![];
+    let mut seed: Option<String> = None;
+    let mut mine_to: Option<Address> = None;
+    let mut mine_every = 10u64;
+    let mut verbose = false;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut val = || it.next().cloned().unwrap_or_else(|| usage());
+        match a.as_str() {
+            "--network" => {
+                params = match val().as_str() {
+                    "regtest" => Params::regtest(),
+                    "main" => Params::mainnet(),
+                    _ => usage(),
+                }
+            }
+            "--listen" => listen = Some(val()),
+            "--connect" => connects.push(val()),
+            "--identity-seed" => seed = Some(val()),
+            "--mine-to" => mine_to = Some(Address::decode(&val()).unwrap_or_else(|| usage())),
+            "--mine-every" => mine_every = val().parse().unwrap_or_else(|_| usage()),
+            "--verbose" => verbose = true,
+            _ => usage(),
+        }
+    }
+    let resolve = |s: &str| -> SocketAddr {
+        s.to_socket_addrs()
+            .ok()
+            .and_then(|mut a| a.next())
+            .unwrap_or_else(|| panic!("cannot resolve {s}"))
+    };
+
+    let scheme = params.p2p_identity_scheme;
+    let identity = match &seed {
+        Some(s) => KeyPair::from_seed(scheme, s.as_bytes()),
+        None => KeyPair::generate(scheme),
+    };
+    let mut cfg = NodeConfig::new(params.clone(), identity);
+    cfg.listen = Some(resolve(
+        listen
+            .as_deref()
+            .unwrap_or(&format!("127.0.0.1:{}", params.default_port)),
+    ));
+    cfg.verbose = verbose;
+    let node = Node::start(cfg).expect("failed to start node");
+    println!("network   {}", params.network);
+    println!("node id   {}", node.node_id());
+    println!("listening {}", node.local_addr().unwrap());
+    if seed.is_none() {
+        println!("(random identity; pass --identity-seed to keep a stable node id)");
+    }
+
+    for c in &connects {
+        let (expected, hostport) = match c.split_once('@') {
+            Some((id, hp)) => (Some(Address::decode(id).unwrap_or_else(|| usage())), hp),
+            None => (None, c.as_str()),
+        };
+        match node.connect(resolve(hostport), expected) {
+            Ok(p) => println!("connected to {} as {}", p.addr, p.identity),
+            Err(e) => eprintln!("connect {hostport} failed: {e}"),
+        }
+    }
+
+    let mut last_status = Instant::now() - Duration::from_secs(3600);
+    let mut last_mine = Instant::now();
+    loop {
+        std::thread::sleep(Duration::from_millis(200));
+        if let Some(to) = mine_to
+            && last_mine.elapsed() >= Duration::from_secs(mine_every)
+        {
+            last_mine = Instant::now();
+            if let Err(e) = node.mine_block(to) {
+                eprintln!("mining failed: {e}");
+            }
+        }
+        if last_status.elapsed() >= Duration::from_secs(10) {
+            last_status = Instant::now();
+            let (h, tip) = node.tip();
+            let pool = node.with_state(|s| s.mempool.len());
+            println!(
+                "height {h:>6}  tip {}…  peers {}  mempool {pool}",
+                &tip.to_hex()[..16],
+                node.peers().len()
+            );
+        }
+    }
 }

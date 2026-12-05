@@ -1,0 +1,9 @@
+# Work around an LLVM miscompilation seen with rustc 1.97 (x86-64, release):
+# with shrink-wrapping, the inline stack-probe loop of a large-frame
+# function is placed after a live value has been loaded into r11, and the
+# probe loop clobbers r11 (its scratch register). Observed in
+# `PublicKey::verify_with_context` (SIGSEGV on a wild table load).
+# Disabling shrink-wrapping keeps the probe in the true prologue.
+# Remove once a fixed toolchain is confirmed (`cargo test --release`).
+[build]
+rustflags = ["-C", "llvm-args=-enable-shrink-wrap=false"]

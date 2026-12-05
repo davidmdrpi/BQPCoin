@@ -67,8 +67,9 @@ design; see ARCHITECTURE.md §4).
 | CSIDH-style group actions | Not known broken | Subexponential (Kuperberg) | Excluded on principle |
 | ML-KEM / ML-DSA / Falcon (structured lattices) | Not known broken | Not known broken | **Kept out of consensus.** Not planned for transport either |
 | HQC (quasi-cyclic codes) | Not known broken | Not known broken | Transport only, combined with an unstructured KEM |
-| FrodoKEM (plain LWE) | Not known broken | Not known broken | Transport (planned) |
-| Classic McEliece (binary Goppa) | Not known broken (since 1978) | Not known broken | Transport option (planned) |
+| FrodoKEM (plain LWE) | Not known broken | Not known broken | Transport: ephemeral KEM, combined with HQC |
+| Classic McEliece (binary Goppa) | Not known broken (since 1978) | Not known broken | Not used: peer identities are SLH-DSA instead |
+| ChaCha20-Poly1305 | No speed-up | Grover: 256-bit key → 128-bit | Transport record layer |
 | SHAKE256 / SHA-3 | No speed-up | Grover on preimages, BHT on collisions | **The only consensus primitive** |
 | SLH-DSA (SPHINCS+) | Secure if the hash is | Grover halves preimage security | **The consensus signature** |
 | Unstructured-search PoW | No speed-up | Grover √N | Sequential-memory PoW (ARCHITECTURE.md §4) |

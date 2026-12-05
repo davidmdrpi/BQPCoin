@@ -73,26 +73,35 @@ impl Block {
         merkle_root(&self.txs.iter().map(|t| t.wtxid()).collect::<Vec<_>>())
     }
 
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut w = Writer::new();
-        self.header.encode(&mut w);
+    pub fn encode(&self, w: &mut Writer) {
+        self.header.encode(w);
         w.varint(self.txs.len() as u64);
         for tx in &self.txs {
-            tx.encode(&mut w);
+            tx.encode(w);
         }
+    }
+
+    pub fn decode(r: &mut Reader) -> Result<Self, DecodeError> {
+        let header = BlockHeader::decode(r)?;
+        let n = r.count(10)?;
+        let mut txs = Vec::with_capacity(n);
+        for _ in 0..n {
+            txs.push(Transaction::decode(r)?);
+        }
+        Ok(Block { header, txs })
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        self.encode(&mut w);
         w.finish()
     }
 
     pub fn from_bytes(b: &[u8]) -> Result<Self, DecodeError> {
         let mut r = Reader::new(b);
-        let header = BlockHeader::decode(&mut r)?;
-        let n = r.count(10)?;
-        let mut txs = Vec::with_capacity(n);
-        for _ in 0..n {
-            txs.push(Transaction::decode(&mut r)?);
-        }
+        let block = Self::decode(&mut r)?;
         r.finish()?;
-        Ok(Block { header, txs })
+        Ok(block)
     }
 }
 
