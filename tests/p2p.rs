@@ -452,7 +452,7 @@ fn address_flood_is_bounded() {
                 addr: format!("10.{}.{}.{}:9333", round, i / 250, i % 250 + 1)
                     .parse()
                     .unwrap(),
-                node_id: None,
+                node_id: Some(Address(Hash512([7; 64]))),
                 last_seen: now,
             })
             .collect();
@@ -521,4 +521,120 @@ fn getaddr_answered_once_per_connection() {
         }
     }
     assert_eq!(addrs, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Discovery review regressions (PR #2)
+// ---------------------------------------------------------------------------
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// The operator pinned endpoint X to an honest identity, but X actually
+/// hosts an impostor, and the address book (from gossip) names the
+/// impostor's identity for X, or none at all. The configured pin must win
+/// on every dial, so the node never connects to the impostor.
+#[test]
+fn configured_pin_beats_gossiped_identity() {
+    use bqpcoin::net::addrman::{AddrBook, PeerAddr};
+    use bqpcoin::net::node::load_or_create_identity;
+    let honest = identity("honest").address();
+    let impostor = node("impostor");
+    let x = impostor.local_addr().unwrap();
+    for gossiped in [Some(impostor.node_id()), None] {
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd).unwrap();
+        let dir = std::env::temp_dir().join(format!("bqpcoin-pin-{}", u64::from_le_bytes(rnd)));
+        let params = Params::regtest();
+        let id = load_or_create_identity(&dir, &params).unwrap();
+        // Pre-seed the book as if gossip had told us about X.
+        let mut book = AddrBook::new(true);
+        book.add(
+            PeerAddr {
+                addr: x,
+                node_id: gossiped,
+                last_seen: now_secs(),
+            },
+            "127.0.0.1".parse().unwrap(),
+            now_secs(),
+        );
+        std::fs::write(dir.join("peers.dat"), book.encode()).unwrap();
+
+        let mut c = NodeConfig::new(params.clone(), id);
+        c.data_dir = Some(dir.clone());
+        c.target_outbound = 1;
+        c.seeds = vec![(x, Some(honest))];
+        let b = Node::start(c).unwrap();
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(
+            !has_peer(&b, impostor.node_id()) && !has_peer(&impostor, b.node_id()),
+            "connected to the impostor (book said {gossiped:?})"
+        );
+        drop(b);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A node speaking the previous protocol version is turned away in the
+/// handshake, before any message is decoded, and its IP is not banned.
+#[test]
+fn mixed_protocol_versions_part_without_ban() {
+    let a = node("a-mixed");
+    let params = Params::regtest();
+    let mut s = TcpStream::connect(a.local_addr().unwrap()).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let old = identity("old-node");
+    let cfg = HandshakeConfig {
+        identity: &old,
+        chain_id: params.chain_id(),
+        identity_scheme: params.p2p_identity_scheme,
+    };
+    let old_version = handshake::PROTOCOL_VERSION - 1;
+    assert!(handshake::initiate_with_version(&mut s, &cfg, None, old_version).is_err());
+    assert!(a.peers().is_empty());
+    // Same IP, current version: accepted, so nothing was banned.
+    let b = node("b-mixed");
+    connect(&b, &a);
+    assert!(has_peer(&a, b.node_id()));
+}
+
+/// A gossiped timestamp at u64::MAX must not panic (debug overflow
+/// checks) or poison the address book; the node stays fully usable.
+#[test]
+fn hostile_addr_timestamp_leaves_node_usable() {
+    use bqpcoin::net::addrman::PeerAddr;
+    let a = node("a-ts");
+    let (mut s, mut est) = raw_client(&a, "ts-attacker");
+    let evil = PeerAddr {
+        addr: "10.9.9.9:9333".parse().unwrap(),
+        node_id: Some(identity("x").address()),
+        last_seen: u64::MAX,
+    };
+    let good = PeerAddr {
+        addr: "10.8.8.8:9333".parse().unwrap(),
+        node_id: Some(identity("y").address()),
+        last_seen: now_secs(),
+    };
+    for m in [
+        Message::Addr(vec![evil.clone()]),
+        Message::Addr(vec![good.clone()]),
+        Message::Ping(3),
+    ] {
+        est.send.write_record(&mut s, &m.encode()).unwrap();
+    }
+    loop {
+        if Message::decode(&est.recv.read_record(&mut s).unwrap()).unwrap() == Message::Pong(3) {
+            break;
+        }
+    }
+    assert!(a.known_address(&evil.addr).is_none(), "rejected");
+    assert!(
+        a.known_address(&good.addr).is_some(),
+        "book still works afterwards"
+    );
+    assert_eq!(a.peers().len(), 1);
 }

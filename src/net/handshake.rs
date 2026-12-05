@@ -35,7 +35,11 @@ use crate::encoding::{DecodeError, Reader, Writer};
 use crate::hash::{Hash512, tagged_hash, tagged_xof};
 use std::io::{self, Read, Write};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+/// Wire protocol version, checked in the first handshake message. Bump on
+/// any incompatible message change, so mismatched nodes part ways in the
+/// handshake (no ban) rather than failing to decode each other's traffic.
+/// v2: `Version` carries a listening port; `GetAddr`/`Addr` added.
+pub const PROTOCOL_VERSION: u32 = 2;
 const MAGIC: &[u8; 4] = b"BQP\x01";
 /// Handshake messages are at most ~45 KB (signatures up to 30 KB).
 const MAX_HANDSHAKE_MSG: usize = 128 * 1024;
@@ -208,12 +212,24 @@ pub fn initiate<S: Read + Write>(
     cfg: &HandshakeConfig,
     expected_peer: Option<&Address>,
 ) -> Result<Established, HandshakeError> {
+    initiate_with_version(stream, cfg, expected_peer, PROTOCOL_VERSION)
+}
+
+/// [`initiate`] claiming an arbitrary protocol version (for testing
+/// mixed-version behaviour).
+#[doc(hidden)]
+pub fn initiate_with_version<S: Read + Write>(
+    stream: &mut S,
+    cfg: &HandshakeConfig,
+    expected_peer: Option<&Address>,
+    version: u32,
+) -> Result<Established, HandshakeError> {
     let mut t = Transcript::default();
     let eph = EphemeralKeyPair::generate();
 
     let mut w = Writer::new();
     w.raw(MAGIC)
-        .u32(PROTOCOL_VERSION)
+        .u32(version)
         .raw(cfg.chain_id.as_bytes())
         .raw(&random32())
         .bytes(&eph.public().frodo)

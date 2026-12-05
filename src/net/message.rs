@@ -219,11 +219,16 @@ impl Message {
                 if n > MAX_ADDR {
                     return Err(DecodeError::TooLarge);
                 }
-                Message::Addr(
-                    (0..n)
-                        .map(|_| PeerAddr::decode(&mut r))
-                        .collect::<Result<_, _>>()?,
-                )
+                let mut addrs = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let pa = PeerAddr::decode(&mut r)?;
+                    // Gossip must name the identity to pin when dialling.
+                    if pa.node_id.is_none() {
+                        return Err(DecodeError::Invalid("addr entry without node id"));
+                    }
+                    addrs.push(pa);
+                }
+                Message::Addr(addrs)
             }
             _ => return Err(DecodeError::Invalid("unknown message type")),
         };
@@ -258,7 +263,7 @@ mod tests {
                 },
                 PeerAddr {
                     addr: "[2001:db8::1]:1".parse().unwrap(),
-                    node_id: None,
+                    node_id: Some(crate::crypto::Address(Hash512([9; 64]))),
                     last_seen: 6,
                 },
             ]),
@@ -287,6 +292,11 @@ mod tests {
             node_id: None,
             last_seen: 0,
         };
+        let no_id = Message::Addr(vec![pa.clone()]);
+        assert_eq!(
+            Message::decode(&no_id.encode()),
+            Err(DecodeError::Invalid("addr entry without node id"))
+        );
         let too_many_addrs = Message::Addr(vec![pa; MAX_ADDR + 1]);
         assert_eq!(
             Message::decode(&too_many_addrs.encode()),

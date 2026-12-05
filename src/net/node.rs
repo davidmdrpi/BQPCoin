@@ -25,7 +25,7 @@
 //! persist in the data directory, so a restarted node reconnects to the
 //! peers it trusted before rather than to whatever it hears first.
 
-use super::addrman::{AddrBook, Exclusions, PeerAddr, netgroup, random_u64};
+use super::addrman::{AddrBook, Exclusions, PeerAddr, is_fresh, netgroup, random_u64};
 use super::handshake::{self, Established, HandshakeConfig, HandshakeError};
 use super::message::{MAX_ADDR, MAX_BLOCK_REQUEST, MAX_HEADERS, MAX_LOCATOR, Message};
 use super::transport::CipherState;
@@ -611,8 +611,12 @@ impl PeerCtx {
             if Some(pa.addr) == sh.local_addr || pa.node_id == Some(sh.node_id) {
                 continue;
             }
-            let fresh = pa.last_seen + ADDR_RELAY_FRESH_SECS >= now;
-            if book.add(pa.clone(), self.info.addr.ip(), now) && relayable && fresh {
+            // `add` validates the timestamp; freshness is checked only for
+            // accepted entries, with overflow-safe arithmetic.
+            if book.add(pa.clone(), self.info.addr.ip(), now)
+                && relayable
+                && is_fresh(pa.last_seen, now, ADDR_RELAY_FRESH_SECS)
+            {
                 relay.push(pa);
             }
         }
@@ -938,19 +942,31 @@ fn next_dial(shared: &Shared) -> Option<(SocketAddr, Option<Address>)> {
             && !id.is_some_and(|i| ex.node_ids.contains(&i))
             && !ex.groups.contains(&netgroup(&a.ip()))
     };
+    // An operator-configured pin for an endpoint takes precedence over
+    // whatever the book (gossip) or anchors say about it.
+    let pin = |addr: &SocketAddr, learned: Option<Address>| {
+        shared
+            .config
+            .seeds
+            .iter()
+            .find_map(|(a, id)| if a == addr { *id } else { None })
+            .or(learned)
+    };
     // 1. Anchors from the previous run.
     {
         let mut anchors = shared.anchors.lock().unwrap();
         while let Some(a) = anchors.pop() {
-            if usable(&a.addr, &a.node_id) {
-                return Some((a.addr, a.node_id));
+            let id = pin(&a.addr, a.node_id);
+            if id.is_some() && usable(&a.addr, &id) {
+                return Some((a.addr, id));
             }
         }
     }
-    // 2. The address book.
+    // 2. The address book (entries always carry an ID to pin).
     let now = now_secs();
     if let Some(pa) = shared.addrs.lock().unwrap().select(now, &ex) {
-        return Some((pa.addr, pa.node_id));
+        let id = pin(&pa.addr, pa.node_id);
+        return Some((pa.addr, id));
     }
     // 3. Seeds, with a retry delay.
     let mut tries = shared.seed_tries.lock().unwrap();

@@ -161,19 +161,32 @@ struct Entry {
     last_try: u64,
     last_success: u64,
     attempts: u32,
+    /// In the tried table (otherwise new).
     tried: bool,
     slot: usize,
+    /// Network group of the peer we first learned this address from. Part
+    /// of the new-table bucket, and persisted so placement survives
+    /// restarts.
+    source_group: Vec<u8>,
+    /// `pa.node_id` was proven by a handshake. Independent of table
+    /// membership: an entry can be verified yet sit in the new table (if
+    /// its tried slot is held by a healthy incumbent).
+    verified: bool,
 }
 
 impl Entry {
     fn is_terrible(&self, now: u64) -> bool {
-        self.pa.last_seen + HORIZON_SECS < now
+        self.pa.last_seen.saturating_add(HORIZON_SECS) < now
             || (self.last_success == 0 && self.attempts >= MAX_FRESH_FAILURES)
             || self.attempts >= MAX_FAILURES
     }
 
     fn in_backoff(&self, now: u64) -> bool {
-        self.attempts > 0 && self.last_try + (RETRY_BASE_SECS << self.attempts.min(6)) > now
+        self.attempts > 0
+            && self
+                .last_try
+                .saturating_add(RETRY_BASE_SECS << self.attempts.min(6))
+                > now
     }
 }
 
@@ -211,6 +224,20 @@ fn addr_bytes(a: &SocketAddr) -> Vec<u8> {
     w.finish()
 }
 
+/// A timestamp is usable if it is not too far in the future and not older
+/// than the horizon. All arithmetic saturates, so hostile values (e.g.
+/// `u64::MAX`) are simply rejected.
+pub fn timestamp_ok(last_seen: u64, now: u64) -> bool {
+    last_seen <= now.saturating_add(MAX_FUTURE_SECS)
+        && last_seen.saturating_add(HORIZON_SECS) >= now
+}
+
+/// Seen within `secs` of `now` (and not from the future beyond the
+/// tolerated skew). Overflow-safe.
+pub fn is_fresh(last_seen: u64, now: u64, secs: u64) -> bool {
+    timestamp_ok(last_seen, now) && now.saturating_sub(last_seen) <= secs
+}
+
 impl AddrBook {
     /// `accept_private`: also keep non-routable addresses (local test
     /// networks). Off for public networks.
@@ -242,6 +269,16 @@ impl AddrBook {
         self.entries.get(addr).map(|e| &e.pa)
     }
 
+    /// Whether the entry's node ID has been proven by a handshake.
+    pub fn is_verified(&self, addr: &SocketAddr) -> bool {
+        self.entries.get(addr).is_some_and(|e| e.verified)
+    }
+
+    /// Whether the entry is in the tried table.
+    pub fn is_tried(&self, addr: &SocketAddr) -> bool {
+        self.entries.get(addr).is_some_and(|e| e.tried)
+    }
+
     /// Bucket indices (new or tried) currently occupied.
     pub fn occupied_buckets(&self, tried: bool) -> HashSet<usize> {
         let slots = if tried {
@@ -261,13 +298,15 @@ impl AddrBook {
         a.port() != 0 && !a.ip().is_unspecified() && (self.accept_private || is_routable(&a.ip()))
     }
 
-    fn new_slot(&self, a: &SocketAddr, source: &IpAddr) -> usize {
+    fn new_slot(&self, a: &SocketAddr, source_group: &[u8]) -> usize {
         let g = netgroup(&a.ip());
-        let sg = netgroup(source);
-        let i =
-            key_hash(&self.key, "BQPCOIN/addrman/new-i", &[&g, &sg]) % NEW_BUCKETS_PER_SOURCE_GROUP;
-        let bucket = key_hash(&self.key, "BQPCOIN/addrman/new-b", &[&sg, &i.to_le_bytes()])
-            as usize
+        let i = key_hash(&self.key, "BQPCOIN/addrman/new-i", &[&g, source_group])
+            % NEW_BUCKETS_PER_SOURCE_GROUP;
+        let bucket = key_hash(
+            &self.key,
+            "BQPCOIN/addrman/new-b",
+            &[source_group, &i.to_le_bytes()],
+        ) as usize
             % NEW_BUCKETS;
         let pos = key_hash(
             &self.key,
@@ -310,10 +349,10 @@ impl AddrBook {
         }
     }
 
-    /// Put an entry into the new table. Returns false (and drops it) if
-    /// its slot holds a healthy entry.
-    fn place_new(&mut self, mut e: Entry, source: &IpAddr, now: u64) -> bool {
-        let slot = self.new_slot(&e.pa.addr, source);
+    /// Put an entry into the new table at its (source-group) slot. Returns
+    /// false, leaving the book unchanged, if the slot holds a healthy entry.
+    fn place_new(&mut self, mut e: Entry, now: u64) -> bool {
+        let slot = self.new_slot(&e.pa.addr, &e.source_group);
         if let Some(occ) = self.new_slots[slot] {
             if self.entries.get(&occ).is_some_and(|o| !o.is_terrible(now)) {
                 return false;
@@ -328,17 +367,18 @@ impl AddrBook {
     }
 
     /// Learn about an address from `source`. Returns true if it was new.
+    ///
+    /// An existing entry's node ID is never changed by gossip: the first
+    /// claim stands until a handshake verifies an identity. Otherwise a
+    /// peer could re-point an honest address at an identity that will
+    /// never answer there, burning its retries.
     pub fn add(&mut self, pa: PeerAddr, source: IpAddr, now: u64) -> bool {
-        if !self.acceptable(&pa.addr) || pa.last_seen > now + MAX_FUTURE_SECS {
-            return false;
-        }
-        if pa.last_seen + HORIZON_SECS < now {
+        if !self.acceptable(&pa.addr) || !timestamp_ok(pa.last_seen, now) {
             return false;
         }
         if let Some(e) = self.entries.get_mut(&pa.addr) {
             e.pa.last_seen = e.pa.last_seen.max(pa.last_seen);
-            // A verified (tried) identity is never overwritten by gossip.
-            if !e.tried && pa.node_id.is_some() {
+            if e.pa.node_id.is_none() && !e.verified {
                 e.pa.node_id = pa.node_id;
             }
             return false;
@@ -350,67 +390,74 @@ impl AddrBook {
             attempts: 0,
             tried: false,
             slot: 0,
+            source_group: netgroup(&source),
+            verified: false,
         };
-        self.place_new(e, &source, now)
+        self.place_new(e, now)
     }
 
     /// Record a connection attempt (call before dialling).
     pub fn mark_attempt(&mut self, addr: &SocketAddr, now: u64) {
         if let Some(e) = self.entries.get_mut(addr) {
-            e.attempts += 1;
+            e.attempts = e.attempts.saturating_add(1);
             e.last_try = now;
         }
     }
 
-    /// Record a successful outbound handshake with `node_id` at `addr`, and
-    /// move the address to the tried table. If the tried slot is taken, the
-    /// occupant is moved back to the new table rather than discarded.
+    /// Record a successful outbound handshake proving `node_id` at `addr`.
+    ///
+    /// The entry becomes *verified* (its ID can no longer be changed) and
+    /// moves to the tried table, unless its tried slot holds a healthy
+    /// incumbent. Then the incumbent keeps its slot, its verified ID, and
+    /// its place, and the newcomer stays verified in the new table. Only a
+    /// terrible incumbent is replaced.
     pub fn mark_good(&mut self, addr: &SocketAddr, node_id: Address, now: u64) {
         if !self.acceptable(addr) {
             return;
         }
         if !self.entries.contains_key(addr) {
-            let pa = PeerAddr {
-                addr: *addr,
-                node_id: Some(node_id),
-                last_seen: now,
+            let e = Entry {
+                pa: PeerAddr {
+                    addr: *addr,
+                    node_id: Some(node_id),
+                    last_seen: now,
+                },
+                last_try: 0,
+                last_success: 0,
+                attempts: 0,
+                tried: false,
+                slot: 0,
+                source_group: netgroup(&addr.ip()),
+                verified: false,
             };
-            if !self.add(pa, addr.ip(), now) {
-                // Its new slot is held by a healthy entry; still record it
-                // in tried, which is where a verified address belongs.
-                let e = Entry {
-                    pa: PeerAddr {
-                        addr: *addr,
-                        node_id: Some(node_id),
-                        last_seen: now,
-                    },
-                    last_try: 0,
-                    last_success: 0,
-                    attempts: 0,
-                    tried: false,
-                    slot: usize::MAX,
-                };
-                self.entries.insert(*addr, e);
+            if !self.place_new(e, now) {
+                // No room anywhere without evicting a healthy entry; the
+                // connection itself is unaffected (and anchors persist it).
+                return;
             }
         }
-        let mut e = self.entries.remove(addr).expect("inserted above");
-        if !e.tried && e.slot != usize::MAX && self.new_slots[e.slot] == Some(*addr) {
-            self.new_slots[e.slot] = None;
-        }
-        if e.tried && self.tried_slots[e.slot] == Some(*addr) {
-            self.tried_slots[e.slot] = None;
-        }
-        e.pa.node_id = Some(node_id);
-        e.pa.last_seen = now;
-        e.last_success = now;
-        e.last_try = now;
-        e.attempts = 0;
-        let slot = self.tried_slot(addr);
-        if let Some(occ) = self.tried_slots[slot].take()
-            && let Some(o) = self.entries.remove(&occ)
         {
-            let src = o.pa.addr.ip();
-            self.place_new(o, &src, now);
+            let e = self.entries.get_mut(addr).expect("present");
+            e.pa.node_id = Some(node_id);
+            e.verified = true;
+            e.pa.last_seen = now;
+            e.last_success = now;
+            e.last_try = now;
+            e.attempts = 0;
+            if e.tried {
+                return;
+            }
+        }
+        let slot = self.tried_slot(addr);
+        if let Some(occ) = self.tried_slots[slot] {
+            if self.entries.get(&occ).is_some_and(|o| !o.is_terrible(now)) {
+                return; // healthy incumbent wins; newcomer stays in new
+            }
+            self.remove(&occ);
+        }
+        let mut e = self.entries.remove(addr).expect("present");
+        if self.new_slots[e.slot] == Some(*addr) {
+            self.new_slots[e.slot] = None;
         }
         e.tried = true;
         e.slot = slot;
@@ -419,13 +466,15 @@ impl AddrBook {
     }
 
     /// Pick an address to dial: tried and new tables with equal chance,
-    /// skipping exclusions, terrible entries and entries in retry backoff.
+    /// skipping exclusions, entries without a node ID to pin, terrible
+    /// entries and entries in retry backoff.
     pub fn select(&self, now: u64, ex: &Exclusions) -> Option<PeerAddr> {
         let eligible = |tried: bool| -> Vec<&Entry> {
             self.entries
                 .values()
                 .filter(|e| {
                     e.tried == tried
+                        && e.pa.node_id.is_some()
                         && !e.is_terrible(now)
                         && !e.in_backoff(now)
                         && !ex.addrs.contains(&e.pa.addr)
@@ -451,13 +500,13 @@ impl AddrBook {
     }
 
     /// A random sample to share with a peer: about a quarter of the healthy
-    /// entries (at least 23 when available), capped at `max`. Never the
-    /// whole table, so peers can't fingerprint us by it.
+    /// entries that have a node ID (at least 23 when available), capped at
+    /// `max`. Never the whole table, so peers can't fingerprint us by it.
     pub fn sample(&self, max: usize, now: u64) -> Vec<PeerAddr> {
         let mut healthy: Vec<&Entry> = self
             .entries
             .values()
-            .filter(|e| !e.is_terrible(now))
+            .filter(|e| !e.is_terrible(now) && e.pa.node_id.is_some())
             .collect();
         let n = healthy.len();
         let k = (n * 23 / 100).max(n.min(23)).min(max);
@@ -475,36 +524,43 @@ impl AddrBook {
 
     pub fn encode(&self) -> Vec<u8> {
         let mut w = Writer::new();
-        w.u32(1).raw(&self.key).varint(self.entries.len() as u64);
+        w.u32(PEERS_FORMAT)
+            .raw(&self.key)
+            .varint(self.entries.len() as u64);
         for e in self.entries.values() {
             e.pa.encode(&mut w);
             w.u64(e.last_try)
                 .u64(e.last_success)
                 .u32(e.attempts)
-                .u8(e.tried as u8);
+                .u8(e.tried as u8)
+                .u8(e.verified as u8)
+                .bytes(&e.source_group);
         }
         w.finish()
     }
 
-    /// Restore a saved book. Entries are re-bucketed with the saved key.
-    /// Source groups aren't stored, so restored new entries are bucketed by
-    /// their own group.
+    /// Restore a saved book. With the saved key and each entry's saved
+    /// source group, every entry maps to exactly the slot it held before,
+    /// so restoring cannot create collisions or move entries outside their
+    /// source's bucket share.
     pub fn decode(b: &[u8], accept_private: bool, now: u64) -> Result<Self, DecodeError> {
         let mut r = Reader::new(b);
-        if r.u32()? != 1 {
+        if r.u32()? != PEERS_FORMAT {
             return Err(DecodeError::Invalid("peers.dat version"));
         }
         let mut book = AddrBook::new(accept_private);
         book.key = r.array()?;
-        let n = r.count(1 + 4 + 2 + 1 + 8 + 8 + 8 + 4 + 1)?;
+        let n = r.count(1 + 4 + 2 + 1 + 8 + 8 + 8 + 4 + 1 + 1 + 1)?;
+        let mut tried = vec![];
         for _ in 0..n {
             let pa = PeerAddr::decode(&mut r)?;
             let (last_try, last_success, attempts) = (r.u64()?, r.u64()?, r.u32()?);
-            let tried = r.u8()? == 1;
-            if !book.acceptable(&pa.addr) || book.entries.contains_key(&pa.addr) {
-                continue;
+            let in_tried = r.u8()? == 1;
+            let verified = r.u8()? == 1;
+            let source_group = r.bytes()?;
+            if source_group.len() > 17 {
+                return Err(DecodeError::Invalid("source group"));
             }
-            let src = pa.addr.ip();
             let e = Entry {
                 pa,
                 last_try,
@@ -512,32 +568,40 @@ impl AddrBook {
                 attempts,
                 tried: false,
                 slot: 0,
+                source_group,
+                verified,
             };
-            if e.is_terrible(now) {
+            if !book.acceptable(&e.pa.addr)
+                || book.entries.contains_key(&e.pa.addr)
+                || !timestamp_ok(e.pa.last_seen, now)
+                || e.is_terrible(now)
+            {
                 continue;
             }
-            if tried {
-                let slot = book.tried_slot(&e.pa.addr);
-                if book.tried_slots[slot].is_none() {
-                    let addr = e.pa.addr;
-                    book.tried_slots[slot] = Some(addr);
-                    book.entries.insert(
-                        addr,
-                        Entry {
-                            tried: true,
-                            slot,
-                            ..e
-                        },
-                    );
-                    continue;
-                }
+            if in_tried {
+                tried.push(e);
+            } else {
+                book.place_new(e, now);
             }
-            book.place_new(e, &src, now);
         }
         r.finish()?;
+        for mut e in tried {
+            let slot = book.tried_slot(&e.pa.addr);
+            if book.tried_slots[slot].is_none() {
+                e.tried = true;
+                e.slot = slot;
+                book.tried_slots[slot] = Some(e.pa.addr);
+                book.entries.insert(e.pa.addr, e);
+            } else {
+                book.place_new(e, now);
+            }
+        }
         Ok(book)
     }
 }
+
+/// peers.dat format. v2 adds source groups and verification flags.
+const PEERS_FORMAT: u32 = 2;
 
 #[cfg(test)]
 mod tests {
@@ -645,6 +709,22 @@ mod tests {
             .collect();
         assert!(attacker_buckets.len() as u64 <= NEW_BUCKETS_PER_SOURCE_GROUP);
         assert!(b.len() <= honest.len() + NEW_BUCKETS_PER_SOURCE_GROUP as usize * BUCKET_SIZE);
+
+        // Through save and reload: exactly the same entries survive, in
+        // exactly the same slots, so the attacker stays within its share.
+        let c = AddrBook::decode(&b.encode(), false, NOW).unwrap();
+        let before: HashMap<SocketAddr, usize> =
+            b.entries.iter().map(|(a, e)| (*a, e.slot)).collect();
+        let after: HashMap<SocketAddr, usize> =
+            c.entries.iter().map(|(a, e)| (*a, e.slot)).collect();
+        assert_eq!(before, after);
+        let reloaded_attacker_buckets: HashSet<usize> = c
+            .entries
+            .values()
+            .filter(|e| e.pa.addr.ip().to_string().split('.').next_back() == Some("7"))
+            .map(|e| e.slot / BUCKET_SIZE)
+            .collect();
+        assert_eq!(reloaded_attacker_buckets, attacker_buckets);
     }
 
     #[test]
@@ -657,15 +737,148 @@ mod tests {
         b.mark_good(&a, id(9), NOW);
         assert_eq!(b.tried_len(), 1);
         assert_eq!(b.get(&a).unwrap().node_id, Some(id(9)));
+        assert!(b.is_verified(&a));
         // Gossip can't overwrite a verified identity.
         let mut forged = pa("1.2.3.4:9333");
         forged.node_id = Some(id(66));
         b.add(forged, src, NOW);
         assert_eq!(b.get(&a).unwrap().node_id, Some(id(9)));
+        // Nor an unverified one: the first claim stands until verified.
+        b.add(pa("5.5.5.5:1"), src, NOW);
+        let mut other = pa("5.5.5.5:1");
+        other.node_id = Some(id(77));
+        b.add(other, src, NOW);
+        assert_eq!(
+            b.get(&"5.5.5.5:1".parse().unwrap()).unwrap().node_id,
+            Some(id(1))
+        );
         // Manual connections to unknown addresses are recorded too.
         let m: SocketAddr = "9.9.9.9:1".parse().unwrap();
         b.mark_good(&m, id(3), NOW);
         assert_eq!(b.get(&m).unwrap().node_id, Some(id(3)));
+    }
+
+    /// Find an address in 44.44.0.0/16 whose tried slot equals `target`'s.
+    fn tried_collider(b: &AddrBook, target: &SocketAddr, skip: &[SocketAddr]) -> SocketAddr {
+        let want = b.tried_slot(target);
+        (0..65_536u32)
+            .map(|i| SocketAddr::new(Ipv4Addr::new(44, 44, (i >> 8) as u8, i as u8).into(), 9333))
+            .find(|a| a != target && !skip.contains(a) && b.tried_slot(a) == want)
+            .expect("collision exists")
+    }
+
+    fn verify_at(b: &mut AddrBook, a: &SocketAddr, n: u8) {
+        b.add(
+            PeerAddr {
+                addr: *a,
+                node_id: Some(id(n)),
+                last_seen: NOW,
+            },
+            "8.8.8.8".parse().unwrap(),
+            NOW,
+        );
+        b.mark_good(a, id(n), NOW);
+    }
+
+    /// Tried-slot collision with a healthy incumbent: the incumbent keeps
+    /// its slot and verified pin; the newcomer is verified but stays in the
+    /// new table. Neither pin can be changed by later gossip.
+    #[test]
+    fn tried_collision_keeps_healthy_incumbent() {
+        let mut b = AddrBook::new(false);
+        let x: SocketAddr = "44.44.0.1:9333".parse().unwrap();
+        verify_at(&mut b, &x, 1);
+        assert!(b.is_tried(&x));
+        let y = tried_collider(&b, &x, &[]);
+        verify_at(&mut b, &y, 2);
+        assert!(b.is_tried(&x) && b.is_verified(&x));
+        assert!(
+            !b.is_tried(&y) && b.is_verified(&y),
+            "newcomer verified, in new table"
+        );
+        for (a, n) in [(x, 1), (y, 2)] {
+            b.add(
+                PeerAddr {
+                    addr: a,
+                    node_id: Some(id(99)),
+                    last_seen: NOW,
+                },
+                "9.9.9.9".parse().unwrap(),
+                NOW,
+            );
+            assert_eq!(
+                b.get(&a).unwrap().node_id,
+                Some(id(n)),
+                "pin on {a} survives gossip"
+            );
+        }
+    }
+
+    /// Collision where the newcomer has no room in the new table either
+    /// (its slot holds a healthy entry): nothing healthy is evicted.
+    #[test]
+    fn tried_collision_without_room_evicts_nothing() {
+        let mut b = AddrBook::new(false);
+        let x: SocketAddr = "44.44.0.1:9333".parse().unwrap();
+        verify_at(&mut b, &x, 1);
+        let y = tried_collider(&b, &x, &[]);
+        // Occupy y's new-table slot (bucketed by y's own group, as
+        // mark_good uses for unknown addresses) with a healthy entry z.
+        let ys = b.new_slot(&y, &netgroup(&y.ip()));
+        // Same /16 as y, so the same new bucket; only the position varies.
+        let z = (0..65_536u32)
+            .map(|i| SocketAddr::new(Ipv4Addr::new(44, 44, (i >> 8) as u8, i as u8).into(), 9333))
+            .find(|a| *a != x && *a != y && b.new_slot(a, &netgroup(&y.ip())) == ys)
+            .expect("slot collision exists");
+        assert!(b.add(
+            PeerAddr {
+                addr: z,
+                node_id: Some(id(3)),
+                last_seen: NOW
+            },
+            y.ip(),
+            NOW
+        ));
+        b.mark_good(&y, id(2), NOW);
+        assert!(b.get(&y).is_none(), "newcomer not stored");
+        assert!(b.is_tried(&x) && b.get(&x).unwrap().node_id == Some(id(1)));
+        assert_eq!(b.get(&z).unwrap().node_id, Some(id(3)));
+    }
+
+    /// A terrible incumbent is replaced.
+    #[test]
+    fn tried_collision_replaces_terrible_incumbent() {
+        let mut b = AddrBook::new(false);
+        let x: SocketAddr = "44.44.0.1:9333".parse().unwrap();
+        verify_at(&mut b, &x, 1);
+        for _ in 0..MAX_FAILURES {
+            b.mark_attempt(&x, NOW);
+        }
+        let y = tried_collider(&b, &x, &[]);
+        verify_at(&mut b, &y, 2);
+        assert!(b.is_tried(&y));
+        assert!(b.get(&x).is_none());
+    }
+
+    #[test]
+    fn hostile_timestamps_are_rejected_without_panicking() {
+        let src: IpAddr = "8.8.8.8".parse().unwrap();
+        let mut b = AddrBook::new(false);
+        for t in [u64::MAX, u64::MAX - 1, NOW + MAX_FUTURE_SECS + 1, 0] {
+            let mut p = pa("1.2.3.4:1");
+            p.last_seen = t;
+            assert!(!b.add(p, src, NOW), "timestamp {t}");
+            assert!(!is_fresh(t, NOW, 600));
+        }
+        assert!(is_fresh(NOW - 5, NOW, 600));
+        // Saved entries with extreme values decode without overflow.
+        b.add(pa("1.2.3.4:1"), src, NOW);
+        let e = b.entries.get_mut(&"1.2.3.4:1".parse().unwrap()).unwrap();
+        e.last_try = u64::MAX;
+        e.attempts = u32::MAX;
+        let c = AddrBook::decode(&b.encode(), false, NOW).unwrap();
+        assert!(c.select(NOW, &Exclusions::default()).is_none());
+        assert!(c.sample(10, NOW).is_empty());
     }
 
     #[test]
