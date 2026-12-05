@@ -695,15 +695,22 @@ pub struct Node {
 
 impl Node {
     pub fn start(config: NodeConfig) -> io::Result<Node> {
-        assert_eq!(
-            config.identity.public_key().scheme,
-            config.params.p2p_identity_scheme,
-            "node identity must use the network's P2P identity scheme"
-        );
-        assert!(
-            config.params.max_block_bytes + 1024 * 1024 <= super::transport::MAX_RECORD_PLAINTEXT,
-            "transport records must fit a maximum-size block"
-        );
+        // Configuration errors are reported before anything starts.
+        let invalid = |m: String| io::Error::new(io::ErrorKind::InvalidInput, m);
+        config
+            .params
+            .validate()
+            .map_err(|e| invalid(e.to_string()))?;
+        if config.identity.public_key().scheme != config.params.p2p_identity_scheme {
+            return Err(invalid(
+                "node identity must use the network's P2P identity scheme".into(),
+            ));
+        }
+        if config.params.max_block_bytes + 1024 * 1024 > super::transport::MAX_RECORD_PLAINTEXT {
+            return Err(invalid(
+                "transport records must fit a maximum-size block".into(),
+            ));
+        }
         let node_id = config.identity.address();
         let chain = match &config.data_dir {
             Some(dir) => Chain::open(config.params.clone(), &dir.join(CHAIN_DB_FILE))

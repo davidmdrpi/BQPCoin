@@ -310,3 +310,13 @@ fn retarget_inside_header_page_syncs_without_ban() {
     assert_eq!(b.peers().len(), 1, "a was not banned");
     assert_eq!(a.peers().len(), 1);
 }
+
+#[test]
+fn node_rejects_unsupported_parameters() {
+    let mut params = Params::regtest();
+    params.retarget_interval = 1;
+    let c = NodeConfig::new(params, identity("bad-params"));
+    let err = Node::start(c).err().expect("must refuse");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(err.to_string().contains("retarget_interval"), "{err}");
+}

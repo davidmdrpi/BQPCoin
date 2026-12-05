@@ -58,6 +58,18 @@ pub const MAINNET_LAUNCH_EVALS_PER_BLOCK_LOG2: u32 = 12;
 /// network smaller than the launch assumption can still retarget down.
 pub const MAINNET_POW_LIMIT_HEADROOM_LOG2: u32 = 4;
 
+/// Parameters that the chain cannot run under.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParamsError(pub String);
+
+impl std::fmt::Display for ParamsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "invalid parameters: {}", self.0)
+    }
+}
+
+impl std::error::Error for ParamsError {}
+
 #[derive(Clone, Debug)]
 pub struct Params {
     pub network: &'static str,
@@ -184,13 +196,56 @@ impl Params {
         }
     }
 
+    /// Reject parameter sets the consensus code does not support. Checked
+    /// when a chain is constructed, so a bad configuration fails up front
+    /// instead of panicking (or behaving differently in debug and release)
+    /// at the first retarget.
+    pub fn validate(&self) -> Result<(), ParamsError> {
+        let fail = |m: &str| Err(ParamsError(m.into()));
+        if self.retarget_interval < 3 {
+            // The window runs from block max(h - interval, 1) to h - 1 and
+            // must contain at least one interval.
+            return fail("retarget_interval must be at least 3");
+        }
+        if self.target_spacing_secs == 0 {
+            return fail("target_spacing_secs must be positive");
+        }
+        let max_span = self
+            .target_spacing_secs
+            .checked_mul(self.retarget_interval as u64)
+            .and_then(|v| v.checked_mul(4));
+        if max_span.is_none() {
+            return fail("target_spacing_secs * retarget_interval * 4 overflows");
+        }
+        if self.genesis_target == 0 || self.genesis_target > self.pow_limit {
+            return fail("genesis_target must be in 1..=pow_limit");
+        }
+        if self.halving_interval == 0 {
+            return fail("halving_interval must be positive");
+        }
+        if self.median_time_span == 0 {
+            return fail("median_time_span must be positive");
+        }
+        if self.pow.memory_blocks == 0 {
+            return fail("pow.memory_blocks must be positive");
+        }
+        if self.allowed_schemes.is_empty() {
+            return fail("allowed_schemes must not be empty");
+        }
+        if self.max_block_bytes == 0 {
+            return fail("max_block_bytes must be positive");
+        }
+        Ok(())
+    }
+
     /// Number of block intervals measured by the retarget at `height` (a
     /// multiple of `retarget_interval`). The window runs from block
     /// `max(height - retarget_interval, 1)` to block `height - 1`: it never
     /// starts at genesis, whose timestamp is fixed long before mining
     /// begins and would otherwise skew the first adjustment.
     pub fn retarget_intervals(&self, height: u32) -> u32 {
-        debug_assert!(self.retarget_interval >= 3 && height >= self.retarget_interval);
+        // `validate` guarantees retarget_interval >= 3.
+        debug_assert!(height >= self.retarget_interval);
         let start = height.saturating_sub(self.retarget_interval).max(1);
         height - 1 - start
     }
@@ -266,6 +321,30 @@ mod tests {
         assert_eq!(p.next_target(t, exp * 100, k), t * 4);
         assert_eq!(p.next_target(t, 1, k), t / 4);
         assert_eq!(p.next_target(p.pow_limit, exp * 4, k), p.pow_limit);
+    }
+
+    #[test]
+    fn shipped_parameters_are_valid() {
+        assert_eq!(Params::mainnet().validate(), Ok(()));
+        assert_eq!(Params::regtest().validate(), Ok(()));
+    }
+
+    #[test]
+    fn unsupported_parameters_are_rejected() {
+        for interval in [0, 1, 2] {
+            let mut p = Params::regtest();
+            p.retarget_interval = interval;
+            assert!(p.validate().is_err(), "interval {interval}");
+        }
+        let mut p = Params::regtest();
+        p.genesis_target = p.pow_limit + 1;
+        assert!(p.validate().is_err());
+        let mut p = Params::regtest();
+        p.target_spacing_secs = u64::MAX / 2;
+        assert!(p.validate().is_err());
+        let mut p = Params::regtest();
+        p.allowed_schemes.clear();
+        assert!(p.validate().is_err());
     }
 
     #[test]
