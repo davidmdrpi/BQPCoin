@@ -1,0 +1,460 @@
+# BQPCoin architecture: cryptographic minimalism and complexity separation
+
+Status key: **[built]** is implemented in this repository, **[planned]**
+is designed but not implemented, **[decision]** needs a choice from the
+project owner, **[open]** is an unsolved research problem.
+
+The adversaries referred to below (A: classical P = BQP; B: physical
+quantum computer) are defined in [THREAT_MODEL.md](THREAT_MODEL.md).
+
+## 1. Principle: one assumption per layer, never mixed
+
+| Layer | What it protects | Allowed assumptions | Why |
+|---|---|---|---|
+| **Consensus**: signatures, hashes, PoW, Merkle trees, migration proofs | Ownership of coins and the ledger's history | **One-way functions only** (SHAKE256) | A break here is irreversible: stolen coins stay stolen. Use the weakest assumption that can work. |
+| **Transport**: P2P encryption and peer authentication | Privacy of who relays what; resistance to eclipse attacks | Unstructured or long-studied structured problems, always **combined** | Key agreement cannot be built from one-way functions alone (Impagliazzo–Rudich), so some extra assumption is unavoidable. A break here costs privacy, not coins. |
+
+"Zero algebraic trapdoors in consensus" is enforced by the code: every
+scheme ID accepted by `Params::allowed_schemes` is SLH-DSA over SHAKE256,
+and every consensus digest is `tagged_hash` (SHAKE256-512).
+
+BQPCoin also uses **one hash function in consensus**. Your proposal mentioned
+BLAKE3-256 alongside SHA-3. I have not adopted BLAKE3 for consensus, for two
+reasons. A second hash doubles what has to be audited. And a 256-bit digest
+gives only about 85-bit collision resistance against adversary B's BHT
+attack, below the 512-bit policy used everywhere else. BLAKE3 could still be
+used *inside* the migration STARK if prover speed demands it (§6).
+
+## 2. Consensus signatures: SLH-DSA (FIPS 205) **[built]**
+
+| Scheme ID | Parameter set | Public key | Signature | NIST category | Mainnet |
+|---|---|---|---|---|---|
+| `0x01` | SLH-DSA-SHAKE-128f | 32 B | 17,088 B | 1 | No (testing) |
+| `0x04` | SLH-DSA-SHAKE-128s | 32 B | 7,856 B | 1 | **[decision]** |
+| `0x02` | SLH-DSA-SHAKE-192s | 48 B | 16,224 B | 3 | Yes |
+| `0x03` | SLH-DSA-SHAKE-256s | 64 B | 29,792 B | 5 | Yes (wallet default) |
+
+**[decision] Should 128s be spendable on mainnet?** Your v0.1 table chose it
+for its 7.8 KB signatures, which is about 3.8× more transactions per block
+than 256s. NIST defines category 1 as "as hard as AES-128 key search",
+Grover included, so 128s is within the standard's post-quantum claims.
+On the other hand, your own two-adversary model gives adversary B Grover
+against the 128-bit preimage problems inside SLH-DSA, and the rest of the
+chain is sized at ≥ 170 bits. The code supports either choice: allowing
+128s on mainnet is a one-line change in `Params::mainnet()`. The address
+commits to the scheme, so outputs locked to 192s/256s are unaffected either
+way.
+
+**SHRINCS and other stateful hybrids.** A stateful path, with ~324 B
+signatures in your figures, is attractive. But stateful hash-based keys are
+broken by state reuse: a restored backup, a cloned VM or a second device.
+If adopted, it should be an *opt-in* scheme ID with a stateless SLH-DSA
+fallback key committed in the same address. That keeps a state-reuse
+accident from being catastrophic. **[planned]**
+
+Other protections already built: the address commits to the scheme; the
+sighash commits to the chain ID, the spent value and the address; signing is
+deterministic; witnesses are segregated, so txids are non-malleable; and a
+signature cache with parallel verification speeds up validation.
+
+## 3. Throughput and signature aggregation **[open]**
+
+| Scheme | ≈ 1-in/2-out tx | Per 16 MiB block | At 600 s spacing |
+|---|---|---|---|
+| 256s | 30.1 KB | ~550 | ~0.9 tx/s |
+| 192s | 16.5 KB | ~1,000 | ~1.7 tx/s |
+| 128s | 8.1 KB | ~2,050 | ~3.4 tx/s |
+
+The structural fix is a **block-wide STARK proving that every SLH-DSA
+signature in the block verifies**, so blocks can drop the witnesses. The
+trade-offs:
+
+* Prover latency on the miner's critical path.
+* A STARK proof's soundness becomes a consensus assumption. It is still
+  hash-only, but it is a much larger and more complex piece of code than
+  FIPS 205.
+* Witness data still has to be available somewhere for at least the reorg
+  window.
+
+## 4. Proof-of-work: SeqMem-SHAKE **[built]**
+
+Implemented in `src/pow.rs`, with parameters in `Params::pow`.
+
+```
+seed   = H("pow/seed", header)
+mem[0] = H("pow/fill", seed)
+mem[i] = H("pow/fill", mem[i-1] ‖ mem[idx(mem[i-1]) mod i])       i = 1 … M-1
+s      = mem[M-1]
+R times:  j = idx(s) mod M;  s = H("pow/mix", s ‖ mem[j]);  mem[j] = s
+pow    = H("pow/final", seed ‖ s)          valid iff leading 128 bits ≤ target
+```
+
+Mainnet: M = 2^17 blocks (8 MiB), R = 2^17. That is 262,146 chained
+SHAKE256 calls per evaluation, measured at **~176 ms on one x86 core**
+(`bqpcoin pow-bench`).
+
+### Why this shape
+
+* **Adversary A gets nothing.** Search over an unstructured function needs
+  Ω(N) evaluations classically, with no conditions attached. P = BQP does
+  not change this. (Your proposal argued this from simulation overhead,
+  "(√N)^c ≥ N". The sturdier argument is that the classical lower bound is
+  unconditional, and P = BQP says nothing about exponential-time search.)
+* **Adversary B's Grover advantage is limited by depth and memory.** Grover
+  needs √N oracle calls run *in sequence* inside one coherent computation.
+  Every oracle call here is:
+  1. **Sequentially deep:** S = M + R chained hashes. The circuit can't be
+     shortened by parallelism, because each hash depends on the last.
+  2. **Memory-hard with data-dependent addresses:** each step reads, and in
+     the mixing phase writes, an address that depends on the current state.
+     Doing that in superposition needs a QRAM over the full M × 512-bit
+     scratchpad, used S times per oracle call.
+
+### Grover cost model (illustrative)
+
+Let *d_H* be the logical depth of one reversible SHAKE256 call, *q* the depth
+of one QRAM access, *t* the logical cycle time, and *T* = 600 s the block
+interval. One oracle call, including uncomputation, has depth roughly
+
+    D ≈ 2 · S · (d_H + q)
+
+so the number of Grover iterations that fit in a block interval is
+*I = T / (D·t)*. After *I* iterations, Grover has searched about (2I+1)²
+candidates' worth of probability.
+
+| Assumption | d_H + q | t | D·t | I per block | ≈ classical-equivalent evaluations | One CPU core per block |
+|---|---|---|---|---|---|---|
+| Conservative hardware | 120 | 1 µs | 63 s | ~9 | ~400 | ~3,400 |
+| Optimistic hardware | 50 | 100 ns | 2.6 s | ~230 | ~210,000 | ~3,400 |
+
+Under conservative assumptions, one fault-tolerant quantum machine mines
+less than one CPU core. Under optimistic assumptions it equals about 60
+cores, still at enormous cost per machine. Two more effects work against the
+quantum miner:
+
+* **Grover isn't memoryless.** A new block arriving mid-run wastes the whole
+  run, while classical mining loses nothing.
+* **P quantum machines give only √P.**
+
+**This is a cost argument, not a proof of zero advantage.** M and R should
+be re-tuned once there are credible resource estimates for reversible
+Keccak and QRAM. **[open]**
+
+### "AI fairness"
+
+No known AI technique speeds up evaluating or inverting SHAKE256. The
+fairness risks in PoW come from hardware: ASICs and Grover. The design
+addresses those directly. AI-driven cryptanalysis is a threat to
+*structured* assumptions, and §1 keeps those out of consensus.
+
+### Trade-offs
+
+* **[decision] Verification cost.** PoW is symmetric, so every node pays
+  ~176 ms per header. That is ~2.6 CPU-hours per year of chain (52,560
+  headers) to sync, and headers verify independently, so they can be checked
+  in parallel. Halving M and R halves the cost but weakens the Grover margin.
+  A further cost: an attacker can make a node evaluate PoW by sending
+  headers. Two defences are built. `submit_block` and
+  `precheck_headers` run every cheap check (parent known, continuity,
+  expected target, timestamp) *before* evaluating PoW. And the node verifies
+  header batches one header per core, banning the peer at the first
+  failure, so an attacker wastes at most one batch of our time per IP
+  address.
+* **Launch difficulty** (`MAINNET_LAUNCH_EVALS_PER_BLOCK_LOG2` in
+  `src/params.rs`). The genesis target expects 2^12 evaluations per block,
+  which is ten-minute blocks from about 1.2 CPU cores. `pow_limit` is 16×
+  easier, so a network smaller than assumed can still retarget down.
+  Earlier drafts used 2^32 evaluations for both, about 24 core-years per
+  block, with no way to get easier. The assumption is deliberately low
+  because the risks are asymmetric:
+  * Too low: the first retarget periods are fast. 1,000 cores would mine the
+    first 2,016 blocks in about 20 minutes.
+  * Too high: the chain stalls until the first retarget, which with a 4×
+    clamp per period can take years.
+
+  **Retarget rules** (consensus rules version 2, committed in
+  `Params::consensus_digest`):
+  * Arithmetic is exact: `floor(old · actual / expected)` with a 192-bit
+    intermediate. The previous overflow fallback divided first and could
+    land 241,983 below `floor(old/4)` at the mainnet genesis target.
+  * Header pre-checks take their bounds from the same `next_target`
+    function, so they can never reject what full validation accepts. That
+    disagreement used to get honest peers banned.
+  * The measurement window runs from block `max(h − 2016, 1)` to block
+    `h − 1`, and the expected time is spacing × the intervals actually
+    measured. The window never starts at genesis, whose timestamp is fixed
+    long before mining starts: a late launch would otherwise make the first
+    retarget 4× *easier* however fast the first period was mined. This also
+    removes Bitcoin's off-by-one between 2,016 blocks and 2,015 measured
+    intervals.
+
+  **[decision]** Set this to the intended launch hash rate before any real
+  launch. The genesis timestamp no longer affects difficulty, but should
+  still be set at launch. Another option is a per-block difficulty algorithm, which adapts
+  within hours instead of 2,016-block periods.
+* **Classical ASIC resistance is modest.** An 8 MiB scratchpad fits in large
+  on-die SRAM. Making it RandomX-class (GiB of DRAM) would make verification
+  impractical without a light-verification mode. **[open]**
+
+## 5. P2P transport **[built]**
+
+### Corrections to the proposed "ring-free" handshake
+
+* **HQC is not ring-free.** It rests on *quasi-cyclic* syndrome decoding:
+  its codes are ideals in F₂[x]/(xⁿ − 1), the code-based counterpart of
+  Ring-LWE. (Your parameter table does say "quasi-cyclic codes".) HQC is
+  still a reasonable *second, independent* component in a combiner. It
+  adds diversity of problem family, but it should not be described as
+  unstructured.
+* **The genuinely unstructured KEMs** are FrodoKEM (plain LWE) and
+  Classic McEliece. McEliece's binary Goppa codes are a hidden algebraic
+  trapdoor, but one that has gone unbroken for decades.
+
+### Design (implemented in `src/net/`)
+
+| Role | Primitive | Public key | Ciphertext / signature |
+|---|---|---|---|
+| Ephemeral KEM (forward secrecy) | FrodoKEM-976-SHAKE ⊕ HQC-192 | 15,632 B + 4,514 B | 15,792 B + 8,978 B |
+| Peer identity (mainnet) | SLH-DSA-SHAKE-192s over the handshake transcript | 48 B | 16,224 B per handshake |
+| Peer identity (regtest) | SLH-DSA-SHAKE-128f, for fast local tests | 32 B | 17,088 B |
+| Record layer | ChaCha20-Poly1305, one key per direction, counter nonces | 32 B keys | +16 B per record |
+
+Notes on the choices:
+
+* **Peer identity is SLH-DSA, as decided.** Authentication therefore rests on
+  SHAKE256 alone, the same assumption as consensus. A node ID is the
+  `bqp1…` address of its identity key. Peers are given as `NODEID@host:port`
+  to pin identities; given only `host:port`, the identity is learned on
+  first use.
+* **Frodo ciphertext size.** FrodoKEM is the salted (non-ephemeral) variant:
+  48 B larger than eFrodoKEM, but safe even if a key were accidentally
+  reused.
+* **HQC sizes** are from HQC v5 (the FIPS 207 draft). They replace the
+  round-4 figures this document gave earlier.
+* **ChaCha20-Poly1305** is a symmetric primitive with no algebraic trapdoor.
+  256-bit keys leave 128-bit security against Grover.
+
+**Combiner.** `K = SHAKE256("BQPCOIN/p2p-kem/v1" ‖ lengths ‖ K₁ ‖ K₂ ‖ ct₁ ‖ ct₂ ‖ pk₁ ‖ pk₂)`.
+Binding both ciphertexts and both public keys keeps the session key secure
+under chosen-ciphertext attack as long as *either* KEM is secure.
+
+**Handshake** (`src/net/handshake.rs`):
+
+```text
+I → R  M1: magic, version, chain_id, nonce_i, ephemeral hybrid public key
+R → I  M2: nonce_r, hybrid ciphertext                     R: encapsulate (ms)
+I → R  M3: AEAD_hs{ id_I, SLH-DSA_I(H(M1‖M2)) }           I: pays for a signature first
+R → I  M4: AEAD_hs{ id_R, SLH-DSA_R(H(M1‖M2‖M3)) }        R: verifies (ms), then signs
+traffic keys = SHAKE256(K, H(M1‖M2‖M3‖M4)), one per direction
+```
+
+Its properties:
+
+* Forward secrecy: the ephemeral KEM keys are dropped after the handshake.
+* Mutual authentication over the whole transcript.
+* Identities are hidden from passive observers.
+* Network separation: the chain ID is part of M1 and the transcript.
+* Signatures use a P2P-only FIPS 205 context string, so they can never be
+  confused with transaction signatures.
+* No downgrade: only the network's identity scheme is accepted.
+* Self-connections and duplicate identities are refused.
+
+A mainnet handshake takes **~2.7 s**: two sequential SLH-DSA-192s
+signatures. That is acceptable for long-lived peer connections.
+
+**Node** (`src/net/node.rs`):
+
+* **Header-first sync.** It runs in rounds:
+  1. Ask for headers using a locator.
+  2. Pre-check them cheaply.
+  3. Verify their PoW in parallel, one header per core, banning at the
+     first failure.
+  4. Download the blocks in batches of 16.
+  5. Ask for headers again until the peer has nothing new.
+* **Relay.** New tips are announced as single headers. Transactions are
+  announced by ID and fetched on request.
+* **Misbehaviour.** These get a 24-hour IP ban:
+  * undecodable messages;
+  * headers that fail the pre-checks or PoW;
+  * invalid blocks;
+  * transactions with forged signatures.
+
+  Benign failures are tolerated: clock skew, orphans, double-spend races.
+* **Limits:**
+  * bounded per-peer send queues (a slow peer is dropped);
+  * a maximum of 32 inbound peers;
+  * at most 8 concurrent inbound handshakes;
+  * a 30 s handshake timeout;
+  * a 5-minute idle timeout, with pings every 60 s;
+  * every length prefix checked before allocating.
+
+**Implementation risks** (your open problem 4):
+
+* **Crate maturity.** FrodoKEM comes from `frodo-kem-rs` 0.10 and HQC from
+  `hqc-kem` **0.1.0-rc.0** (pinned exactly). Both are pure Rust, by the same
+  author, and both verify official known-answer test vectors according to
+  their documentation. **Neither has had an independent audit**, and I have
+  not verified their constant-time behaviour. The Fujisaki–Okamoto
+  implicit-rejection paths in particular need dudect-style testing before
+  mainnet. **[open]**
+* **This layer can fail without costing coins.** A complete transport break
+  costs privacy and eclipse resistance, never funds, because blocks and
+  transactions are validated independently of who relayed them.
+
+### Toolchain note: LLVM miscompilation workaround
+
+With rustc 1.97 on x86-64, an optimised build miscompiled
+`PublicKey::verify_with_context`. Shrink-wrapping placed the inline
+stack-probe loop *after* a value had been loaded into `r11`, and the probe
+loop uses `r11` as its scratch register. The result was a SIGSEGV on a wild
+table load, reproducible in release builds only.
+
+`.cargo/config.toml` disables shrink-wrapping
+(`-C llvm-args=-enable-shrink-wrap=false`) for the whole build, and CI now
+also runs the test suite in release mode. This should be reported upstream
+and removed once a fixed toolchain is confirmed.
+
+## 5a. Persistent storage **[built]**
+
+Implemented in `src/store.rs` (the `Store` trait, with `MemStore` and the
+redb-backed `DiskStore`). `Chain` records what changed and commits it.
+
+**Memory model.** In memory: the block index (headers, height, cumulative
+work and validation status of every stored block), the active chain and
+the UTXO set. On disk only: block bodies and undo data. These are read
+back when serving peers or disconnecting blocks during a reorg.
+
+**One atomic commit per block.** `submit_block` tracks every index entry,
+UTXO, undo record and active-chain height it changes. At the end it writes
+their *final* values in a single redb write transaction, which is fsynced
+before returning. Consequences:
+
+* A crash leaves the database at the last fully processed block. It is
+  never half-way through a block, and never in the middle of a reorg.
+* A reorg that fails part-way and rolls back writes nothing spurious,
+  because only final values are written.
+* A restart loads the snapshot **without re-validating**: no PoW or
+  SLH-DSA work. Loading checks that the database belongs to this network
+  and format version, that the active chain starts at this network's
+  genesis, is linked, and agrees with the block index.
+
+**Failure policy.** If a read or commit ever fails, memory may be ahead of
+disk. The chain then refuses all further work (`ChainError::Storage`) and
+does not commit. A restart recovers the last committed state, which a
+failure-injection test exercises. The node logs the failure as fatal and
+does not blame the peer that sent the block.
+
+**Tables.** `meta`, `blocks`, `index`, `active` (height → hash),
+`utxos` (outpoint → entry) and `undo`. The database file is locked to one
+opener at a time.
+
+* **`meta`** holds the chain ID, the format version (currently 2), and a
+  versioned digest of **every consensus parameter**
+  (`Params::consensus_digest`). Reopening refuses any database created
+  under different rules, even with the same network name and genesis.
+  P2P-only settings are excluded from the digest.
+* **The metadata is written in the same transaction as the genesis block.**
+  A crash during creation leaves either nothing or a complete database.
+
+**Undo records** are an ordered log of individual UTXO changes (`Created` /
+`Spent`) and are reverted newest-first. An output created and spent within
+the same block therefore nets out exactly. An earlier draft stored "spent"
+and "created" as two separate lists, and it resurrected such outputs when a
+block was disconnected or failed validation.
+
+**Node data directory** (`--datadir`):
+
+* `chain.redb` holds the chain database.
+* `identity.key` holds the 64-byte node identity seed, created on first
+  start with mode 0600, so a node's ID is stable across restarts.
+
+**Not persisted (yet).** The mempool, the ban list, and the signature and
+PoW verification caches.
+
+**Ledger digest.** `Chain::utxo_digest()` is SHAKE256 over the sorted UTXO
+set. Tests use it to check that a restarted chain, and a disk-backed chain
+against an in-memory one, agree exactly. It is also the natural starting
+point for a future UTXO commitment.
+
+## 6. Migrating BTC value: proof of seed possession **[planned / open]**
+
+ECC signatures prove nothing once ECDLP ∈ P. Claims must instead prove
+knowledge of a **hash preimage** that the attacker cannot compute. The right
+proof depends on whether the public key has been *exposed*.
+
+| Snapshot output | Public key on chain? | What adversary A knows | Sufficient claim proof |
+|---|---|---|---|
+| Unspent, never-reused P2PKH / P2WPKH / P2SH-P2WPKH | No (only HASH160) | Nothing usable | Knowledge of *k* with HASH160(k·G) = address |
+| P2PK, reused addresses, P2TR | Yes (**every P2TR output exposes its tweaked key**) | *k* | Knowledge of a seed or chain code *above a hardened derivation step* |
+| Exposed, non-HD (raw random keys, early wallets) | Yes | *k*, which is everything | **None exists**: indistinguishable from the thief (your open problem 1) |
+
+Refinements to the proposal:
+
+* **Unexposed outputs don't need the seed at all.** The attacker never sees
+  *Q*, so knowledge of *k* alone authenticates the owner. That gives a
+  smaller circuit: one secp256k1 scalar multiplication, then SHA-256 and
+  RIPEMD-160.
+* **Exposed HD outputs don't need the full PBKDF2 either.** The circuit can
+  take the 512-bit BIP-39 *seed*, the output of PBKDF2 rather than the
+  mnemonic, as its witness. The seed is exactly as secret as the mnemonic,
+  so this drops ~4,096 SHA-512 compressions (2,048 PBKDF2-HMAC iterations)
+  from the circuit. What remains is BIP-32 HMAC-SHA512 steps, at least one
+  of them hardened; a non-native secp256k1 scalar multiplication; and
+  HASH160.
+* **Caveat for exposed HD outputs:** if an xpub *above* the hardened step
+  has leaked, adversary A can compute every sibling private key, but still
+  not the hardened parent's chain code. The claim stays sound as long as
+  the proof goes through a hardened step whose parent chain code never
+  left the wallet.
+* **The claim must bind the BQPCoin destination address and the snapshot
+  output as public inputs.** That prevents front-running and replaying the
+  proof. Consensus tracks claimed snapshot outputs, so each can be claimed
+  only once.
+* **Zero knowledge is mandatory, not optional** (your open problem 2).
+  Without trace and FRI blinding, the proof can leak witness bits, and here
+  the witness is the user's seed. The chosen prover's ZK mode must be
+  verified, or added, before any claim circuit is written.
+* **Prover hash.** SHAKE256 or SHA3-256 for consistency with §1, or BLAKE3
+  if prover speed requires it. **Algebraic hashes** (Poseidon, Rescue) are
+  excluded: they bring back the algebraic structure §1 removes. Target at
+  least 128-bit conjectured soundness for the STARK.
+* **Snapshot policy for exposed raw keys** is a governance decision as much
+  as a cryptographic one. The options are to exclude them, to require an
+  earlier timestamped commitment, or to make them claimable only after a
+  long delay (which still loses to the thief). **[decision]**
+
+Candidate provers: Winterfell or Plonky3, configured with a non-algebraic
+hash.
+
+## 7. Parameters, v0.1
+
+| Subsystem | Primitive | Key / witness | Signature / proof / ciphertext | Assumption | Status |
+|---|---|---|---|---|---|
+| L1 signatures | SLH-DSA-SHAKE-256s / 192s (128s pending decision) | 64 / 48 B pk | 29,792 / 16,224 B | Hash only | built |
+| Hashes and commitments | SHAKE256-512, domain-separated | — | 64 B | Hash only | built |
+| PoW | SeqMem-SHAKE, M = R = 2^17 | 8 MiB scratchpad | 64 B digest | Hash only | built |
+| BTC claims | ZK FRI-STARK, non-algebraic hash | BIP-39 seed or *k* | tens to ~100 KB (to be measured) | Hash only | planned |
+| P2P ephemeral KEM | FrodoKEM-976-SHAKE ⊕ HQC-192 | 20.1 KB | 24.8 KB | Plain LWE ∨ QC syndrome decoding | built |
+| P2P identity | SLH-DSA-SHAKE-192s | 48 B | 16,224 B per handshake | Hash only | built |
+| P2P records | ChaCha20-Poly1305 | 2 × 32 B keys | +16 B per record | Symmetric | built |
+
+## 8. Open problems
+
+1. **Exposed raw keys** have no cryptographic claim path (§6).
+2. **Zero-knowledge in available STARK provers:** witness blinding must be
+   verified (§6).
+3. **Signature aggregation** for throughput (§3).
+4. **Constant-time FO transforms** for the KEMs with decryption failures (§5).
+5. **Concrete quantum resource estimates** for reversible Keccak and QRAM,
+   to set M and R from data rather than illustration (§4).
+6. **PoW verification cost vs. memory-hardness:** a light-verification mode
+   would allow GiB-scale scratchpads (§4).
+7. **Peer discovery and eclipse resistance.** There is no address gossip
+   yet: peers come from the command line. Needed: address relay, bucketed
+   peer tables, outbound diversity, and anchor connections.
+8. **Storage scaling.** The UTXO set and block index are held fully in
+   memory and loaded at start-up (§5a). At scale the UTXO set should move to
+   an on-disk table with an in-memory cache. Block pruning is also not yet
+   supported.
+9. **Independent review of the KEM crates,** including constant-time
+   testing (§5).

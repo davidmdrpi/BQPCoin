@@ -1,0 +1,243 @@
+//! Wire protocol messages, carried one per encrypted record.
+
+use crate::block::{Block, BlockHeader, HEADER_LEN};
+use crate::encoding::{DecodeError, Reader, Writer};
+use crate::hash::Hash512;
+use crate::tx::Transaction;
+
+/// Most headers in one `Headers` message.
+pub const MAX_HEADERS: usize = 2000;
+/// Most hashes in a locator.
+pub const MAX_LOCATOR: usize = 101;
+/// Most hashes in an inventory / request message.
+pub const MAX_INV: usize = 1000;
+/// Most blocks requested at once.
+pub const MAX_BLOCK_REQUEST: usize = 16;
+const MAX_USER_AGENT: usize = 256;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Message {
+    /// First message on an established channel, in both directions.
+    Version {
+        best_height: u32,
+        best_hash: Hash512,
+        user_agent: String,
+    },
+    Ping(u64),
+    Pong(u64),
+    /// Ask for headers following the first locator hash we share.
+    GetHeaders {
+        locator: Vec<Hash512>,
+    },
+    /// Headers in chain order. Also used, with one header, to announce a
+    /// new tip.
+    Headers(Vec<BlockHeader>),
+    GetBlocks(Vec<Hash512>),
+    Block(Block),
+    /// Announce transaction ids.
+    InvTx(Vec<Hash512>),
+    GetTxs(Vec<Hash512>),
+    Tx(Transaction),
+    NotFound(Vec<Hash512>),
+}
+
+mod tag {
+    pub const VERSION: u8 = 0;
+    pub const PING: u8 = 1;
+    pub const PONG: u8 = 2;
+    pub const GET_HEADERS: u8 = 3;
+    pub const HEADERS: u8 = 4;
+    pub const GET_BLOCKS: u8 = 5;
+    pub const BLOCK: u8 = 6;
+    pub const INV_TX: u8 = 7;
+    pub const GET_TXS: u8 = 8;
+    pub const TX: u8 = 9;
+    pub const NOT_FOUND: u8 = 10;
+}
+
+fn put_hashes(w: &mut Writer, hs: &[Hash512]) {
+    w.varint(hs.len() as u64);
+    for h in hs {
+        w.raw(h.as_bytes());
+    }
+}
+
+fn get_hashes(r: &mut Reader, max: usize) -> Result<Vec<Hash512>, DecodeError> {
+    let n = r.count(64)?;
+    if n > max {
+        return Err(DecodeError::TooLarge);
+    }
+    (0..n).map(|_| Ok(Hash512(r.array()?))).collect()
+}
+
+impl Message {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Message::Version { .. } => "version",
+            Message::Ping(_) => "ping",
+            Message::Pong(_) => "pong",
+            Message::GetHeaders { .. } => "getheaders",
+            Message::Headers(_) => "headers",
+            Message::GetBlocks(_) => "getblocks",
+            Message::Block(_) => "block",
+            Message::InvTx(_) => "invtx",
+            Message::GetTxs(_) => "gettxs",
+            Message::Tx(_) => "tx",
+            Message::NotFound(_) => "notfound",
+        }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        match self {
+            Message::Version {
+                best_height,
+                best_hash,
+                user_agent,
+            } => {
+                w.u8(tag::VERSION)
+                    .u32(*best_height)
+                    .raw(best_hash.as_bytes())
+                    .bytes(user_agent.as_bytes());
+            }
+            Message::Ping(n) => {
+                w.u8(tag::PING).u64(*n);
+            }
+            Message::Pong(n) => {
+                w.u8(tag::PONG).u64(*n);
+            }
+            Message::GetHeaders { locator } => {
+                w.u8(tag::GET_HEADERS);
+                put_hashes(&mut w, locator);
+            }
+            Message::Headers(hs) => {
+                w.u8(tag::HEADERS).varint(hs.len() as u64);
+                for h in hs {
+                    h.encode(&mut w);
+                }
+            }
+            Message::GetBlocks(hs) => {
+                w.u8(tag::GET_BLOCKS);
+                put_hashes(&mut w, hs);
+            }
+            Message::Block(b) => {
+                w.u8(tag::BLOCK);
+                b.encode(&mut w);
+            }
+            Message::InvTx(hs) => {
+                w.u8(tag::INV_TX);
+                put_hashes(&mut w, hs);
+            }
+            Message::GetTxs(hs) => {
+                w.u8(tag::GET_TXS);
+                put_hashes(&mut w, hs);
+            }
+            Message::Tx(tx) => {
+                w.u8(tag::TX);
+                tx.encode(&mut w);
+            }
+            Message::NotFound(hs) => {
+                w.u8(tag::NOT_FOUND);
+                put_hashes(&mut w, hs);
+            }
+        }
+        w.finish()
+    }
+
+    pub fn decode(b: &[u8]) -> Result<Self, DecodeError> {
+        let mut r = Reader::new(b);
+        let m = match r.u8()? {
+            tag::VERSION => {
+                let best_height = r.u32()?;
+                let best_hash = Hash512(r.array()?);
+                let ua = r.bytes()?;
+                if ua.len() > MAX_USER_AGENT {
+                    return Err(DecodeError::TooLarge);
+                }
+                let user_agent =
+                    String::from_utf8(ua).map_err(|_| DecodeError::Invalid("user agent"))?;
+                Message::Version {
+                    best_height,
+                    best_hash,
+                    user_agent,
+                }
+            }
+            tag::PING => Message::Ping(r.u64()?),
+            tag::PONG => Message::Pong(r.u64()?),
+            tag::GET_HEADERS => Message::GetHeaders {
+                locator: get_hashes(&mut r, MAX_LOCATOR)?,
+            },
+            tag::HEADERS => {
+                let n = r.count(HEADER_LEN)?;
+                if n > MAX_HEADERS {
+                    return Err(DecodeError::TooLarge);
+                }
+                Message::Headers(
+                    (0..n)
+                        .map(|_| BlockHeader::decode(&mut r))
+                        .collect::<Result<_, _>>()?,
+                )
+            }
+            tag::GET_BLOCKS => Message::GetBlocks(get_hashes(&mut r, MAX_BLOCK_REQUEST)?),
+            tag::BLOCK => Message::Block(Block::decode(&mut r)?),
+            tag::INV_TX => Message::InvTx(get_hashes(&mut r, MAX_INV)?),
+            tag::GET_TXS => Message::GetTxs(get_hashes(&mut r, MAX_INV)?),
+            tag::TX => Message::Tx(Transaction::decode(&mut r)?),
+            tag::NOT_FOUND => Message::NotFound(get_hashes(&mut r, MAX_INV)?),
+            _ => return Err(DecodeError::Invalid("unknown message type")),
+        };
+        r.finish()?;
+        Ok(m)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chain::genesis_block;
+    use crate::params::Params;
+
+    #[test]
+    fn roundtrip_all() {
+        let g = genesis_block(&Params::regtest());
+        let h = Hash512([3; 64]);
+        let msgs = vec![
+            Message::Version {
+                best_height: 7,
+                best_hash: h,
+                user_agent: "t".into(),
+            },
+            Message::Ping(1),
+            Message::Pong(2),
+            Message::GetHeaders {
+                locator: vec![h, g.hash()],
+            },
+            Message::Headers(vec![g.header.clone(), g.header.clone()]),
+            Message::GetBlocks(vec![h]),
+            Message::Block(g.clone()),
+            Message::InvTx(vec![h]),
+            Message::GetTxs(vec![h]),
+            Message::Tx(g.txs[0].clone()),
+            Message::NotFound(vec![]),
+        ];
+        for m in msgs {
+            assert_eq!(Message::decode(&m.encode()).unwrap(), m, "{}", m.name());
+        }
+    }
+
+    #[test]
+    fn limits_and_garbage() {
+        let too_many = Message::GetBlocks(vec![Hash512::ZERO; MAX_BLOCK_REQUEST + 1]);
+        assert_eq!(
+            Message::decode(&too_many.encode()),
+            Err(DecodeError::TooLarge)
+        );
+        assert!(Message::decode(&[99]).is_err());
+        assert!(Message::decode(&[]).is_err());
+        let mut trailing = Message::Ping(1).encode();
+        trailing.push(0);
+        assert_eq!(Message::decode(&trailing), Err(DecodeError::TrailingBytes));
+        // A huge claimed header count is rejected without allocating.
+        assert!(Message::decode(&[tag::HEADERS, 0xfe, 0xff, 0xff, 0xff, 0x7f]).is_err());
+    }
+}

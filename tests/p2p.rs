@@ -1,0 +1,312 @@
+//! End-to-end networking tests over localhost TCP.
+
+use bqpcoin::block::{BlockHeader, merkle_root};
+use bqpcoin::chain::genesis_block;
+use bqpcoin::net::handshake::{self, HandshakeConfig};
+use bqpcoin::net::message::Message;
+use bqpcoin::net::node::{Node, NodeConfig, NodeError};
+use bqpcoin::*;
+use std::net::TcpStream;
+use std::time::Duration;
+
+const WAIT: Duration = Duration::from_secs(60);
+const SHORT_WAIT: Duration = Duration::from_secs(10);
+
+fn identity(tag: &str) -> KeyPair {
+    KeyPair::from_seed(SigScheme::SlhDsaShake128f, tag.as_bytes())
+}
+
+fn node(tag: &str) -> Node {
+    node_with(tag, |_| {})
+}
+
+fn node_with(tag: &str, f: impl FnOnce(&mut NodeConfig)) -> Node {
+    let mut c = NodeConfig::new(Params::regtest(), identity(tag));
+    c.listen = Some("127.0.0.1:0".parse().unwrap());
+    c.verbose = std::env::var("BQP_VERBOSE").is_ok();
+    f(&mut c);
+    Node::start(c).unwrap()
+}
+
+fn connect(a: &Node, b: &Node) {
+    a.connect(b.local_addr().unwrap(), Some(b.node_id()))
+        .unwrap();
+}
+
+fn same_tip(n: &Node, tip: (u32, Hash512)) -> bool {
+    n.wait_until(WAIT, |s| (s.chain.height(), s.chain.tip()) == tip)
+}
+
+fn mine(n: &Node, blocks: u32, to: Address) {
+    for _ in 0..blocks {
+        n.mine_block(to).unwrap();
+    }
+}
+
+fn reward() -> Address {
+    identity("reward").address()
+}
+
+#[test]
+fn new_peer_syncs_existing_chain() {
+    let a = node("a");
+    mine(&a, 6, reward());
+    let b = node("b");
+    connect(&b, &a);
+    assert!(same_tip(&b, a.tip()));
+    assert_eq!(b.peers()[0].identity, a.node_id());
+    assert_eq!(a.peers()[0].identity, b.node_id());
+    assert!(a.peers()[0].inbound && !b.peers()[0].inbound);
+}
+
+#[test]
+fn header_sync_continues_across_batches() {
+    // Serve only 3 headers per request so a 20-block sync needs 7+ rounds.
+    let a = node_with("a2", |c| c.headers_batch = 3);
+    mine(&a, 20, reward());
+    let b = node("b2");
+    connect(&b, &a);
+    assert!(same_tip(&b, a.tip()));
+}
+
+#[test]
+fn transactions_and_blocks_relay() {
+    let a = node("a3");
+    let b = node("b3");
+    connect(&b, &a);
+    let alice = Wallet::from_seed([1; 64], SigScheme::SlhDsaShake128f);
+    let bob = Wallet::from_seed([2; 64], SigScheme::SlhDsaShake128f);
+    mine(&a, 3, alice.primary_address());
+    assert!(same_tip(&b, a.tip()));
+
+    let tx = a
+        .with_state(|s| alice.pay(&s.chain, bob.primary_address(), 7 * COIN, 1_000))
+        .unwrap();
+    let txid = a.submit_tx(tx).unwrap();
+    assert!(
+        b.wait_until(WAIT, |s| s.mempool.contains(&txid)),
+        "tx relayed to b"
+    );
+
+    // b mines the transaction; a learns of the block and clears its pool.
+    let blk = b.mine_block(bob.primary_address()).unwrap();
+    assert!(same_tip(&a, (4, blk)));
+    assert!(a.wait_until(WAIT, |s| s.mempool.is_empty()));
+    let bal = a.with_state(|s| bob.balance(&s.chain));
+    assert_eq!(bal, 7 * COIN + 50 * COIN + 1_000);
+}
+
+#[test]
+fn blocks_propagate_over_multiple_hops() {
+    let a = node("a4");
+    let b = node("b4");
+    let c = node("c4");
+    connect(&b, &a);
+    connect(&c, &b);
+    mine(&a, 4, reward());
+    assert!(same_tip(&c, a.tip()));
+    mine(&c, 2, reward());
+    assert!(same_tip(&a, c.tip()));
+}
+
+#[test]
+fn isolated_nodes_converge_on_most_work() {
+    let a = node("a5");
+    let b = node("b5");
+    // Different reward addresses, so the two chains share no blocks.
+    mine(&a, 3, identity("reward-a").address());
+    mine(&b, 5, identity("reward-b").address());
+    let (b_tip, a_tip) = (b.tip(), a.tip());
+    let a_first = a.with_state(|s| s.chain.block_at(1).unwrap().hash());
+    let b_first = b.with_state(|s| s.chain.block_at(1).unwrap().hash());
+    assert_ne!(a_first, b_first);
+    connect(&a, &b);
+    assert!(same_tip(&a, b_tip), "a reorganises onto b's heavier chain");
+    assert_eq!(b.tip(), b_tip);
+    // a's three original blocks were disconnected, not extended.
+    assert_eq!(
+        a.with_state(|s| s.chain.block_at(1).unwrap().hash()),
+        b_first
+    );
+    assert!(
+        a.with_state(|s| s.chain.block(&a_tip.1).is_some()),
+        "old tip kept as side branch"
+    );
+}
+
+#[test]
+fn identity_pinning_and_duplicates() {
+    let a = node("a6");
+    let b = node("b6");
+    let wrong = identity("not-a").address();
+    match b.connect(a.local_addr().unwrap(), Some(wrong)) {
+        Err(NodeError::Handshake(handshake::HandshakeError::UnexpectedPeer { got, .. })) => {
+            assert_eq!(*got, a.node_id())
+        }
+        other => panic!("expected UnexpectedPeer, got {other:?}"),
+    }
+    connect(&b, &a);
+    assert!(matches!(
+        b.connect(a.local_addr().unwrap(), Some(a.node_id())),
+        Err(NodeError::AlreadyConnected(_))
+    ));
+}
+
+/// A raw client completes the handshake, then sends a header that passes
+/// every cheap check but fails proof-of-work. The node must ban it.
+#[test]
+fn peer_sending_bad_pow_is_banned() {
+    let a = node("a7");
+    let params = Params::regtest();
+    let mut s = TcpStream::connect(a.local_addr().unwrap()).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let me = identity("mallory");
+    let cfg = HandshakeConfig {
+        identity: &me,
+        chain_id: params.chain_id(),
+        identity_scheme: params.p2p_identity_scheme,
+    };
+    let mut est = handshake::initiate(&mut s, &cfg, Some(&a.node_id())).unwrap();
+
+    let g = genesis_block(&params);
+    let cb = Transaction::coinbase(
+        1,
+        vec![TxOut {
+            value: 0,
+            address: reward(),
+        }],
+    );
+    let mut h = BlockHeader {
+        version: 1,
+        prev: g.hash(),
+        merkle_root: merkle_root(&[cb.wtxid()]),
+        time: params.genesis_time + 600,
+        target: params.genesis_target,
+        nonce: 0,
+    };
+    while bqpcoin::pow::meets_target(&h, &params.pow) {
+        h.nonce += 1;
+    }
+    est.send
+        .write_record(&mut s, &Message::Headers(vec![h]).encode())
+        .unwrap();
+
+    // The node drops us...
+    let mut closed = false;
+    for _ in 0..200 {
+        match est.recv.read_record(&mut s) {
+            Ok(_) => continue, // version / getheaders sent before the ban
+            Err(_) => {
+                closed = true;
+                break;
+            }
+        }
+    }
+    assert!(closed);
+    assert!(a.wait_until(WAIT, |_| true));
+    assert!(a.peers().is_empty());
+
+    // ...and refuses to talk to our IP again.
+    let mut s2 = TcpStream::connect(a.local_addr().unwrap()).unwrap();
+    s2.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    assert!(handshake::initiate(&mut s2, &cfg, None).is_err());
+}
+
+#[test]
+fn node_restarts_with_its_chain_and_identity() {
+    use bqpcoin::net::node::load_or_create_identity;
+    let mut rnd = [0u8; 8];
+    getrandom::fill(&mut rnd).unwrap();
+    let dir = std::env::temp_dir().join(format!("bqpcoin-node-{}", u64::from_le_bytes(rnd)));
+    let params = Params::regtest();
+    let start = || {
+        let mut c = NodeConfig::new(
+            params.clone(),
+            load_or_create_identity(&dir, &params).unwrap(),
+        );
+        c.listen = Some("127.0.0.1:0".parse().unwrap());
+        c.data_dir = Some(dir.clone());
+        Node::start(c).unwrap()
+    };
+
+    let (id, tip) = {
+        let a = start();
+        mine(&a, 5, reward());
+        (a.node_id(), a.tip())
+    }; // dropped: shut down and database released
+
+    let a = start();
+    assert_eq!(a.node_id(), id, "identity persisted");
+    assert_eq!(a.tip(), tip, "chain persisted");
+    mine(&a, 1, reward());
+    let b = node("b-restart");
+    connect(&b, &a);
+    assert!(same_tip(&b, a.tip()));
+    drop(a);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The heavier fork is longer than one header page. The first page only
+/// lands as a side branch; sync must continue from the last header the
+/// peer sent, not restart from our own (unchanged) tip.
+#[test]
+fn heavier_fork_spanning_several_header_pages_is_found() {
+    // (ours, theirs): one page of side branch, then two consecutive pages.
+    for (i, (ours, theirs)) in [(4, 5), (7, 9)].into_iter().enumerate() {
+        let a = node(&format!("a-pages-{i}"));
+        let b = node_with(&format!("b-pages-{i}"), |c| c.headers_batch = 3);
+        mine(&a, ours, identity("ra").address());
+        mine(&b, theirs, identity("rb").address());
+        let b_tip = b.tip();
+        connect(&a, &b);
+        assert!(
+            a.wait_until(SHORT_WAIT, |s| s.chain.tip() == b_tip.1),
+            "a ({ours} blocks) must reorganise onto b's {theirs}-block branch"
+        );
+    }
+}
+
+/// A retarget at the fastest permitted adjustment, falling inside one
+/// header page, must not get an honest peer banned.
+#[test]
+fn retarget_inside_header_page_syncs_without_ban() {
+    let a = node("a-retarget");
+    let params = Params::regtest();
+    let interval = params.retarget_interval;
+    // Blocks one second apart (far faster than target spacing), built with
+    // explicit timestamps so the first retarget is the hardest permitted.
+    for h in 1..=interval + 3 {
+        let mut b = a.with_state(|s| {
+            let c = &s.chain;
+            let height = c.height() + 1;
+            let cb = Transaction::coinbase(
+                height,
+                vec![TxOut {
+                    value: params.subsidy(height),
+                    address: reward(),
+                }],
+            );
+            Block {
+                header: BlockHeader {
+                    version: 1,
+                    prev: c.tip(),
+                    merkle_root: merkle_root(&[cb.wtxid()]),
+                    time: params.genesis_time + h as u64,
+                    target: c.next_target(),
+                    nonce: 0,
+                },
+                txs: vec![cb],
+            }
+        });
+        bqpcoin::miner::mine(&mut b, &params.pow, u64::MAX).unwrap();
+        a.submit_block(b).unwrap();
+    }
+    let g = params.genesis_target;
+    assert!(a.with_state(|s| s.chain.block_at(interval).unwrap().header.target) < g);
+
+    let b = node("b-retarget");
+    connect(&b, &a);
+    assert!(same_tip(&b, a.tip()), "b syncs across the retarget");
+    assert_eq!(b.peers().len(), 1, "a was not banned");
+    assert_eq!(a.peers().len(), 1);
+}

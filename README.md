@@ -1,2 +1,125 @@
-# QbitCoin
-Post Quantum Cryptography Coin. QbitCoin
+# BQPCoin
+
+**A post-quantum blockchain built on cryptographic minimalism: hash
+functions only in consensus, designed under the assumption that P = BQP.**
+
+If P = BQP, Shor's algorithm has a classical polynomial-time equivalent.
+That breaks ECDSA, Schnorr, EdDSA, BLS, pairings, KZG, Pedersen commitments,
+pairing-based SNARKs and RSA *today*, on ordinary computers. Every major
+blockchain's authorisation layer goes with them.
+
+P = BQP does not imply P = NP, so one-way functions, and therefore hash
+functions, can survive. BQPCoin models two adversaries separately: a
+*classical* P = BQP attacker (who gets Shor but no search speed-up), and a
+*physical quantum computer* (who also gets Grover). Its consensus layer uses
+nothing but SHAKE256:
+
+| Layer | Construction |
+|---|---|
+| Hashing | SHAKE256, domain-separated, 512-bit digests (Grover/BHT budgeted) |
+| Signatures | SLH-DSA (FIPS 205 / SPHINCS+), SHAKE parameter sets, stateless |
+| Addresses | `SHAKE256(scheme ‖ public key)`, 512-bit, `bqp1…` encoding |
+| Ledger | UTXO, segregated witnesses, non-malleable txids |
+| Proof-of-work | SeqMem-SHAKE: 8 MiB data-dependent scratchpad, 2^18 chained hashes per evaluation, to limit Grover miners |
+| Consensus | Most-cumulative-work fork choice, retargeting, undo-based reorgs |
+| P2P transport | FrodoKEM-976 ⊕ HQC-192 ephemeral KEM, SLH-DSA node identities, ChaCha20-Poly1305 records, header-first sync |
+| Commitments | Domain-separated Merkle trees (no CVE-2012-2459 duplication) |
+
+* **[docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)**: the two adversaries,
+  and which primitives fall or survive against each.
+* **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**: the design (consensus
+  signatures, PoW and its Grover cost model, P2P transport, BTC migration
+  by seed proof), v0.1 parameters, open decisions and research problems.
+
+## Quick start
+
+```bash
+cargo test
+```
+
+```bash
+cargo run --release -- params
+```
+
+```bash
+cargo run --release -- demo --scheme 256s
+```
+
+```bash
+cargo run --release -- keygen
+```
+
+```bash
+cargo run --release -- pow-bench
+```
+
+Run a small local network. Start a mining node first; it prints its `node id`:
+
+```bash
+cargo run --release -- node --listen 127.0.0.1:19444 --datadir ./node-a --mine-to <bqp1… address from keygen> --mine-every 5
+```
+
+With `--datadir`, the chain and node identity survive restarts, including
+a crash. Then, in another terminal, start a second node pinned to the first
+node's identity:
+
+```bash
+cargo run --release -- node --listen 127.0.0.1:19445 --connect <node id>@127.0.0.1:19444
+```
+
+Example `demo` output (SLH-DSA-SHAKE-256s, release build):
+
+```
+alice -> bob 12.3456789 BQP: 1 input(s), 30083 B, signed in 1.08s
+mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
+  block   6 7699abc4ca9d7512…  2 tx   30330 B  ...  validate 230.6µs (signature cache hit)
+```
+
+## Layout
+
+| Path | Contents |
+|---|---|
+| `src/hash.rs` | `Hash512`, tagged SHAKE256 |
+| `src/encoding.rs` | Canonical binary encoding (minimal varints, no trailing bytes) |
+| `src/crypto.rs` | `SigScheme`, `KeyPair`, `PublicKey`, `Address` (SLH-DSA) |
+| `src/tx.rs` | Transactions, txid/wtxid, sighash |
+| `src/block.rs` | Headers, target/work, Merkle roots and proofs |
+| `src/pow.rs` | SeqMem-SHAKE sequential-memory proof-of-work |
+| `src/params.rs` | Mainnet / regtest consensus parameters, subsidy, retarget |
+| `src/chain.rs` | Block index, full validation, UTXO set, reorgs, atomic commits |
+| `src/store.rs` | Storage: `MemStore`, and `DiskStore` (redb, ACID) for bodies, index, UTXOs and undo |
+| `src/mempool.rs` | Fee-rate-ordered transaction pool |
+| `src/miner.rs` | Block templates and nonce search |
+| `src/wallet.rs` | Deterministic single-seed wallet, coin selection, signing |
+| `src/net/kem.rs` | Hybrid FrodoKEM-976-SHAKE ⊕ HQC-192 KEM |
+| `src/net/handshake.rs` | Mutually authenticated, forward-secret handshake (SLH-DSA identities) |
+| `src/net/transport.rs` | ChaCha20-Poly1305 record layer |
+| `src/net/message.rs` | Wire protocol |
+| `src/net/node.rs` | Node: peers, header-first sync, relay, banning |
+| `tests/chain.rs` | Tests: payments, double-spends, forgeries, replay, reorgs, invalid branches, bad PoW, retargeting, sync helpers |
+| `tests/storage.rs` | Persistence: restart, reorg after restart, invalid status, failure injection, network binding |
+| `tests/p2p.rs` | Networking tests over localhost: sync, batched headers, tx/block relay, multi-hop, cross-node reorg, identity pinning, banning |
+
+## Status
+
+This is a working prototype, **not audited and not for real value**.
+What exists: consensus rules, validation, reorgs, wallet, mempool, miner,
+crash-safe persistent storage, and an encrypted, authenticated P2P network
+with header-first sync. What does not exist yet: peer discovery, a
+persisted mempool and an RPC/wallet interface.
+
+The P2P KEM crates (`frodo-kem-rs`, `hqc-kem` release candidate) are
+unaudited. `.cargo/config.toml` works around an LLVM miscompilation seen in
+release builds; see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §5.
+
+## Roadmap
+
+Details and status are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+1. Peer discovery and eclipse resistance: address gossip, bucketed peer
+   tables, anchor connections.
+2. A zero-knowledge FRI-STARK proof of seed possession for claiming BTC
+   snapshot balances without ECDSA.
+3. A block-wide STARK aggregating SLH-DSA signatures, for throughput.
+4. Hash-based multisig and timelock scripts.
+5. Re-tuning PoW parameters from concrete quantum resource estimates.
