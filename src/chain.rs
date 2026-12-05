@@ -18,7 +18,8 @@ use crate::hash::{Hash512, tagged_hash};
 use crate::params::Params;
 use crate::pow;
 use crate::store::{
-    Batch, ClosedStore, DiskStore, IndexEntry, MemStore, Status, Store, StoreError, Undo,
+    Batch, ClosedStore, DiskStore, FORMAT_VERSION, IndexEntry, META_CHAIN_ID, META_CONSENSUS,
+    META_FORMAT, MemStore, Status, Store, StoreError, Undo, UndoOp,
 };
 use crate::tx::{Amount, MAX_MONEY, OutPoint, Transaction, TxOut};
 use std::collections::{HashMap, HashSet};
@@ -124,6 +125,7 @@ pub struct Chain {
     dirty_entries: HashSet<Hash512>,
     dirty_utxos: HashSet<OutPoint>,
     active_dirty_from: Option<usize>,
+    pending_meta: Vec<(&'static str, Vec<u8>)>,
     /// Set on the first storage failure.
     failed: Option<String>,
     /// Verified (pk, msg, sig) digests, so reorgs and mempool->block
@@ -164,6 +166,7 @@ impl Chain {
             dirty_entries: HashSet::new(),
             dirty_utxos: HashSet::new(),
             active_dirty_from: None,
+            pending_meta: vec![],
             failed: None,
             sig_cache: HashSet::new(),
             last_error: None,
@@ -176,10 +179,24 @@ impl Chain {
                 chain.entries = snap.entries.into_iter().collect();
                 chain.active = snap.active;
                 chain.utxos = snap.utxos.into_iter().collect();
+                if snap.consensus != chain.params.consensus_digest() {
+                    return Err(StoreError(
+                        "database was created under different consensus parameters".into(),
+                    ));
+                }
                 chain.check_loaded(&ghash)?;
             }
             None => {
-                chain.store.init(&chain.chain_id)?;
+                // Network, format and consensus commitment are committed
+                // atomically with genesis (one transaction).
+                chain.pending_meta = vec![
+                    (META_CHAIN_ID, chain.chain_id.as_bytes().to_vec()),
+                    (META_FORMAT, FORMAT_VERSION.to_le_bytes().to_vec()),
+                    (
+                        META_CONSENSUS,
+                        chain.params.consensus_digest().as_bytes().to_vec(),
+                    ),
+                ];
                 let work = work_for_target(genesis.header.target);
                 chain.put_entry(
                     ghash,
@@ -299,6 +316,7 @@ impl Chain {
         let mut batch = Batch {
             blocks: self.pending_blocks.drain().collect(),
             undo: self.pending_undo.drain().collect(),
+            meta: std::mem::take(&mut self.pending_meta),
             ..Batch::default()
         };
         batch.entries = self
@@ -789,12 +807,15 @@ impl Chain {
         Ok(())
     }
 
+    /// Undo a block's UTXO changes, newest first.
     fn revert(&mut self, undo: Undo) {
-        for op in undo.created.iter().rev() {
-            self.utxo_remove(op);
-        }
-        for (op, entry) in undo.spent.into_iter().rev() {
-            self.utxo_insert(op, entry);
+        for op in undo.ops.into_iter().rev() {
+            match op {
+                UndoOp::Created(o) => {
+                    self.utxo_remove(&o);
+                }
+                UndoOp::Spent(o, entry) => self.utxo_insert(o, entry),
+            }
         }
     }
 
@@ -820,7 +841,7 @@ impl Chain {
             let txid = tx.txid();
             for i in &tx.inputs {
                 let spent = self.utxo_remove(&i.prev).expect("checked above");
-                undo.spent.push((i.prev, spent));
+                undo.ops.push(UndoOp::Spent(i.prev, spent));
             }
             self.add_outputs(tx, txid, height, undo);
         }
@@ -847,7 +868,7 @@ impl Chain {
                     coinbase: tx.is_coinbase(),
                 },
             );
-            undo.created.push(op);
+            undo.ops.push(UndoOp::Created(op));
         }
     }
 

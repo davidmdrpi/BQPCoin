@@ -160,6 +160,21 @@ addresses those directly. AI-driven cryptanalysis is a threat to
   header batches one header per core, banning the peer at the first
   failure, so an attacker wastes at most one batch of our time per IP
   address.
+* **Launch difficulty** (`MAINNET_LAUNCH_EVALS_PER_BLOCK_LOG2` in
+  `src/params.rs`). The genesis target expects 2^12 evaluations per block,
+  which is ten-minute blocks from about 1.2 CPU cores. `pow_limit` is 16×
+  easier, so a network smaller than assumed can still retarget down.
+  Earlier drafts used 2^32 evaluations for both, about 24 core-years per
+  block, with no way to get easier. The assumption is deliberately low
+  because the risks are asymmetric:
+  * Too low: the first retarget periods are fast. 1,000 cores would mine the
+    first 2,016 blocks in about 20 minutes.
+  * Too high: the chain stalls until the first retarget, which with a 4×
+    clamp per period can take years.
+
+  **[decision]** Set this to the intended launch hash rate before any real
+  launch. Another option is a per-block difficulty algorithm, which adapts
+  within hours instead of 2,016-block periods.
 * **Classical ASIC resistance is modest.** An 8 MiB scratchpad fits in large
   on-die SRAM. Making it RandomX-class (GiB of DRAM) would make verification
   impractical without a light-verification mode. **[open]**
@@ -312,9 +327,23 @@ does not commit. A restart recovers the last committed state, which a
 failure-injection test exercises. The node logs the failure as fatal and
 does not blame the peer that sent the block.
 
-**Tables.** `meta` (chain ID, format version), `blocks`, `index`, `active`
-(height → hash), `utxos` (outpoint → entry) and `undo`. The database file is
-locked to one opener at a time.
+**Tables.** `meta`, `blocks`, `index`, `active` (height → hash),
+`utxos` (outpoint → entry) and `undo`. The database file is locked to one
+opener at a time.
+
+* **`meta`** holds the chain ID, the format version (currently 2), and a
+  versioned digest of **every consensus parameter**
+  (`Params::consensus_digest`). Reopening refuses any database created
+  under different rules, even with the same network name and genesis.
+  P2P-only settings are excluded from the digest.
+* **The metadata is written in the same transaction as the genesis block.**
+  A crash during creation leaves either nothing or a complete database.
+
+**Undo records** are an ordered log of individual UTXO changes (`Created` /
+`Spent`) and are reverted newest-first. An output created and spent within
+the same block therefore nets out exactly. An earlier draft stored "spent"
+and "created" as two separate lists, and it resurrected such outputs when a
+block was disconnected or failed validation.
 
 **Node data directory** (`--datadir`):
 

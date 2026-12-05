@@ -269,6 +269,10 @@ struct SyncState {
     queue: VecDeque<Hash512>,
     in_flight: HashSet<Hash512>,
     more_headers: bool,
+    /// Last header of the most recent page this peer sent. The next
+    /// request continues from here, along the peer's branch, rather than
+    /// from our own tip, which a side-branch page leaves unchanged.
+    continue_from: Option<Hash512>,
 }
 
 enum Verdict {
@@ -310,8 +314,10 @@ impl PeerCtx {
             self.send(Message::GetBlocks(want));
         } else if self.sync.more_headers {
             self.sync.more_headers = false;
-            let m = self.shared.locator_message();
-            self.send(m);
+            let mut locator: Vec<Hash512> = self.sync.continue_from.into_iter().collect();
+            locator.extend(self.shared.lock().chain.locator());
+            locator.truncate(MAX_LOCATOR);
+            self.send(Message::GetHeaders { locator });
         }
     }
 
@@ -429,8 +435,21 @@ impl PeerCtx {
                 None => vec![],
             }
         };
-        if new.is_empty() {
+        let Some(last) = hs.last().map(|h| h.hash()) else {
+            // Empty page: the peer has nothing beyond our locator.
             self.sync.more_headers = false;
+            self.sync.continue_from = None;
+            self.pump();
+            return Verdict::Ok;
+        };
+        if new.is_empty() {
+            // Every header is already known, but the peer's branch may
+            // continue past this page (e.g. it was stored as a side branch).
+            // Ask from its last header, unless that is exactly where we
+            // asked from last time (no progress).
+            let progressed = self.sync.continue_from != Some(last);
+            self.sync.continue_from = Some(last);
+            self.sync.more_headers = progressed;
             self.pump();
             return Verdict::Ok;
         }
@@ -456,6 +475,7 @@ impl PeerCtx {
         sh.lock().chain.mark_pow_verified(hashes.iter().copied());
         log!(sh, "peer {}: {} new header(s)", self.info.id, hashes.len());
         self.sync.queue.extend(hashes);
+        self.sync.continue_from = Some(last);
         self.sync.more_headers = true;
         self.pump();
         Verdict::Ok

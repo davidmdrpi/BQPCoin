@@ -10,6 +10,7 @@ use std::net::TcpStream;
 use std::time::Duration;
 
 const WAIT: Duration = Duration::from_secs(60);
+const SHORT_WAIT: Duration = Duration::from_secs(10);
 
 fn identity(tag: &str) -> KeyPair {
     KeyPair::from_seed(SigScheme::SlhDsaShake128f, tag.as_bytes())
@@ -243,4 +244,24 @@ fn node_restarts_with_its_chain_and_identity() {
     assert!(same_tip(&b, a.tip()));
     drop(a);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The heavier fork is longer than one header page. The first page only
+/// lands as a side branch; sync must continue from the last header the
+/// peer sent, not restart from our own (unchanged) tip.
+#[test]
+fn heavier_fork_spanning_several_header_pages_is_found() {
+    // (ours, theirs): one page of side branch, then two consecutive pages.
+    for (i, (ours, theirs)) in [(4, 5), (7, 9)].into_iter().enumerate() {
+        let a = node(&format!("a-pages-{i}"));
+        let b = node_with(&format!("b-pages-{i}"), |c| c.headers_batch = 3);
+        mine(&a, ours, identity("ra").address());
+        mine(&b, theirs, identity("rb").address());
+        let b_tip = b.tip();
+        connect(&a, &b);
+        assert!(
+            a.wait_until(SHORT_WAIT, |s| s.chain.tip() == b_tip.1),
+            "a ({ours} blocks) must reorganise onto b's {theirs}-block branch"
+        );
+    }
 }

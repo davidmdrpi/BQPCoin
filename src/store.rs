@@ -28,7 +28,7 @@ use std::fmt;
 use std::path::Path;
 
 /// On-disk format version. Bump on any incompatible change.
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreError(pub String);
@@ -82,11 +82,22 @@ pub struct IndexEntry {
     pub status: Status,
 }
 
-/// Data needed to disconnect a block from the UTXO set.
+/// One change a block made to the UTXO set.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UndoOp {
+    /// An output was added.
+    Created(OutPoint),
+    /// An output was removed; this was its value.
+    Spent(OutPoint, UtxoEntry),
+}
+
+/// Data needed to disconnect a block from the UTXO set: every change in
+/// the order it was made. Reverting walks the log backwards, so an output
+/// that is created and then spent within the same block nets out to
+/// nothing (and is not resurrected).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Undo {
-    pub spent: Vec<(OutPoint, UtxoEntry)>,
-    pub created: Vec<OutPoint>,
+    pub ops: Vec<UndoOp>,
 }
 
 /// Final values of everything that changed since the last commit.
@@ -100,6 +111,10 @@ pub struct Batch {
     /// The active chain from this height upwards is replaced by `active_tail`.
     pub active_from: Option<u32>,
     pub active_tail: Vec<Hash512>,
+    /// Metadata to set. A new database's network, format and consensus
+    /// commitment travel in the same commit as its genesis block, so a
+    /// crash during creation leaves either nothing or a complete database.
+    pub meta: Vec<(&'static str, Vec<u8>)>,
 }
 
 impl Batch {
@@ -109,6 +124,7 @@ impl Batch {
             && self.utxos.is_empty()
             && self.undo.is_empty()
             && self.active_from.is_none()
+            && self.meta.is_empty()
     }
 }
 
@@ -117,13 +133,16 @@ pub struct Snapshot {
     pub entries: Vec<(Hash512, IndexEntry)>,
     pub active: Vec<Hash512>,
     pub utxos: Vec<(OutPoint, UtxoEntry)>,
+    /// Digest of the consensus parameters the database was created under.
+    pub consensus: Hash512,
 }
 
+/// Metadata keys.
+pub const META_CHAIN_ID: &str = "chain_id";
+pub const META_FORMAT: &str = "format";
+pub const META_CONSENSUS: &str = "consensus";
+
 pub trait Store: Send {
-    /// Prepare an empty store for this network.
-    fn init(&mut self, _chain_id: &Hash512) -> Result<(), StoreError> {
-        Ok(())
-    }
     /// The persisted state, or `None` for an empty store.
     fn load(&mut self, chain_id: &Hash512) -> Result<Option<Snapshot>, StoreError>;
     fn block(&self, hash: &Hash512) -> Result<Option<Block>, StoreError>;
@@ -213,33 +232,36 @@ fn decode_entry(b: &[u8]) -> Result<IndexEntry, StoreError> {
 
 fn encode_undo(u: &Undo) -> Vec<u8> {
     let mut w = Writer::new();
-    w.varint(u.spent.len() as u64);
-    for (op, e) in &u.spent {
-        w.raw(&encode_outpoint(op));
-        put_utxo(&mut w, e);
-    }
-    w.varint(u.created.len() as u64);
-    for op in &u.created {
-        w.raw(&encode_outpoint(op));
+    w.varint(u.ops.len() as u64);
+    for op in &u.ops {
+        match op {
+            UndoOp::Created(o) => {
+                w.u8(0).raw(&encode_outpoint(o));
+            }
+            UndoOp::Spent(o, e) => {
+                w.u8(1).raw(&encode_outpoint(o));
+                put_utxo(&mut w, e);
+            }
+        }
     }
     w.finish()
 }
 
 fn decode_undo(b: &[u8]) -> Result<Undo, StoreError> {
     let mut r = Reader::new(b);
-    let n = r.count(68 + 77)?;
-    let mut spent = Vec::with_capacity(n);
+    let n = r.count(1 + 68)?;
+    let mut ops = Vec::with_capacity(n);
     for _ in 0..n {
-        let op = decode_outpoint(r.take(68)?)?;
-        spent.push((op, get_utxo(&mut r)?));
-    }
-    let n = r.count(68)?;
-    let mut created = Vec::with_capacity(n);
-    for _ in 0..n {
-        created.push(decode_outpoint(r.take(68)?)?);
+        let tag = r.u8()?;
+        let o = decode_outpoint(r.take(68)?)?;
+        ops.push(match tag {
+            0 => UndoOp::Created(o),
+            1 => UndoOp::Spent(o, get_utxo(&mut r)?),
+            _ => return Err(StoreError("bad undo op".into())),
+        });
     }
     r.finish()?;
-    Ok(Undo { spent, created })
+    Ok(Undo { ops })
 }
 
 fn hash_key(b: &[u8]) -> Result<Hash512, StoreError> {
@@ -338,21 +360,17 @@ impl DiskStore {
 }
 
 impl Store for DiskStore {
-    fn init(&mut self, chain_id: &Hash512) -> Result<(), StoreError> {
-        self.init_meta(chain_id)
-    }
-
     fn load(&mut self, chain_id: &Hash512) -> Result<Option<Snapshot>, StoreError> {
         let tx = self.db.begin_read().map_err(se)?;
         let meta = tx.open_table(META).map_err(se)?;
-        let Some(stored_id) = meta.get("chain_id").map_err(se)? else {
+        let Some(stored_id) = meta.get(META_CHAIN_ID).map_err(se)? else {
             return Ok(None);
         };
         if stored_id.value() != chain_id.as_bytes() {
             return Err(StoreError("database belongs to a different network".into()));
         }
         let version = meta
-            .get("format")
+            .get(META_FORMAT)
             .map_err(se)?
             .map(|v| u32::from_le_bytes(v.value().try_into().unwrap_or([0; 4])));
         if version != Some(FORMAT_VERSION) {
@@ -360,6 +378,11 @@ impl Store for DiskStore {
                 "unsupported database format {version:?} (expected {FORMAT_VERSION})"
             )));
         }
+
+        let consensus = match meta.get(META_CONSENSUS).map_err(se)? {
+            Some(v) => hash_key(v.value())?,
+            None => return Err(StoreError("missing consensus-parameter commitment".into())),
+        };
 
         let mut entries = vec![];
         for row in tx.open_table(INDEX).map_err(se)?.iter().map_err(se)? {
@@ -389,6 +412,7 @@ impl Store for DiskStore {
             entries,
             active,
             utxos,
+            consensus,
         }))
     }
 
@@ -416,6 +440,10 @@ impl Store for DiskStore {
         }
         let tx = self.db.begin_write().map_err(se)?;
         {
+            let mut t = tx.open_table(META).map_err(se)?;
+            for (k, v) in &batch.meta {
+                t.insert(*k, &v[..]).map_err(se)?;
+            }
             let mut t = tx.open_table(BLOCKS).map_err(se)?;
             for (h, b) in &batch.blocks {
                 t.insert(&h.as_bytes()[..], &b.to_bytes()[..]).map_err(se)?;
@@ -462,20 +490,6 @@ impl Store for DiskStore {
     }
 }
 
-impl DiskStore {
-    /// Stamp a fresh database with its network and format version.
-    fn init_meta(&mut self, chain_id: &Hash512) -> Result<(), StoreError> {
-        let tx = self.db.begin_write().map_err(se)?;
-        {
-            let mut t = tx.open_table(META).map_err(se)?;
-            t.insert("chain_id", &chain_id.as_bytes()[..]).map_err(se)?;
-            t.insert("format", &FORMAT_VERSION.to_le_bytes()[..])
-                .map_err(se)?;
-        }
-        tx.commit().map_err(se)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -497,8 +511,11 @@ mod tests {
         assert_eq!(decode_outpoint(&encode_outpoint(&op)).unwrap(), op);
         assert_eq!(decode_utxo(&encode_utxo(&u)).unwrap(), u);
         let undo = Undo {
-            spent: vec![(op, u.clone())],
-            created: vec![op, op],
+            ops: vec![
+                UndoOp::Created(op),
+                UndoOp::Spent(op, u.clone()),
+                UndoOp::Created(op),
+            ],
         };
         assert_eq!(decode_undo(&encode_undo(&undo)).unwrap(), undo);
         let g = crate::chain::genesis_block(&crate::params::Params::regtest());

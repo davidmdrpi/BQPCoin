@@ -426,3 +426,114 @@ fn locator_fork_and_header_prechecks() {
     orphan[0].prev = Hash512([1; 64]);
     assert_eq!(chain.precheck_headers(&orphan), Err(ChainError::Orphan));
 }
+
+/// Wallet `tag`'s first key (wallets derive key i from seed ‖ i).
+fn first_key(tag: u8) -> KeyPair {
+    let mut s = [tag; 64].to_vec();
+    s.extend_from_slice(&0u64.to_le_bytes());
+    KeyPair::from_seed(SigScheme::SlhDsaShake128f, &s)
+}
+
+/// tx1: alice → bob; tx2: bob spends tx1's first output (in the same block) → carol.
+fn chained_pair(chain: &Chain, alice: &Wallet) -> (Transaction, Transaction) {
+    let bob_key = first_key(2);
+    let tx1 = alice.pay(chain, bob_key.address(), 10 * COIN, 0).unwrap();
+    let spent = tx1.outputs[0].clone();
+    let mut tx2 = Transaction {
+        version: 1,
+        inputs: vec![TxIn {
+            prev: OutPoint {
+                txid: tx1.txid(),
+                index: 0,
+            },
+            witness: Witness {
+                public_key: bob_key.public_key().clone(),
+                signature: vec![],
+            },
+        }],
+        outputs: vec![TxOut {
+            value: 10 * COIN,
+            address: wallet(3).primary_address(),
+        }],
+        lock_time: 0,
+    };
+    tx2.inputs[0].witness.signature =
+        bob_key.sign(tx2.sighash(chain.chain_id(), 0, &spent).as_bytes());
+    (tx1, tx2)
+}
+
+#[test]
+fn failed_block_with_intra_block_spend_restores_utxo_set_exactly() {
+    let (mut chain, alice, _) = funded();
+    let before = chain.utxo_digest();
+    let (tx1, tx2) = chained_pair(&chain, &alice);
+    let mid = OutPoint {
+        txid: tx1.txid(),
+        index: 0,
+    };
+
+    // Valid except for an overpaying coinbase, which is only detected after
+    // both transactions have been applied, so the rollback must undo them.
+    let mut b = block_on(
+        &chain,
+        chain.tip(),
+        vec![tx1.clone(), tx2.clone()],
+        alice.primary_address(),
+        0,
+    );
+    b.txs[0].outputs[0].value += 1;
+    b.header.merkle_root = b.compute_merkle_root();
+    pow_mine(&chain, &mut b);
+    assert!(matches!(
+        chain.submit_block(b, None),
+        Err(ChainError::CoinbaseOverpays { .. })
+    ));
+    assert_eq!(chain.utxo_digest(), before);
+    assert!(
+        chain.utxo(&mid).is_none(),
+        "intermediate output must not be resurrected"
+    );
+
+    // The same transactions in a valid block connect fine.
+    extend(&mut chain, vec![tx1, tx2], alice.primary_address());
+    assert!(chain.utxo(&mid).is_none(), "spent within the block");
+}
+
+#[test]
+fn reorg_away_from_intra_block_spend_matches_fresh_chain() {
+    let (mut chain, alice, bob) = funded();
+    let fork = chain.tip();
+    let (tx1, tx2) = chained_pair(&chain, &alice);
+    let mid = OutPoint {
+        txid: tx1.txid(),
+        index: 0,
+    };
+    extend(&mut chain, vec![tx1, tx2], alice.primary_address());
+
+    let c1 = block_on(&chain, fork, vec![], bob.primary_address(), 1);
+    chain.submit_block(c1.clone(), None).unwrap();
+    let c2 = block_on(&chain, c1.hash(), vec![], bob.primary_address(), 1);
+    assert!(matches!(
+        chain.submit_block(c2.clone(), None),
+        Ok(Accepted::NewTip { reorg_depth: 1, .. })
+    ));
+    assert!(
+        chain.utxo(&mid).is_none(),
+        "intermediate output must not be resurrected"
+    );
+
+    // A chain that only ever saw the winning branch has the same ledger.
+    let mut fresh = Chain::new(Params::regtest());
+    for h in 1..=3 {
+        fresh
+            .submit_block(chain.block_at(h).unwrap(), None)
+            .unwrap();
+    }
+    fresh.submit_block(c1, None).unwrap();
+    fresh.submit_block(c2, None).unwrap();
+    assert_eq!(chain.utxo_digest(), fresh.utxo_digest());
+}
+
+fn pow_mine(chain: &Chain, b: &mut Block) {
+    bqpcoin::miner::mine(b, &chain.params().pow, 1 << 20).unwrap();
+}

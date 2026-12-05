@@ -237,9 +237,6 @@ struct Flaky {
 }
 
 impl bqpcoin::store::Store for Flaky {
-    fn init(&mut self, id: &Hash512) -> Result<(), bqpcoin::store::StoreError> {
-        self.inner.init(id)
-    }
     fn load(
         &mut self,
         id: &Hash512,
@@ -295,4 +292,102 @@ fn storage_failure_stops_the_chain_and_restart_recovers_last_commit() {
     };
     let c = open(&db);
     assert_eq!(state(&c), committed);
+}
+
+#[test]
+fn interrupted_creation_leaves_no_partial_database() {
+    use bqpcoin::store::{DiskStore, Store};
+    let db = TempDb::new("create");
+    // The very first commit (metadata + genesis) fails.
+    let store: Box<dyn Store> = Box::new(Flaky {
+        inner: DiskStore::open(&db.0).unwrap(),
+        ok_commits: 0,
+    });
+    assert!(Chain::with_store(Params::regtest(), store).is_err());
+    // Nothing was half-written, so the database simply initialises.
+    let c = open(&db);
+    assert_eq!(c.height(), 0);
+    assert_eq!(
+        c.tip(),
+        bqpcoin::chain::genesis_block(&Params::regtest()).hash()
+    );
+}
+
+#[test]
+fn changed_consensus_parameters_are_refused() {
+    let db = TempDb::new("consensus");
+    {
+        let mut c = open(&db);
+        extend(&mut c, vec![], wallet(1).primary_address());
+    }
+    // Same network name and genesis, one different rule.
+    let mut changed = Params::regtest();
+    changed.coinbase_maturity += 1;
+    let err = Chain::open(changed, &db.0).err().expect("must refuse");
+    assert!(err.0.contains("consensus parameters"), "{err}");
+    // P2P-only settings are not consensus rules.
+    let mut p2p_only = Params::regtest();
+    p2p_only.default_port += 1;
+    assert!(Chain::open(p2p_only, &db.0).is_ok());
+}
+
+#[test]
+fn intra_block_spend_reorg_digest_survives_reopen() {
+    let db = TempDb::new("intra");
+    let alice = wallet(1);
+    let (digest, c1, c2) = {
+        let mut c = open(&db);
+        for _ in 0..3 {
+            extend(&mut c, vec![], alice.primary_address());
+        }
+        let fork = c.tip();
+        // tx1: alice → bob; tx2 spends tx1's output inside the same block.
+        let mut seed = [2u8; 64].to_vec();
+        seed.extend_from_slice(&0u64.to_le_bytes());
+        let bob = KeyPair::from_seed(SigScheme::SlhDsaShake128f, &seed);
+        let tx1 = alice.pay(&c, bob.address(), 10 * COIN, 0).unwrap();
+        let mut tx2 = Transaction {
+            version: 1,
+            inputs: vec![TxIn {
+                prev: OutPoint {
+                    txid: tx1.txid(),
+                    index: 0,
+                },
+                witness: Witness {
+                    public_key: bob.public_key().clone(),
+                    signature: vec![],
+                },
+            }],
+            outputs: vec![TxOut {
+                value: 10 * COIN,
+                address: wallet(3).primary_address(),
+            }],
+            lock_time: 0,
+        };
+        tx2.inputs[0].witness.signature =
+            bob.sign(tx2.sighash(c.chain_id(), 0, &tx1.outputs[0]).as_bytes());
+        extend(&mut c, vec![tx1, tx2], alice.primary_address());
+        drop(c);
+
+        // Reorg away after a restart, so undo is read back from disk.
+        let mut c = open(&db);
+        let c1 = block_on(&c, fork, vec![], wallet(4).primary_address(), 1);
+        c.submit_block(c1.clone(), None).unwrap();
+        let c2 = block_on(&c, c1.hash(), vec![], wallet(4).primary_address(), 1);
+        assert!(matches!(
+            c.submit_block(c2.clone(), None),
+            Ok(Accepted::NewTip { .. })
+        ));
+        (c.utxo_digest(), c1, c2)
+    };
+    let c = open(&db);
+    assert_eq!(c.utxo_digest(), digest);
+
+    let mut fresh = Chain::new(Params::regtest());
+    for h in 1..=3 {
+        fresh.submit_block(c.block_at(h).unwrap(), None).unwrap();
+    }
+    fresh.submit_block(c1, None).unwrap();
+    fresh.submit_block(c2, None).unwrap();
+    assert_eq!(fresh.utxo_digest(), digest);
 }

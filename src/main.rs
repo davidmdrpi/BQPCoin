@@ -103,6 +103,11 @@ fn params() {
             p.pow.sequential_hashes()
         );
         println!(
+            "  launch difficulty: ~{} PoW evaluations per block (floor ~{})",
+            bqpcoin::block::work_for_target(p.genesis_target),
+            bqpcoin::block::work_for_target(p.pow_limit)
+        );
+        println!(
             "  subsidy:           {} BQP, halving every {}",
             p.initial_subsidy / COIN,
             p.halving_interval
