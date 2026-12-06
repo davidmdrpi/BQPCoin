@@ -11,9 +11,11 @@
 //! hardened derivation) build the claim statement out of these pieces.
 //! Nothing here is consensus yet.
 
+pub mod claim;
 pub mod config;
 pub mod hash160;
 pub mod ripemd160;
+pub mod secp256k1;
 pub mod sha256;
 mod util;
 
