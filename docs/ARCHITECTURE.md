@@ -652,7 +652,9 @@ proof depends on whether the public key has been *exposed*.
 
 | Snapshot output | Public key on chain? | What adversary A knows | Sufficient claim proof |
 |---|---|---|---|
-| Unspent, never-reused P2PKH / P2WPKH / P2SH-P2WPKH | No (only HASH160) | Nothing usable | Knowledge of *k* with HASH160(k·G) = address |
+| Unspent, never-reused P2PKH with a **compressed** key, and native P2WPKH | No (only HASH160 of the 33-byte compressed key) | Nothing usable | Knowledge of *k* with HASH160(compress(k·G)) = the output's hash. **The next milestone** |
+| Unspent, never-reused P2SH-P2WPKH | No (only HASH160 of the redeem script `0x0014 ‖ HASH160(compressed key)`) | Nothing usable | As above, plus a second HASH160 in the same proof: of the 22-byte redeem script built from the inner hash, which must equal the output's script hash |
+| Unspent, never-reused P2PKH with an **uncompressed** key | No (only HASH160 of the 65-byte key `0x04 ‖ x ‖ y`) | Nothing usable | Knowledge of *k* with HASH160(uncompressed(k·G)) = the output's hash: SHA-256 over two blocks (65 bytes don't fit one) |
 | P2PK, reused addresses, P2TR | Yes (**every P2TR output exposes its tweaked key**) | *k* | Knowledge of a seed or chain code *above a hardened derivation step* |
 | Exposed, non-HD (raw random keys, early wallets) | Yes | *k*, which is everything | **None exists**: indistinguishable from the thief (your open problem 1) |
 
@@ -776,13 +778,74 @@ the 33-byte compressed public key inside HASH160.
   * that tampered, extended or non-canonical proof bytes, and a wrong
     proof height, are rejected.
 
-**Next gadgets,** in order:
-1. RIPEMD-160, giving HASH160 of a known public key.
-2. secp256k1 scalar multiplication (non-native 256-bit arithmetic): the
-   unexposed-output claim.
-3. Consensus: a snapshot commitment, claim transactions and a set of
+**The RIPEMD-160 gadget** (`src/stark/ripemd160.rs`) computes one block's
+compression in 292 columns:
+* the message block as 16 little-endian words, constant across rows;
+* for each of the two lines, `b c d` as bits (the boolean functions read
+  them), `a e` as words, the pre-rotation sum `v` as bits, and the
+  carries;
+* the carries of the final three-term combination.
+
+One row is one step of both lines. Each step's message word, constant,
+boolean function and rotation (5 to 15) is a public schedule. It is
+supplied by periodic one-hot selectors, so every row runs one constraint
+polynomial: degree 3 for the boolean functions, one more for a selector.
+The step's output `T` is the next row's `b`, so it needs no columns of
+its own. The gadget leaves the message to its caller. A test-only harness,
+with block and digest public, checks it on its own.
+
+**HASH160** (`src/stark/hash160.rs`) proves **knowledge of a 33-byte
+HASH160 preimage**: "I know 33 bytes whose HASH160 is `h`".
+* The AIR fixes the length and checks both hashes. It does **not** check
+  that the input is a valid compressed secp256k1 key: neither the prefix
+  byte nor that the x-coordinate is on the curve. A test proves the
+  relation for an off-curve x-coordinate and for a 0x05 prefix.
+* It is the hash half of the claim for compressed-key P2PKH and native
+  P2WPKH outputs. Key validity comes from the next gadget, which derives
+  the compressed encoding from the private scalar inside the same proof.
+* One 128-row trace holds three column groups side by side, 870 columns in
+  all: the SHA-256 gadget (its padding fixed for 33 bytes), the RIPEMD-160
+  gadget, and 256 link bits.
+* The link bits decompose RIPEMD-160's message words 0–7 on every row.
+  Their byte-swapped words are what SHA-256's row-64 feed-forward must
+  equal: SHA-256 output is big-endian, and RIPEMD-160 reads little-endian.
+* Words 8–15 are the fixed padding of a 32-byte message.
+* The public values are the HASH160's five little-endian words.
+
+Tests:
+* the reference implementations against `sha2` and `ripemd`;
+* honest traces satisfy every constraint;
+* tampering with either gadget, its padding or the link breaks a
+  constraint;
+* a trace whose RIPEMD-160 half is fully consistent, but for an input other
+  than the preimage's SHA-256, fails **only** at the row-64 digest check: the
+  link alone binds the two hashes;
+* proofs bind hash, context, profile, statement and height.
+
+| HASH160 proof (release build) | `conjectured-128` (default) | `proven-128` |
+|---|---|---|
+| Plonky3 estimator: conjectured / proven | 128 / 73 bits | 128 / 128 bits |
+| Proof size | ~370 KB | ~526 KB |
+| Prove / verify | ~270 ms / ~7 ms | ~730 ms / ~7 ms |
+
+Proof size grows with trace width. The 256 link bits are almost a third of it,
+although they are only read on row 64: a uni-STARK commits every column on
+every row. Splitting gadgets into separate tables, joined by a lookup or
+permutation argument, is the way to shrink that. It becomes worth doing
+with the much wider secp256k1 gadget.
+
+**Next,** in order:
+1. secp256k1 scalar multiplication (non-native 256-bit arithmetic): the
+   compressed public key from the private key, inside the proof. Together
+   with HASH160, this completes the claim for **compressed-key P2PKH and
+   native P2WPKH** outputs.
+2. **P2SH-P2WPKH:** a second HASH160 instance over the 22-byte redeem
+   script `0x0014 ‖ HASH160(key)` (one block), bound to the inner hash.
+3. **Uncompressed-key P2PKH:** SHA-256 over two blocks for the 65-byte key,
+   and the uncompressed encoding from the same scalar multiplication.
+4. Consensus: a snapshot commitment, claim transactions and a set of
    claimed outputs.
-4. HMAC-SHA512 for hardened BIP-32 steps: the exposed-HD claim.
+5. HMAC-SHA512 for hardened BIP-32 steps: the exposed-HD claim.
 
 [2025/2010]: https://eprint.iacr.org/2025/2010
 [Don–Fehr–Majenz, arXiv:2003.05207]: https://arxiv.org/abs/2003.05207
@@ -794,7 +857,7 @@ the 33-byte compressed public key inside HASH160.
 | L1 signatures | SLH-DSA-SHAKE-256s / 192s (128s pending decision) | 64 / 48 B pk | 29,792 / 16,224 B | Hash only | built |
 | Hashes and commitments | SHAKE256-512, domain-separated | — | 64 B | Hash only | built |
 | PoW | SeqMem-SHAKE, M = R = 2^17 | 8 MiB scratchpad | 64 B digest | Hash only | built |
-| BTC claims | ZK FRI-STARK (Plonky3, hiding FRI), Keccak-f / SHAKE256 | BIP-39 seed or *k* | ~200 KB for the SHA-256 gadget alone; full circuit to be measured | Hash only | proof system built; claim circuit in progress |
+| BTC claims | ZK FRI-STARK (Plonky3, hiding FRI), Keccak-f / SHAKE256 | BIP-39 seed or *k* | ~370 KB for HASH160 alone; full circuit to be measured | Hash only | proof system, SHA-256, RIPEMD-160 and HASH160 built; secp256k1 next |
 | P2P ephemeral KEM | FrodoKEM-976-SHAKE ⊕ HQC-192 | 20.1 KB | 24.8 KB | Plain LWE ∨ QC syndrome decoding | built |
 | P2P identity | SLH-DSA-SHAKE-192s | 48 B | 16,224 B per handshake | Hash only | built |
 | P2P records | ChaCha20-Poly1305 | 2 × 32 B keys | +16 B per record | Symmetric | built |

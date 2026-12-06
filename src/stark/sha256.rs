@@ -47,15 +47,14 @@ use p3_air::{Air, AirBuilder, BaseAir, WindowAccess};
 use p3_field::{Dup, PrimeCharacteristicRing};
 use p3_matrix::dense::RowMajorMatrix;
 
-use p3_uni_stark::StarkGenericConfig;
-
-use super::config::{ClaimConfig, DEFAULT_PROFILE, FriProfile, Val, config_with};
-use super::{StarkError, StarkProof};
+// Re-exported so existing `sha256::` import paths keep working.
+use super::config::{DEFAULT_PROFILE, FriProfile, Val};
+use super::util::{put_bits, word};
+use super::{StarkError, StarkProof, prove_air, verify_air};
+pub use super::{TRACE_HEIGHT, expected_degree_bits};
 
 /// The longest message that fits one block with its padding.
 pub const MAX_MSG_LEN: usize = 55;
-/// Rows in the trace.
-pub const TRACE_HEIGHT: usize = 128;
 const ROWS_USED: usize = 64;
 
 /// Column offsets of the trace.
@@ -205,38 +204,39 @@ fn trace_values(msg: &[u8]) -> Vec<RowValues> {
     rows
 }
 
-/// The trace proving knowledge of `msg`.
-pub fn generate_trace(msg: &[u8]) -> RowMajorMatrix<Val> {
-    let rows = trace_values(msg);
-    let mut v = Val::zero_vec(TRACE_HEIGHT * WIDTH);
-    let bits = |row: &mut [Val], at: usize, x: u64, n: usize| {
-        for i in 0..n {
-            row[at + i] = Val::from_u64((x >> i) & 1);
-        }
-    };
-    for (t, r) in rows.iter().enumerate() {
-        let row = &mut v[t * WIDTH..(t + 1) * WIDTH];
+/// Write the gadget's trace for `msg` into columns `offset..offset +
+/// WIDTH` of a row-major matrix of `stride` columns and [`TRACE_HEIGHT`]
+/// rows.
+pub(crate) fn fill(values: &mut [Val], stride: usize, offset: usize, msg: &[u8]) {
+    for (t, r) in trace_values(msg).iter().enumerate() {
+        let row = &mut values[t * stride + offset..t * stride + offset + WIDTH];
         let [a, b, c, d, e, f, g, h] = r.state;
         for (col, x) in [(A, a), (B, b), (C, c), (E, e), (F, f), (G, g)] {
-            bits(row, col, x as u64, 32);
+            put_bits(row, col, x as u64, 32);
         }
         row[D] = Val::from_u32(d);
         row[H] = Val::from_u32(h);
         for (j, &x) in r.window.iter().enumerate() {
             row[W + j] = Val::from_u32(x);
         }
-        bits(row, X0, r.window[0] as u64, 32);
-        bits(row, X1, r.window[1] as u64, 32);
-        bits(row, X14, r.window[14] as u64, 32);
-        bits(row, CA, r.ca, 3);
-        bits(row, CE, r.ce, 3);
-        bits(row, CW, r.cw, 2);
+        put_bits(row, X0, r.window[0] as u64, 32);
+        put_bits(row, X1, r.window[1] as u64, 32);
+        put_bits(row, X14, r.window[14] as u64, 32);
+        put_bits(row, CA, r.ca, 3);
+        put_bits(row, CE, r.ce, 3);
+        put_bits(row, CW, r.cw, 2);
         if t == ROWS_USED {
             for i in 0..8 {
                 row[OC + i] = Val::from_u64((IV[i] as u64 + r.state[i] as u64) >> 32);
             }
         }
     }
+}
+
+/// The trace proving knowledge of `msg`.
+pub fn generate_trace(msg: &[u8]) -> RowMajorMatrix<Val> {
+    let mut v = Val::zero_vec(TRACE_HEIGHT * WIDTH);
+    fill(&mut v, WIDTH, 0, msg);
     RowMajorMatrix::new(v, WIDTH)
 }
 
@@ -244,7 +244,41 @@ pub fn generate_trace(msg: &[u8]) -> RowMajorMatrix<Val> {
 // The AIR
 // ---------------------------------------------------------------------------
 
-/// SHA-256 of one block, for a message of `msg_len` bytes.
+/// Periodic columns the gadget reads.
+pub(crate) const NUM_PERIODIC: usize = 2 + 64;
+
+/// The gadget's periodic columns for a message of `msg_len` bytes: the
+/// round constant, the row-64 selector, and the padding as a mask and a
+/// value for each bit of `x0`. Word `j` of the block is `W[j]`, at the
+/// front of the window on row `j`; byte `k` is byte `k mod 4` (big-endian)
+/// of word `k/4`. Every byte from `msg_len` on is padding.
+pub(crate) fn periodic<Fld: PrimeCharacteristicRing>(msg_len: usize) -> Vec<Vec<Fld>> {
+    let k = (0..TRACE_HEIGHT)
+        .map(|t| Fld::from_u32(K.get(t).copied().unwrap_or(0)))
+        .collect();
+    let last = (0..TRACE_HEIGHT)
+        .map(|t| Fld::from_bool(t == ROWS_USED))
+        .collect();
+    let mut block = [0u8; 64];
+    block[msg_len] = 0x80;
+    block[56..].copy_from_slice(&((msg_len as u64) * 8).to_be_bytes());
+    let mut mask = vec![vec![Fld::ZERO; TRACE_HEIGHT]; 32];
+    let mut value = vec![vec![Fld::ZERO; TRACE_HEIGHT]; 32];
+    for (k, &byte) in block.iter().enumerate().skip(msg_len) {
+        let (row, shift) = (k / 4, 8 * (3 - k % 4));
+        for i in 0..8 {
+            mask[shift + i][row] = Fld::ONE;
+            value[shift + i][row] = Fld::from_u8((byte >> i) & 1);
+        }
+    }
+    let mut columns = vec![k, last];
+    columns.extend(mask);
+    columns.extend(value);
+    columns
+}
+
+/// SHA-256 of one block, for a message of `msg_len` bytes, with the digest
+/// as the public values.
 #[derive(Clone, Debug)]
 pub struct Sha256Air {
     msg_len: usize,
@@ -254,27 +288,6 @@ impl Sha256Air {
     pub fn new(msg_len: usize) -> Self {
         assert!(msg_len <= MAX_MSG_LEN, "message too long for one block");
         Sha256Air { msg_len }
-    }
-
-    /// The padding as periodic columns over `x0`: for each bit `i`, a mask
-    /// (1 where the bit is fixed) and the value it is fixed to. Word `j` of
-    /// the block is `W[j]`, at the front of the window on row `j`; byte `k`
-    /// is byte `k mod 4` (big-endian) of word `k/4`. Every byte from
-    /// `msg_len` on is padding.
-    fn padding_columns<Fld: PrimeCharacteristicRing>(&self) -> Vec<Vec<Fld>> {
-        let mut block = [0u8; 64];
-        block[self.msg_len] = 0x80;
-        block[56..].copy_from_slice(&((self.msg_len as u64) * 8).to_be_bytes());
-        let mut mask = vec![vec![Fld::ZERO; TRACE_HEIGHT]; 32];
-        let mut value = vec![vec![Fld::ZERO; TRACE_HEIGHT]; 32];
-        for (k, &byte) in block.iter().enumerate().skip(self.msg_len) {
-            let (row, shift) = (k / 4, 8 * (3 - k % 4));
-            for i in 0..8 {
-                mask[shift + i][row] = Fld::ONE;
-                value[shift + i][row] = Fld::from_u8((byte >> i) & 1);
-            }
-        }
-        mask.into_iter().chain(value).collect()
     }
 }
 
@@ -288,30 +301,15 @@ impl<Fld: PrimeCharacteristicRing + Sync> BaseAir<Fld> for Sha256Air {
     }
 
     fn num_periodic_columns(&self) -> usize {
-        2 + 64
+        NUM_PERIODIC
     }
 
     fn periodic_columns(&self) -> Cow<'_, [Vec<Fld>]>
     where
         Fld: Clone,
     {
-        let k = (0..TRACE_HEIGHT)
-            .map(|t| Fld::from_u32(K.get(t).copied().unwrap_or(0)))
-            .collect();
-        let last = (0..TRACE_HEIGHT)
-            .map(|t| Fld::from_bool(t == ROWS_USED))
-            .collect();
-        let mut columns = vec![k, last];
-        columns.extend(self.padding_columns());
-        Cow::Owned(columns)
+        Cow::Owned(periodic(self.msg_len))
     }
-}
-
-/// `Σ bits[i]·2^i`.
-fn word<E: PrimeCharacteristicRing>(bits: &[E]) -> E {
-    bits.iter()
-        .enumerate()
-        .fold(E::ZERO, |acc, (i, b)| acc + b.dup() * E::from_u64(1 << i))
 }
 
 /// Bit `i` of `x` rotated right by `n`.
@@ -346,8 +344,24 @@ impl<AB: AirBuilder> Air<AB> for Sha256Air {
             .iter()
             .map(|&x| x.into())
             .collect();
-        let (k, is_last_round) = (periodic[0].dup(), periodic[1].dup());
         let digest: Vec<AB::Expr> = builder.public_values().iter().map(|&x| x.into()).collect();
+        eval(builder, &cur, &nxt, &periodic, &digest);
+    }
+}
+
+/// The gadget's constraints, on its own columns (`cur` and `nxt`, each
+/// [`WIDTH`] wide) and periodic columns. `digest` is the eight big-endian
+/// words the feed-forward on row 64 must equal: public values for the
+/// preimage statement, or another gadget's columns when composed.
+pub(crate) fn eval<AB: AirBuilder>(
+    builder: &mut AB,
+    cur: &[AB::Expr],
+    nxt: &[AB::Expr],
+    periodic: &[AB::Expr],
+    digest: &[AB::Expr],
+) {
+    {
+        let (k, is_last_round) = (periodic[0].dup(), periodic[1].dup());
         let two32 = AB::Expr::from_u64(1 << 32);
         let bits = |row: &[AB::Expr], at: usize| row[at..at + 32].to_vec();
 
@@ -387,8 +401,8 @@ impl<AB: AirBuilder> Air<AB> for Sha256Air {
         }
 
         // One round, current row to next.
-        let (a, b, c) = (bits(&cur, A), bits(&cur, B), bits(&cur, C));
-        let (e, f, g) = (bits(&cur, E), bits(&cur, F), bits(&cur, G));
+        let (a, b, c) = (bits(cur, A), bits(cur, B), bits(cur, C));
+        let (e, f, g) = (bits(cur, E), bits(cur, F), bits(cur, G));
 
         let ch = word(
             &(0..32)
@@ -407,9 +421,9 @@ impl<AB: AirBuilder> Air<AB> for Sha256Air {
         let t1 = cur[H].dup() + sigma(&e, 6, 11, 25, false) + ch + k + cur[W].dup();
         let t2 = sigma(&a, 2, 13, 22, false) + maj;
         let carry = |at: usize, n: usize| word(&cur[at..at + n]);
-        let schedule = sigma(&bits(&cur, X14), 17, 19, 10, true)
+        let schedule = sigma(&bits(cur, X14), 17, 19, 10, true)
             + cur[W + 9].dup()
-            + sigma(&bits(&cur, X1), 7, 18, 3, true)
+            + sigma(&bits(cur, X1), 7, 18, 3, true)
             + cur[W].dup();
         {
             let mut tr = builder.when_transition();
@@ -436,7 +450,7 @@ impl<AB: AirBuilder> Air<AB> for Sha256Air {
             tr.assert_eq(nxt[W + 15].dup() + two32.dup() * carry(CW, 2), schedule);
         }
 
-        // Row 64: the feed-forward equals the public digest.
+        // Row 64: the feed-forward equals `digest`.
         let state = [
             word(&a),
             word(&b),
@@ -466,15 +480,6 @@ fn statement(msg_len: usize) -> String {
     format!("sha256-preimage/len={msg_len}")
 }
 
-/// The trace opens at two points (current and next row).
-const OPENING_POINTS: usize = 2;
-
-/// The `degree_bits` every proof of this statement has under `cfg`: the
-/// trace height, doubled by the hiding PCS's randomisation.
-pub fn expected_degree_bits(cfg: &ClaimConfig) -> usize {
-    TRACE_HEIGHT.trailing_zeros() as usize + cfg.is_zk()
-}
-
 /// Prove knowledge of `msg` (at most [`MAX_MSG_LEN`] bytes), revealing only
 /// its SHA-256 and length, bound to `context`, under the default profile.
 pub fn prove_preimage(msg: &[u8], context: &[u8]) -> Result<StarkProof, StarkError> {
@@ -490,21 +495,14 @@ pub fn prove_preimage_with(
     if msg.len() > MAX_MSG_LEN {
         return Err(StarkError::Witness("message longer than one block"));
     }
-    if !profile.fits(TRACE_HEIGHT, OPENING_POINTS) {
-        return Err(StarkError::Profile(
-            "too many queries for the hiding budget",
-        ));
-    }
-    let digest = sha256_short(msg);
-    let cfg = config_with(profile, &statement(msg.len()), context);
-    let proof = p3_uni_stark::prove(
-        &cfg,
+    prove_air(
+        profile,
+        &statement(msg.len()),
+        context,
         &Sha256Air::new(msg.len()),
         generate_trace(msg),
-        &digest_words(&digest),
+        &digest_words(&sha256_short(msg)),
     )
-    .map_err(|e| StarkError::Prove(format!("{e:?}")))?;
-    Ok(StarkProof(proof))
 }
 
 /// Verify a proof that its prover knows a `msg_len`-byte message with
@@ -529,21 +527,12 @@ pub fn verify_preimage_with(
     if msg_len > MAX_MSG_LEN {
         return Err(StarkError::Verify("message length out of range".into()));
     }
-    let cfg = config_with(profile, &statement(msg_len), context);
-    // The proof states its own height. The security budget assumes this
-    // gadget's, so anything else is refused here, before the backend.
-    let expected = expected_degree_bits(&cfg);
-    if proof.0.degree_bits != expected {
-        return Err(StarkError::Verify(format!(
-            "proof height 2^{} is not this statement's 2^{expected}",
-            proof.0.degree_bits
-        )));
-    }
-    p3_uni_stark::verify(
-        &cfg,
+    verify_air(
+        profile,
+        &statement(msg_len),
+        context,
         &Sha256Air::new(msg_len),
-        &proof.0,
+        proof,
         &digest_words(digest),
     )
-    .map_err(|e| StarkError::Verify(format!("{e:?}")))
 }
