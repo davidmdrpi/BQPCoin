@@ -34,8 +34,9 @@ rand = { version = "0.10", default-features = false, features = ["std_rng"] }
 postcard = { version = "1", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
-# Only to cross-check the SHA-256 the claim circuit proves.
+# Only to cross-check the hashes the claim circuits prove.
 sha2 = "0.10"
+ripemd = "0.1"
 
 # SLH-DSA is far too slow unoptimised; always optimise dependencies,
 # even in debug and test builds.

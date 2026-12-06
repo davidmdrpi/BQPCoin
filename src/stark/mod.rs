@@ -12,10 +12,83 @@
 //! Nothing here is consensus yet.
 
 pub mod config;
+pub mod hash160;
+pub mod ripemd160;
 pub mod sha256;
+mod util;
 
-use config::ClaimConfig;
-use p3_uni_stark::Proof;
+use config::{ClaimConfig, FriProfile, Val, config_with};
+use p3_uni_stark::{Proof, StarkGenericConfig};
+
+/// Rows in every gadget's trace (one per round or step, padded to a power
+/// of two).
+pub const TRACE_HEIGHT: usize = 128;
+
+/// Every trace is opened at two points (the current and the next row).
+const OPENING_POINTS: usize = 2;
+
+/// The `degree_bits` every proof of a [`TRACE_HEIGHT`]-row statement has
+/// under `cfg`: the trace height, doubled by the hiding PCS's
+/// randomisation.
+pub fn expected_degree_bits(cfg: &ClaimConfig) -> usize {
+    TRACE_HEIGHT.trailing_zeros() as usize + cfg.is_zk()
+}
+
+/// Prove `statement` (bound to `context`) for `air` and `trace`, under
+/// `profile`. Refuses a profile that doesn't fit the hiding budget.
+#[allow(clippy::multiple_bound_locations)]
+pub(crate) fn prove_air<
+    #[cfg(debug_assertions)] A: for<'a> p3_air::Air<p3_air::DebugConstraintBuilder<'a, Val>>,
+    #[cfg(not(debug_assertions))] A,
+>(
+    profile: &FriProfile,
+    statement: &str,
+    context: &[u8],
+    air: &A,
+    trace: p3_matrix::dense::RowMajorMatrix<Val>,
+    public_values: &[Val],
+) -> Result<StarkProof, StarkError>
+where
+    A: p3_uni_stark::QuotientAir<ClaimConfig>,
+{
+    if !profile.fits(TRACE_HEIGHT, OPENING_POINTS) {
+        return Err(StarkError::Profile(
+            "too many queries for the hiding budget",
+        ));
+    }
+    let cfg = config_with(profile, statement, context);
+    p3_uni_stark::prove(&cfg, air, trace, public_values)
+        .map(StarkProof)
+        .map_err(|e| StarkError::Prove(format!("{e:?}")))
+}
+
+/// Verify a proof of `statement` (bound to `context`) for `air`, under
+/// `profile`. The proof's stated height must be this statement's: the
+/// security budget assumes it, so anything else is refused before the
+/// backend sees the proof.
+pub(crate) fn verify_air<A>(
+    profile: &FriProfile,
+    statement: &str,
+    context: &[u8],
+    air: &A,
+    proof: &StarkProof,
+    public_values: &[Val],
+) -> Result<(), StarkError>
+where
+    A: p3_air::Air<p3_air::symbolic::SymbolicAirBuilder<Val>>
+        + for<'a> p3_air::Air<p3_uni_stark::VerifierConstraintFolder<'a, ClaimConfig>>,
+{
+    let cfg = config_with(profile, statement, context);
+    let expected = expected_degree_bits(&cfg);
+    if proof.0.degree_bits != expected {
+        return Err(StarkError::Verify(format!(
+            "proof height 2^{} is not this statement's 2^{expected}",
+            proof.0.degree_bits
+        )));
+    }
+    p3_uni_stark::verify(&cfg, air, &proof.0, public_values)
+        .map_err(|e| StarkError::Verify(format!("{e:?}")))
+}
 
 /// A proof under [`config::ClaimConfig`].
 pub struct StarkProof(pub Proof<ClaimConfig>);
