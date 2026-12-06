@@ -182,47 +182,90 @@ fn the_encoding_link_binds_the_key_to_the_hash() {
     assert!(v.iter().all(|f| f.row == 0), "{v:?}");
 }
 
-/// A key whose addition on row 1 would be a doubling (the accumulator
-/// equals the table point): k ≡ 2(w₀ + 1) − s (mod n), where w₀ is k's low
-/// window and s the public offset's discrete log.
-fn doubling_key() -> [u8; 32] {
+/// `(a − m·s) mod n` as key bytes, where s is the public offset's discrete
+/// log.
+fn minus_offset(a: u32, m: u32) -> [u8; 32] {
     let n = group_order();
-    let s = secp256k1::offset_scalar();
-    (0u32..16)
-        .find_map(|w0| {
-            let k = (BigUint::from(2 * (w0 + 1)) + n - &s) % n;
-            (k.to_u32_digits()[0] & 15 == w0).then(|| scalar_bytes(&k))
-        })
-        .expect("some low window is consistent")
+    let ms = (BigUint::from(m) * secp256k1::offset_scalar()) % n;
+    scalar_bytes(&((BigUint::from(a) + n - ms) % n))
 }
 
-/// The AIR refuses a doubling step even when it is computed *correctly*:
-/// no inverse of x₂ − x₁ ≡ 0 exists, so only that row's `inv` identity
-/// fails. This is what stops a prover who can steer the accumulator (anyone
-/// who computes discrete logs) from using a free slope to forge a result.
-/// For an honest key, such a step has negligible probability.
-#[test]
-fn a_correct_doubling_is_still_rejected() {
-    let k = doubling_key();
-    assert!(matches!(generate_trace(&k), Err(ScalarError::Exceptional)));
+/// Check that a forced, *correct* doubling is rejected at `row` only, within
+/// one mulmod's 32 equations: the `inv` identity, since no inverse of
+/// x₂ − x₁ ≡ 0 exists.
+fn assert_doubling_rejected_at(k: &[u8; 32], row: usize) {
+    assert!(matches!(generate_trace(k), Err(ScalarError::Exceptional)));
     assert!(matches!(
-        claim::prove(&k, CONTEXT),
+        claim::prove(k, CONTEXT),
         Err(StarkError::Witness(_))
     ));
-    let forced = claim::trace_with_forced_doublings(&k).unwrap();
-    let v = violations(&forced, &claim::key_hash(&k).unwrap());
+    let forced = claim::trace_with_forced_doublings(k).unwrap();
+    let v = violations(&forced, &claim::key_hash(k).unwrap());
     assert!(!v.is_empty(), "a doubling step was accepted");
-    assert!(v.iter().all(|f| f.row == 1), "{v:?}");
-    // Only the inverse identity: at most one mulmod's 32 equations.
+    assert!(v.iter().all(|f| f.row == row), "{v:?}");
     assert!(v.len() <= 32, "{} failures", v.len());
-    // The key whose sum would reach infinity on row 1 (k ≡ −s) is refused
-    // too, by either generator.
-    let inf = scalar_bytes(&(group_order() - secp256k1::offset_scalar()));
+}
+
+/// The AIR refuses a doubling step even when it is computed *correctly*.
+/// That is what stops a prover who can steer the accumulator (anyone who
+/// computes discrete logs) from using a free slope to forge a result.
+///
+/// The offset is fixed, so exactly three valid keys meet an exceptional
+/// addition:
+/// * `4 − s`: a doubling on row 1;
+/// * `−2s`: a doubling on row 0, the final `−S`;
+/// * `−s`: the point at infinity on row 1.
+///
+/// Every window and both signs were checked independently while reviewing
+/// PR #7. The prover refuses all three.
+#[test]
+fn a_correct_doubling_is_still_rejected() {
+    // Row 1 adds T_0[w₀] = (w₀ + 1)·G to acc_2 = (s + k − w₀ − 1)·G, so
+    // it doubles when k ≡ 2(w₀ + 1) − s with k's low window being w₀. That
+    // holds for w₀ = 1.
+    let row1 = minus_offset(4, 1);
+    assert_eq!(row1[31] & 15, 1);
+    assert_doubling_rejected_at(&row1, 1);
+    // Row 0 adds −S to acc_1 = k·G + S: a doubling when k·G = −2S.
+    assert_doubling_rejected_at(&minus_offset(0, 2), 0);
+    // Row 1 reaches infinity when k ≡ −s; there is no trace at all.
+    let inf = minus_offset(0, 1);
     assert!(matches!(
         generate_trace(&inf),
         Err(ScalarError::Exceptional)
     ));
     assert!(claim::trace_with_forced_doublings(&inf).is_err());
+}
+
+/// The AIR proves knowledge of a 256-bit integer K, and doesn't compare it
+/// with n. So `n + 1` and `2^256 − 1` satisfy every constraint, giving the
+/// keys of `1` and `(2^256 − 1) mod n`. `K mod n` is a valid key for the
+/// same point, so ownership is still what is proven. Only the prover's
+/// input check refuses them. `0` and `n` would need the point at infinity,
+/// which no trace can reach.
+#[test]
+fn the_air_accepts_any_integer_congruent_to_a_key() {
+    let n = group_order();
+    let all_ones = BigUint::from_bytes_be(&[0xff; 32]);
+    for (raw, reduced) in [
+        (n + 1u32, BigUint::from(1u32)),
+        (all_ones.clone(), &all_ones % n),
+    ] {
+        let (trace, hash) = claim::trace_without_range_check(&scalar_bytes(&raw)).unwrap();
+        assert_eq!(hash, claim::key_hash(&scalar_bytes(&reduced)).unwrap());
+        assert!(violations(&trace, &hash).is_empty());
+        // The prover itself still refuses the unreduced form.
+        assert!(matches!(
+            claim::prove(&scalar_bytes(&raw), CONTEXT),
+            Err(StarkError::Witness(_))
+        ));
+    }
+    for zero in [BigUint::ZERO, n.clone()] {
+        assert!(matches!(
+            claim::trace_without_range_check(&scalar_bytes(&zero)),
+            Err(ScalarError::Exceptional)
+        ));
+    }
 }
 
 // ---------------------------------------------------------------------------

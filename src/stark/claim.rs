@@ -12,22 +12,38 @@
 //! On row 0, SHA-256's first nine message words (the 33 input bytes and
 //! the first padding byte) are bound to the compressed encoding of the
 //! scalar multiplication's result. So the HASH160 input is a valid
-//! compressed public key, and the prover knows its private key.
+//! compressed public key, and the prover knows a scalar for it.
 //!
-//! # What this adds under P = BQP
+//! # The relation, precisely
 //!
-//! For an output whose key never appeared on chain, adversary A knows only
-//! `h`. Knowing the public key and knowing `k` are equivalent for A, who can
-//! compute one from the other. So this statement is no stronger against A
-//! than knowledge of a HASH160 preimage. Both rest on `h`'s preimage being
-//! secret. What it adds:
-//! * the key is a valid curve point (the relation pins the encoding);
-//! * protection, while discrete logarithms are still hard in practice,
-//!   against anyone who saw the public key off chain (an xpub on a
-//!   watch-only service, a shared PSBT). They can't claim without `k`.
+//! The AIR proves knowledge of a 256-bit integer `K` with
+//! HASH160(compress(K·G)) = `h`. It doesn't check `K < n`, so `n + 1`
+//! passes like `1` (see [`super::secp256k1`]). `K mod n` is then a valid
+//! private key for the same point, so ownership is what is proven. The
+//! prover's own input check requires 0 < k < n.
 //!
-//! The same scalar multiplication is also needed for the exposed-HD claim,
-//! which must show that an on-chain key derives from a hardened parent.
+//! # Compared with the HASH160-preimage relation
+//!
+//! Both relations rest on HASH160's generic preimage resistance for `h`.
+//! They are not equivalent, though:
+//! * **The preimage relation** ([`super::hash160`]) accepts any 33 bytes:
+//!   invalid prefixes, x-coordinates off the curve. Computing discrete logs
+//!   doesn't turn such a preimage into a valid key with the same hash.
+//! * **This relation** pins a valid compressed key and a scalar for it.
+//!
+//! For adversary A (P = BQP), knowing a *valid* public key and knowing its
+//! scalar are interchangeable. So against A, this relation adds the key's
+//! validity, not secrecy beyond the key's own. While discrete logs remain
+//! hard in practice, it also protects against anyone who saw the public key
+//! off chain (an xpub on a watch-only service, a shared PSBT): they can't
+//! claim without `k`. The same scalar multiplication is needed anyway for
+//! the exposed-HD claim.
+//!
+//! # Side channels
+//!
+//! Proving is **not constant-time** in the private key (see
+//! [`super::secp256k1`]). Side-channel hardening is a prerequisite before
+//! real wallet keys are used.
 
 use std::borrow::Cow;
 
@@ -114,9 +130,10 @@ impl<AB: AirBuilder> Air<AB> for KeyHashAir {
     }
 }
 
-/// The trace proving knowledge of `k`.
+/// The trace proving knowledge of the private key `k` (0 < k < n).
 pub fn generate_trace(k: &[u8; 32]) -> Result<RowMajorMatrix<Val>, ScalarError> {
-    trace(k, false)
+    let k = secp256k1::scalar(k).ok_or(ScalarError::OutOfRange)?;
+    trace(&k, false).map(|(t, _)| t)
 }
 
 /// For tests: like [`generate_trace`], but an addition of two equal points
@@ -124,21 +141,38 @@ pub fn generate_trace(k: &[u8; 32]) -> Result<RowMajorMatrix<Val>, ScalarError> 
 /// exists). The AIR must reject it.
 #[doc(hidden)]
 pub fn trace_with_forced_doublings(k: &[u8; 32]) -> Result<RowMajorMatrix<Val>, ScalarError> {
-    trace(k, true)
+    let k = secp256k1::scalar(k).ok_or(ScalarError::OutOfRange)?;
+    trace(&k, true).map(|(t, _)| t)
 }
 
-fn trace(k: &[u8; 32], force_doublings: bool) -> Result<RowMajorMatrix<Val>, ScalarError> {
+/// For tests: the trace for any 256-bit integer, without the private-key
+/// range check, to show what the AIR itself accepts. Returns it with the
+/// HASH160 of the resulting key.
+#[doc(hidden)]
+pub fn trace_without_range_check(
+    k: &[u8; 32],
+) -> Result<(RowMajorMatrix<Val>, [u8; 20]), ScalarError> {
+    trace(&num_bigint::BigUint::from_bytes_be(k), false)
+}
+
+/// The trace and the HASH160 of `k·G`, from a single scalar multiplication.
+fn trace(
+    k: &num_bigint::BigUint,
+    force_doublings: bool,
+) -> Result<(RowMajorMatrix<Val>, [u8; 20]), ScalarError> {
     let mut v = Val::zero_vec(TRACE_HEIGHT * WIDTH);
     let q = secp256k1::fill(&mut v, WIDTH, EC, k, force_doublings)?;
-    hash160::fill(&mut v, WIDTH, HASH, &secp256k1::compress(&q));
-    Ok(RowMajorMatrix::new(v, WIDTH))
+    let key = secp256k1::compress(&q);
+    hash160::fill(&mut v, WIDTH, HASH, &key);
+    Ok((RowMajorMatrix::new(v, WIDTH), hash160::hash160(&key)))
 }
 
 const STATEMENT: &str = "keyhash/compressed";
 
 /// Prove knowledge of a private key whose compressed public key has the
 /// HASH160 [`key_hash`]`(k)`, revealing only that hash, bound to `context`,
-/// under the default profile.
+/// under the default profile. **Not constant-time** in `k` (see the module
+/// docs).
 pub fn prove(k: &[u8; 32], context: &[u8]) -> Result<StarkProof, StarkError> {
     prove_with(&DEFAULT_PROFILE, k, context)
 }
@@ -149,11 +183,13 @@ pub fn prove_with(
     k: &[u8; 32],
     context: &[u8],
 ) -> Result<StarkProof, StarkError> {
-    let trace = generate_trace(k).map_err(|e| match e {
+    let witness_error = |e| match e {
         ScalarError::OutOfRange => StarkError::Witness("not a private key (0 < k < n)"),
         ScalarError::Exceptional => StarkError::Witness("exceptional scalar"),
-    })?;
-    let hash = key_hash(k).expect("a valid scalar");
+    };
+    let k = secp256k1::scalar(k).ok_or(witness_error(ScalarError::OutOfRange))?;
+    // One scalar multiplication gives both the trace and the hash.
+    let (trace, hash) = trace(&k, false).map_err(witness_error)?;
     prove_air(
         profile,
         STATEMENT,

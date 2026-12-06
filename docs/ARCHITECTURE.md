@@ -873,9 +873,37 @@ offset's discrete log is public, so such keys are computable. The test
 fills that row with the *correct* tangent-slope doubling, and checks that
 it is rejected at exactly that row, in the `inv` identity only.
 
-The flip side is completeness. Each row has about two exceptional keys (a
-doubling, or the point at infinity), about 130 in all out of 2^256, and
-the prover refuses them.
+The flip side is completeness. With the offset fixed, exactly three valid
+keys meet an exceptional addition, and the prover refuses them:
+* `−s`: the point at infinity on row 1;
+* `4 − s`: a doubling on row 1;
+* `−2s`: a doubling on row 0, the final `−S`.
+
+Here `s` is the offset's discrete log. Checking every window and both
+signs leaves no others: a row's high windows would have to be a multiple
+of 16^t, which fails from row 2 up. The PR #7 review derived this, and
+it was re-checked independently. Tests force a correct doubling at both
+row 1 and row 0, and each is rejected at that row only.
+
+**What the AIR proves about the scalar.** The windows define an integer
+`K` in [0, 2^256), and the AIR proves the result is `K·G`. It does not
+compare `K` with n.
+* A trace for `n + 1`, or for 2^256 − 1, satisfies every constraint,
+  giving the key of `K mod n`.
+* `0` and `n` need the point at infinity and have no trace.
+* Only the prover's input check requires 0 < k < n.
+
+That suffices for ownership: whenever the result is a point, `K mod n` is
+a valid private key for it. Tests show both sides: the bypass, and the
+refusal. **Before composing with BIP-32,** whose HMAC hashes the 32-byte
+private key, the canonical scalar bytes must be constrained wherever they
+enter the hash.
+
+**Side channels.** The prover-side secp256k1 arithmetic is not
+constant-time. It uses variable-time big integers, branches on scalar
+bits, and indexes tables by secret windows. The public `prove` and
+`public_key` functions say so. Hardening is a prerequisite before real
+wallet keys are used (open problem 10).
 
 **The claim** (`src/stark/claim.rs`) proves "I know a private key `k`
 (0 < k < n) such that HASH160 of the compressed encoding of `k·G` is `h`".
@@ -887,13 +915,14 @@ This is the claim for compressed-key P2PKH and native P2WPKH outputs.
   padding byte.
 * Tests:
   * reference keys against `k256`, including k = 1 and n − 1;
-  * out-of-range scalars are refused;
+  * out-of-range scalars are refused by the prover, while the AIR alone
+    accepts any integer congruent to a key (`n + 1`, 2^256 − 1);
   * eleven tamperings each break a constraint (slope, accumulator,
     inverse, quotient, carry, table choice, non-digit, start, canonical
     gap, parity);
   * HASH160 columns consistent for the *other* prefix byte fail only on
     row 0;
-  * the forced-doubling test above;
+  * the forced-doubling tests above, at rows 1 and 0;
   * proofs bind hash, context, profile, statement (a HASH160-preimage
     proof doesn't verify as a claim) and height.
 
@@ -903,18 +932,20 @@ This is the claim for compressed-key P2PKH and native P2WPKH outputs.
 | Proof size | ~1.26 MB | ~1.74 MB |
 | Prove / verify | ~0.8 s / ~45 ms | ~2.6 s / ~35 ms |
 
-*What it adds under P = BQP.* For a key that never appeared on chain,
-knowing the public key and knowing `k` are equivalent for adversary A, who
-can compute one from the other. So against A this claim is exactly as
-strong as the HASH160-preimage relation: both rest on the public key being
-secret. It adds two things:
-* a guarantee that the hashed bytes are a valid compressed key;
-* protection, while discrete logs remain hard in practice, against anyone
-  who saw the public key off chain (an xpub on a watch-only service, a
-  shared PSBT).
+*Compared with the HASH160-preimage relation.* Both rest on HASH160's
+generic preimage resistance for `h`, but they are not equivalent:
+* **The preimage relation** accepts any 33 bytes, including invalid
+  prefixes and x-coordinates off the curve. Computing discrete logs gives
+  no way to turn such a preimage into a valid key with the same hash.
+* **The claim** pins a valid compressed key and a scalar for it. For
+  adversary A, knowing a *valid* public key and knowing its scalar are
+  interchangeable. So against A the claim adds the key's validity, not
+  secrecy beyond the key's own.
 
-The same scalar multiplication is required anyway for the exposed-HD
-claim.
+While discrete logs remain hard in practice, the claim also protects
+against anyone who saw the public key off chain (an xpub on a watch-only
+service, a shared PSBT). The same scalar multiplication is required anyway
+for the exposed-HD claim.
 
 *Proof size* is ~1.26 MB, dominated by the gadget's range-checked digits.
 Range checks by lookup would shrink it substantially: Plonky3's
@@ -929,7 +960,9 @@ optimisation still open.
    and the uncompressed encoding from the same scalar multiplication.
 3. Consensus: a snapshot commitment, claim transactions and a set of
    claimed outputs.
-4. HMAC-SHA512 for hardened BIP-32 steps: the exposed-HD claim.
+4. HMAC-SHA512 for hardened BIP-32 steps: the exposed-HD claim. It must
+   constrain the canonical private-key bytes it hashes (the scalar gadget
+   alone accepts `K + n`).
 5. Smaller proofs: lookup-based range checks and per-gadget tables.
 
 [2025/2010]: https://eprint.iacr.org/2025/2010
@@ -971,3 +1004,7 @@ optimisation still open.
    supported.
 9. **Independent review of the KEM crates,** including constant-time
    testing (§5).
+10. **Side-channel hardening of the claim prover** (§6). Its secp256k1
+    arithmetic uses variable-time big integers, branches on scalar bits
+    and indexes tables by secret windows. It must be constant-time before
+    real wallet keys are used.

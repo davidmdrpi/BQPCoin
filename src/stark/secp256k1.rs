@@ -41,6 +41,39 @@
 //!
 //! On row 0, both coordinates are proven canonical (below p), and the
 //! parity of y gives the prefix byte (0x02 or 0x03).
+//!
+//! # What the AIR proves about the scalar
+//!
+//! The 64 windows define an integer `K` in [0, 2^256). The AIR proves that
+//! the result is `K·G`. It does **not** compare `K` with the group order
+//! `n`: `K` and `K + n` give the same point, so a trace for `n + 1` passes
+//! exactly like one for `1`. Only the prover's input check ([`scalar`])
+//! requires 0 < k < n. That is enough for the claim: whenever the result
+//! is a point, `K mod n` is a valid private key for it. `K ≡ 0` would need
+//! the point at infinity, and fails on row 0. When this scalar later feeds
+//! other circuits (BIP-32's HMAC hashes the 32-byte key), the canonical
+//! bytes must be constrained there.
+//!
+//! # Completeness
+//!
+//! The offset is fixed, so exactly three valid scalars meet an exceptional
+//! addition, and the prover refuses them:
+//! * `−s`: row 1 would reach infinity;
+//! * `4 − s`: row 1 would be a doubling;
+//! * `−2s`: row 0 would be a doubling.
+//!
+//! Here `s` is the offset's discrete log (mod n). Checking every window
+//! and both signs leaves no others: a row's high windows would have to be a
+//! multiple of 16^t, which fails from row 2 up.
+//!
+//! # Side channels
+//!
+//! The prover-side arithmetic here ([`mul`], [`public_key`], and the
+//! witness generation behind the claim) is **not constant-time**. It uses
+//! variable-time big integers, branches on scalar bits, and indexes tables
+//! by secret windows. It leaks timing and cache information about the
+//! private key. Hardening it is a prerequisite before real wallet keys go
+//! anywhere near it.
 
 use std::sync::OnceLock;
 
@@ -154,7 +187,8 @@ fn add(a: Option<&Affine>, b: Option<&Affine>) -> Option<Affine> {
     }
 }
 
-/// `k·P` by double-and-add (`None` is the point at infinity).
+/// `k·P` by double-and-add (`None` is the point at infinity). Not
+/// constant-time: it branches on the bits of `k`.
 pub fn mul(k: &BigUint, pt: &Affine) -> Option<Affine> {
     let mut acc: Option<Affine> = None;
     for i in (0..k.bits()).rev() {
@@ -181,7 +215,8 @@ pub fn scalar(k: &[u8; 32]) -> Option<BigUint> {
     (k != BigUint::ZERO && &k < group_order()).then_some(k)
 }
 
-/// The compressed public key of a private key.
+/// The compressed public key of a private key. Not constant-time (see the
+/// module docs).
 pub fn public_key(k: &[u8; 32]) -> Option<[u8; 33]> {
     mul(&scalar(k)?, generator()).map(|q| compress(&q))
 }
@@ -414,13 +449,15 @@ fn put_limb_digits(row: &mut [Val], at: usize, limbs: &[i128]) {
 pub enum ScalarError {
     /// Not a private key: zero, or not below the group order.
     OutOfRange,
-    /// An addition met a point with the same x-coordinate. For a real key
-    /// this has negligible probability.
+    /// An addition met a point with the same x-coordinate: exactly three
+    /// valid keys do (see the module docs).
     Exceptional,
 }
 
-/// Write the gadget's trace for scalar `k` into columns `offset..offset +
-/// WIDTH` of a row-major matrix of `stride` columns. Returns k·G.
+/// Write the gadget's trace for the 256-bit integer `k` into columns
+/// `offset..offset + WIDTH` of a row-major matrix of `stride` columns.
+/// Returns k·G. `k` is *not* range-checked here (the AIR doesn't check it
+/// either): callers that need a private key check it with [`scalar`].
 ///
 /// With `force_doublings` (tests only), an addition whose two points are
 /// equal is filled in as a correct doubling (tangent slope) instead of
@@ -430,13 +467,13 @@ pub(crate) fn fill(
     values: &mut [Val],
     stride: usize,
     offset: usize,
-    k: &[u8; 32],
+    k: &BigUint,
     force_doublings: bool,
 ) -> Result<Affine, ScalarError> {
-    let k = scalar(k).ok_or(ScalarError::OutOfRange)?;
+    assert!(k.bits() <= 256, "a 256-bit scalar");
     let tb = tables();
     let window = |i: usize| {
-        let w = (&k >> (4 * i)) & BigUint::from(15u32);
+        let w = (k >> (4 * i)) & BigUint::from(15u32);
         w.to_u32_digits().first().copied().unwrap_or(0) as usize
     };
     let p = field_modulus();
