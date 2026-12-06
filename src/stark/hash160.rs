@@ -63,7 +63,7 @@ use cols::*;
 
 /// RIPEMD-160's message words 8-15 for a 32-byte message: the 0x80 byte,
 /// zeros, and the length in bits (little-endian).
-const RMD_PADDING: [u32; 8] = [0x80, 0, 0, 0, 0, 0, 256, 0];
+pub(crate) const RMD_PADDING: [u32; 8] = [0x80, 0, 0, 0, 0, 0, 256, 0];
 
 /// HASH160 of `msg` (at most 55 bytes).
 pub fn hash160(msg: &[u8]) -> [u8; 20] {
@@ -162,7 +162,14 @@ pub(crate) fn eval<AB: AirBuilder>(
             }
         }
         let (sp, rp) = periodic.split_at(sha256::NUM_PERIODIC);
-        sha256::eval(builder, &cur[SHA..RMD], &nxt[SHA..RMD], sp, &digest);
+        sha256::eval(
+            builder,
+            &cur[SHA..RMD],
+            &nxt[SHA..RMD],
+            sp,
+            &sha256::standard_iv::<AB>(),
+            &digest,
+        );
         ripemd160::eval(builder, &cur[RMD..LINK], &nxt[RMD..LINK], rp, hash);
     }
 }

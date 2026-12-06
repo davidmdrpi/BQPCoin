@@ -654,7 +654,7 @@ proof depends on whether the public key has been *exposed*.
 |---|---|---|---|
 | Unspent P2PKH with a **compressed** key, and native P2WPKH, whose key was **never revealed in any format** | No (only HASH160 of the 33-byte compressed key) | Nothing usable | Knowledge of *k* with HASH160(compress(k·G)) = the output's hash. **Built** (`stark::claim`) |
 | Unspent P2SH-P2WPKH whose key was never revealed in any format | No (only HASH160 of the redeem script `0x0014 ‖ HASH160(compressed key)`) | Nothing usable | As above, plus a second HASH160 in the same proof: of the 22-byte redeem script built from the inner hash, which must equal the output's script hash. **Built** (`stark::p2sh_p2wpkh`) |
-| Unspent P2PKH with an **uncompressed** key, never revealed in any format | No (only HASH160 of the 65-byte key `0x04 ‖ x ‖ y`) | Nothing usable | Knowledge of *k* with HASH160(uncompressed(k·G)) = the output's hash: SHA-256 over two blocks (65 bytes don't fit one) |
+| Unspent P2PKH with an **uncompressed** key, never revealed in any format | No (only HASH160 of the 65-byte key `0x04 ‖ x ‖ y`) | Nothing usable | Knowledge of *k* with HASH160(uncompressed(k·G)) = the output's hash: SHA-256 over two blocks (65 bytes don't fit one). **Built** (`stark::p2pkh_uncompressed`) |
 | P2PK, reused addresses, P2TR, and *any* output whose key was revealed by spending an output in another format | Yes (**every P2TR output exposes its tweaked key**) | *k* | Knowledge of a seed or chain code *above a hardened derivation step* |
 | Exposed, non-HD (raw random keys, early wallets) | Yes | *k*, which is everything | **None exists**: indistinguishable from the thief (your open problem 1) |
 
@@ -1027,15 +1027,68 @@ The public values are the script hash.
 | Proof size | ~1.58 MB | ~2.17 MB |
 | Prove / verify | ~1.0 s / ~35 ms | ~2.8 s / ~37 ms |
 
+**Uncompressed-key P2PKH** (`src/stark/p2pkh_uncompressed.rs`) proves "I
+know a private key `k` such that HASH160(`0x04` ‖ x ‖ y) is `h`", where
+(x, y) = k·G. It is the last never-exposed format in the table.
+
+*Two SHA-256 blocks.* The 65-byte encoding doesn't fit one block, so the
+SHA-256 gadget is now general:
+* its starting chaining value is an input (expressions), not fixed
+  constants;
+* its padding is a parameter: the final block of a message of any total
+  length, or no padding at all.
+
+*Layout.* One 128-row trace, 4,296 columns, side by side:
+* block 1 (from the standard IV, no padding);
+* block 2 (padding fixed for a 65-byte message);
+* 256 constant bits `h1`;
+* RIPEMD-160 with its 256 link bits;
+* the secp256k1 gadget.
+
+*The seams.*
+* **The chaining value `h1`.** Block 1's output appears on its row 64, but
+  block 2 needs it on its row 0 (the starting state) and row 64 (the
+  feed-forward). It crosses in bits held constant across rows. Being bits,
+  they also range-check each chaining-value word. Without that, a wrong
+  carry bit in block 1's feed-forward could hand block 2 a word that isn't
+  32-bit.
+* **The message.** On row 0, block 1's sixteen message words are bound to
+  `0x04 ‖ x ‖ y[0..31]` from the scalar multiplication's canonical
+  coordinates. Block 2's first word is bound to `y[31]` and the 0x80
+  padding byte.
+
+*Tests:*
+* **Private key 1:** uncompressed-P2PKH hash `91b24bf9…28a5` (address
+  `1EHNa6Q4…`), checked from G's published coordinates with hashlib before
+  use.
+* **References** against `k256`, `sha2` and `ripemd`; honest traces
+  including k = n − 1.
+* **Each seam isolated:**
+  * a block 2 that is consistent but starts from a different chaining
+    value fails only at row 64;
+  * the hash columns of another key's trace fail only at the row-0 link;
+  * a paired bit edit on `h1` fails only booleanity.
+* **Binding:** in both directions against the compressed-key claim, plus
+  hash, context, profile and height.
+
+| Uncompressed-key P2PKH proof (release build) | `conjectured-128` (default) | `proven-128` |
+|---|---|---|
+| Plonky3 estimator: conjectured / proven | 128 / 73 bits | 128 / 128 bits |
+| Proof size | ~1.44 MB | ~1.98 MB |
+| Prove / verify | ~1.1 s / ~45 ms | ~3.3 s / ~45 ms |
+
+With this, every format in the never-exposed rows has a claim:
+compressed-key P2PKH, native P2WPKH, P2SH-P2WPKH and uncompressed-key
+P2PKH. `snapshot::classify` decides which of a key's outputs are still
+unexposed.
+
 **Next,** in order:
-1. **Uncompressed-key P2PKH:** SHA-256 over two blocks for the 65-byte key,
-   and the uncompressed encoding from the same scalar multiplication.
-2. Consensus: a snapshot commitment, claim transactions and a set of
-   claimed outputs.
-3. HMAC-SHA512 for hardened BIP-32 steps: the exposed-HD claim. It must
+1. Consensus: a snapshot commitment, claim transactions and a set of
+   claimed outputs, with eligibility from `snapshot::classify`.
+2. HMAC-SHA512 for hardened BIP-32 steps: the exposed-HD claim. It must
    constrain the canonical private-key bytes it hashes (the scalar gadget
    alone accepts `K + n`).
-4. Smaller proofs: lookup-based range checks and per-gadget tables.
+3. Smaller proofs: lookup-based range checks and per-gadget tables.
 
 [2025/2010]: https://eprint.iacr.org/2025/2010
 [Don–Fehr–Majenz, arXiv:2003.05207]: https://arxiv.org/abs/2003.05207
@@ -1047,7 +1100,7 @@ The public values are the script hash.
 | L1 signatures | SLH-DSA-SHAKE-256s / 192s (128s pending decision) | 64 / 48 B pk | 29,792 / 16,224 B | Hash only | built |
 | Hashes and commitments | SHAKE256-512, domain-separated | — | 64 B | Hash only | built |
 | PoW | SeqMem-SHAKE, M = R = 2^17 | 8 MiB scratchpad | 64 B digest | Hash only | built |
-| BTC claims | ZK FRI-STARK (Plonky3, hiding FRI), Keccak-f / SHAKE256 | BIP-39 seed or *k* | ~1.26 MB (compressed-key P2PKH / P2WPKH), ~1.58 MB (P2SH-P2WPKH) | Hash only | compressed-key P2PKH / P2WPKH and P2SH-P2WPKH claims built; uncompressed keys and consensus next |
+| BTC claims | ZK FRI-STARK (Plonky3, hiding FRI), Keccak-f / SHAKE256 | BIP-39 seed or *k* | ~1.26 MB (compressed-key P2PKH / P2WPKH), ~1.58 MB (P2SH-P2WPKH), ~1.44 MB (uncompressed-key P2PKH) | Hash only | claims for every never-exposed format built; consensus next |
 | P2P ephemeral KEM | FrodoKEM-976-SHAKE ⊕ HQC-192 | 20.1 KB | 24.8 KB | Plain LWE ∨ QC syndrome decoding | built |
 | P2P identity | SLH-DSA-SHAKE-192s | 48 B | 16,224 B per handshake | Hash only | built |
 | P2P records | ChaCha20-Poly1305 | 2 × 32 B keys | +16 B per record | Symmetric | built |
