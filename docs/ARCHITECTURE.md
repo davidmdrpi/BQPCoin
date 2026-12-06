@@ -653,7 +653,7 @@ proof depends on whether the public key has been *exposed*.
 | Snapshot output | Public key on chain? | What adversary A knows | Sufficient claim proof |
 |---|---|---|---|
 | Unspent, never-reused P2PKH with a **compressed** key, and native P2WPKH | No (only HASH160 of the 33-byte compressed key) | Nothing usable | Knowledge of *k* with HASH160(compress(k·G)) = the output's hash. **Built** (`stark::claim`) |
-| Unspent, never-reused P2SH-P2WPKH | No (only HASH160 of the redeem script `0x0014 ‖ HASH160(compressed key)`) | Nothing usable | As above, plus a second HASH160 in the same proof: of the 22-byte redeem script built from the inner hash, which must equal the output's script hash |
+| Unspent, never-reused P2SH-P2WPKH | No (only HASH160 of the redeem script `0x0014 ‖ HASH160(compressed key)`) | Nothing usable | As above, plus a second HASH160 in the same proof: of the 22-byte redeem script built from the inner hash, which must equal the output's script hash. **Built** (`stark::p2sh_p2wpkh`) |
 | Unspent, never-reused P2PKH with an **uncompressed** key | No (only HASH160 of the 65-byte key `0x04 ‖ x ‖ y`) | Nothing usable | Knowledge of *k* with HASH160(uncompressed(k·G)) = the output's hash: SHA-256 over two blocks (65 bytes don't fit one) |
 | P2PK, reused addresses, P2TR | Yes (**every P2TR output exposes its tweaked key**) | *k* | Knowledge of a seed or chain code *above a hardened derivation step* |
 | Exposed, non-HD (raw random keys, early wallets) | Yes | *k*, which is everything | **None exists**: indistinguishable from the thief (your open problem 1) |
@@ -953,17 +953,57 @@ Range checks by lookup would shrink it substantially: Plonky3's
 splitting gadgets into tables of their own height. That is the main
 optimisation still open.
 
+**P2SH-P2WPKH** (`src/stark/p2sh_p2wpkh.rs`) proves "I know a private key
+`k` such that HASH160(`0x00 0x14` ‖ HASH160(compress(k·G))) is `h`": the
+output's script hash, over its BIP141 redeem script.
+
+*Layout.* One 128-row trace, 4,748 columns:
+* the compressed-key claim (3,718);
+* 160 link bits;
+* a second HASH160 (870), its SHA-256 padding fixed for a 22-byte input.
+
+HASH160 is parameterised by input length, and the key-hash claim is
+composable.
+
+*The link.* The inner hash and the outer message sit on different rows:
+RIPEMD-160 finishes on row 80, and SHA-256 reads its message on row 0. So
+the key hash crosses in link bits that are constant across rows:
+* on row 80 they are the inner RIPEMD-160's five output words;
+* on row 0 they are bytes 2–21 of the outer message, after `0x00 0x14` and
+  before the 0x80 padding byte.
+
+The public values are the script hash.
+
+*Tests:*
+* **BIP143's P2SH-P2WPKH example.** Private key → public key → redeem
+  script → script hash, through this crate's own arithmetic and through
+  the circuit. The vector was fetched from bitcoin/bips and checked to
+  chain before use.
+* **References** against `k256`, `sha2` and `ripemd`.
+* **Honest traces** satisfy every constraint.
+* **The link alone binds the hashes.** A substituted key hash in the link
+  and the script fails only at the row-80 check.
+* **Tampering** (a one-row link bit, the version bytes, a non-boolean bit)
+  breaks a constraint.
+* **Statement binding:** neither direction verifies against the key-hash
+  claim. Neither the private key, the public key nor the key hash appears
+  in the proof.
+
+| P2SH-P2WPKH proof (release build) | `conjectured-128` (default) | `proven-128` |
+|---|---|---|
+| Plonky3 estimator: conjectured / proven | 128 / 73 bits | 128 / 128 bits |
+| Proof size | ~1.58 MB | ~2.17 MB |
+| Prove / verify | ~1.0 s / ~35 ms | ~2.8 s / ~37 ms |
+
 **Next,** in order:
-1. **P2SH-P2WPKH:** a second HASH160 instance over the 22-byte redeem
-   script `0x0014 ‖ HASH160(key)` (one block), bound to the inner hash.
-2. **Uncompressed-key P2PKH:** SHA-256 over two blocks for the 65-byte key,
+1. **Uncompressed-key P2PKH:** SHA-256 over two blocks for the 65-byte key,
    and the uncompressed encoding from the same scalar multiplication.
-3. Consensus: a snapshot commitment, claim transactions and a set of
+2. Consensus: a snapshot commitment, claim transactions and a set of
    claimed outputs.
-4. HMAC-SHA512 for hardened BIP-32 steps: the exposed-HD claim. It must
+3. HMAC-SHA512 for hardened BIP-32 steps: the exposed-HD claim. It must
    constrain the canonical private-key bytes it hashes (the scalar gadget
    alone accepts `K + n`).
-5. Smaller proofs: lookup-based range checks and per-gadget tables.
+4. Smaller proofs: lookup-based range checks and per-gadget tables.
 
 [2025/2010]: https://eprint.iacr.org/2025/2010
 [Don–Fehr–Majenz, arXiv:2003.05207]: https://arxiv.org/abs/2003.05207
@@ -975,7 +1015,7 @@ optimisation still open.
 | L1 signatures | SLH-DSA-SHAKE-256s / 192s (128s pending decision) | 64 / 48 B pk | 29,792 / 16,224 B | Hash only | built |
 | Hashes and commitments | SHAKE256-512, domain-separated | — | 64 B | Hash only | built |
 | PoW | SeqMem-SHAKE, M = R = 2^17 | 8 MiB scratchpad | 64 B digest | Hash only | built |
-| BTC claims | ZK FRI-STARK (Plonky3, hiding FRI), Keccak-f / SHAKE256 | BIP-39 seed or *k* | ~1.26 MB (compressed-key P2PKH / P2WPKH claim) | Hash only | compressed-key P2PKH / P2WPKH claim built; P2SH-P2WPKH, uncompressed keys and consensus next |
+| BTC claims | ZK FRI-STARK (Plonky3, hiding FRI), Keccak-f / SHAKE256 | BIP-39 seed or *k* | ~1.26 MB (compressed-key P2PKH / P2WPKH), ~1.58 MB (P2SH-P2WPKH) | Hash only | compressed-key P2PKH / P2WPKH and P2SH-P2WPKH claims built; uncompressed keys and consensus next |
 | P2P ephemeral KEM | FrodoKEM-976-SHAKE ⊕ HQC-192 | 20.1 KB | 24.8 KB | Plain LWE ∨ QC syndrome decoding | built |
 | P2P identity | SLH-DSA-SHAKE-192s | 48 B | 16,224 B per handshake | Hash only | built |
 | P2P records | ChaCha20-Poly1305 | 2 × 32 B keys | +16 B per record | Symmetric | built |

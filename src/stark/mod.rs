@@ -14,6 +14,7 @@
 pub mod claim;
 pub mod config;
 pub mod hash160;
+pub mod p2sh_p2wpkh;
 pub mod ripemd160;
 pub mod secp256k1;
 pub mod sha256;
