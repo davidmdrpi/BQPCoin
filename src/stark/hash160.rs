@@ -91,7 +91,7 @@ impl<F: PrimeCharacteristicRing + Sync> BaseAir<F> for Hash160Air {
     where
         F: Clone,
     {
-        Cow::Owned(periodic())
+        Cow::Owned(periodic(PREIMAGE_LEN))
     }
 }
 
@@ -113,9 +113,10 @@ impl<AB: AirBuilder> Air<AB> for Hash160Air {
 /// Periodic columns the composition reads.
 pub(crate) const NUM_PERIODIC: usize = sha256::NUM_PERIODIC + ripemd160::NUM_PERIODIC;
 
-/// The composition's periodic columns.
-pub(crate) fn periodic<F: PrimeCharacteristicRing>() -> Vec<Vec<F>> {
-    let mut p = sha256::periodic(PREIMAGE_LEN);
+/// The composition's periodic columns, for an input of `len` bytes (at
+/// most 55: SHA-256's padding is fixed for that length).
+pub(crate) fn periodic<F: PrimeCharacteristicRing>(len: usize) -> Vec<Vec<F>> {
+    let mut p = sha256::periodic(len);
     p.extend(ripemd160::periodic());
     p
 }
@@ -185,14 +186,10 @@ pub fn trace_with_ripemd_input(
     RowMajorMatrix::new(v, WIDTH)
 }
 
-/// Write the composition's trace for `preimage` into columns `offset..offset
-/// + WIDTH` of a row-major matrix of `stride` columns.
-pub(crate) fn fill(
-    values: &mut [Val],
-    stride: usize,
-    offset: usize,
-    preimage: &[u8; PREIMAGE_LEN],
-) {
+/// Write the composition's trace for `preimage` (at most 55 bytes) into
+/// columns `offset..offset + WIDTH` of a row-major matrix of `stride`
+/// columns.
+pub(crate) fn fill(values: &mut [Val], stride: usize, offset: usize, preimage: &[u8]) {
     fill_with_ripemd_input(
         values,
         stride,
@@ -206,7 +203,7 @@ fn fill_with_ripemd_input(
     values: &mut [Val],
     stride: usize,
     offset: usize,
-    preimage: &[u8; PREIMAGE_LEN],
+    preimage: &[u8],
     ripemd_input: &[u8; 32],
 ) {
     sha256::fill(values, stride, offset + SHA, preimage);

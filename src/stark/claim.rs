@@ -87,16 +87,14 @@ impl<F: PrimeCharacteristicRing + Sync> BaseAir<F> for KeyHashAir {
     }
 
     fn num_periodic_columns(&self) -> usize {
-        hash160::NUM_PERIODIC + secp256k1::NUM_PERIODIC
+        NUM_PERIODIC
     }
 
     fn periodic_columns(&self) -> Cow<'_, [Vec<F>]>
     where
         F: Clone,
     {
-        let mut p = hash160::periodic();
-        p.extend(secp256k1::periodic());
-        Cow::Owned(p)
+        Cow::Owned(periodic())
     }
 }
 
@@ -111,8 +109,34 @@ impl<AB: AirBuilder> Air<AB> for KeyHashAir {
             .map(|&x| x.into())
             .collect();
         let hash: Vec<AB::Expr> = builder.public_values().iter().map(|&x| x.into()).collect();
+        eval(builder, &cur, &nxt, &periodic, &hash);
+    }
+}
+
+/// Periodic columns the composition reads.
+pub(crate) const NUM_PERIODIC: usize = hash160::NUM_PERIODIC + secp256k1::NUM_PERIODIC;
+
+/// The composition's periodic columns.
+pub(crate) fn periodic<F: PrimeCharacteristicRing>() -> Vec<Vec<F>> {
+    let mut p = hash160::periodic(hash160::PREIMAGE_LEN);
+    p.extend(secp256k1::periodic());
+    p
+}
+
+/// The composition's constraints, on its own columns (`cur` and `nxt`, each
+/// [`WIDTH`] wide) and periodic columns. `hash` is the five little-endian
+/// words of the key's HASH160: public values here, or another gadget's
+/// columns when composed.
+pub(crate) fn eval<AB: AirBuilder>(
+    builder: &mut AB,
+    cur: &[AB::Expr],
+    nxt: &[AB::Expr],
+    periodic: &[AB::Expr],
+    hash: &[AB::Expr],
+) {
+    {
         let (hp, ep) = periodic.split_at(hash160::NUM_PERIODIC);
-        hash160::eval(builder, &cur[HASH..EC], &nxt[HASH..EC], hp, &hash);
+        hash160::eval(builder, &cur[HASH..EC], &nxt[HASH..EC], hp, hash);
         secp256k1::eval(builder, &cur[EC..], &nxt[EC..], ep);
 
         // Row 0: SHA-256's message words are the compressed key's bytes
@@ -161,10 +185,24 @@ fn trace(
     force_doublings: bool,
 ) -> Result<(RowMajorMatrix<Val>, [u8; 20]), ScalarError> {
     let mut v = Val::zero_vec(TRACE_HEIGHT * WIDTH);
-    let q = secp256k1::fill(&mut v, WIDTH, EC, k, force_doublings)?;
+    let hash = fill(&mut v, WIDTH, 0, k, force_doublings)?;
+    Ok((RowMajorMatrix::new(v, WIDTH), hash))
+}
+
+/// Write the composition's trace for the 256-bit integer `k` (not
+/// range-checked) into columns `offset..offset + WIDTH` of a row-major
+/// matrix of `stride` columns. Returns the HASH160 of the compressed key.
+pub(crate) fn fill(
+    values: &mut [Val],
+    stride: usize,
+    offset: usize,
+    k: &num_bigint::BigUint,
+    force_doublings: bool,
+) -> Result<[u8; 20], ScalarError> {
+    let q = secp256k1::fill(values, stride, offset + EC, k, force_doublings)?;
     let key = secp256k1::compress(&q);
-    hash160::fill(&mut v, WIDTH, HASH, &key);
-    Ok((RowMajorMatrix::new(v, WIDTH), hash160::hash160(&key)))
+    hash160::fill(values, stride, offset + HASH, &key);
+    Ok(hash160::hash160(&key))
 }
 
 const STATEMENT: &str = "keyhash/compressed";

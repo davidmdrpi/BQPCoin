@@ -153,6 +153,48 @@ pub fn sha256_short(msg: &[u8]) -> [u8; 32] {
     out
 }
 
+/// SHA-256 of a message of any length (a plain reference; the gadget
+/// proves one block).
+pub fn sha256(msg: &[u8]) -> [u8; 32] {
+    let mut data = msg.to_vec();
+    data.push(0x80);
+    while data.len() % 64 != 56 {
+        data.push(0);
+    }
+    data.extend_from_slice(&((msg.len() as u64) * 8).to_be_bytes());
+    let mut h = IV;
+    for block in data.chunks(64) {
+        let mut w = [0u32; 64];
+        for (j, word) in w.iter_mut().take(16).enumerate() {
+            *word = u32::from_be_bytes(block[4 * j..4 * j + 4].try_into().unwrap());
+        }
+        for t in 16..64 {
+            w[t] = small_s1(w[t - 2])
+                .wrapping_add(w[t - 7])
+                .wrapping_add(small_s0(w[t - 15]))
+                .wrapping_add(w[t - 16]);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for t in 0..64 {
+            let t1 = hh
+                .wrapping_add(big_s1(e))
+                .wrapping_add(ch(e, f, g))
+                .wrapping_add(K[t])
+                .wrapping_add(w[t]);
+            let t2 = big_s0(a).wrapping_add(maj(a, b, c));
+            (hh, g, f, e, d, c, b, a) = (g, f, e, d.wrapping_add(t1), c, b, a, t1.wrapping_add(t2));
+        }
+        for (x, y) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *x = x.wrapping_add(y);
+        }
+    }
+    let mut out = [0u8; 32];
+    for (i, x) in h.iter().enumerate() {
+        out[4 * i..4 * i + 4].copy_from_slice(&x.to_be_bytes());
+    }
+    out
+}
+
 /// The digest as the AIR's public values: eight big-endian words.
 pub fn digest_words(digest: &[u8; 32]) -> Vec<Val> {
     (0..8)
