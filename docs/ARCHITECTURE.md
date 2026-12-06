@@ -652,7 +652,7 @@ proof depends on whether the public key has been *exposed*.
 
 | Snapshot output | Public key on chain? | What adversary A knows | Sufficient claim proof |
 |---|---|---|---|
-| Unspent, never-reused P2PKH with a **compressed** key, and native P2WPKH | No (only HASH160 of the 33-byte compressed key) | Nothing usable | Knowledge of *k* with HASH160(compress(k·G)) = the output's hash. **The next milestone** |
+| Unspent, never-reused P2PKH with a **compressed** key, and native P2WPKH | No (only HASH160 of the 33-byte compressed key) | Nothing usable | Knowledge of *k* with HASH160(compress(k·G)) = the output's hash. **Built** (`stark::claim`) |
 | Unspent, never-reused P2SH-P2WPKH | No (only HASH160 of the redeem script `0x0014 ‖ HASH160(compressed key)`) | Nothing usable | As above, plus a second HASH160 in the same proof: of the 22-byte redeem script built from the inner hash, which must equal the output's script hash |
 | Unspent, never-reused P2PKH with an **uncompressed** key | No (only HASH160 of the 65-byte key `0x04 ‖ x ‖ y`) | Nothing usable | Knowledge of *k* with HASH160(uncompressed(k·G)) = the output's hash: SHA-256 over two blocks (65 bytes don't fit one) |
 | P2PK, reused addresses, P2TR | Yes (**every P2TR output exposes its tweaked key**) | *k* | Knowledge of a seed or chain code *above a hardened derivation step* |
@@ -834,18 +834,136 @@ every row. Splitting gadgets into separate tables, joined by a lookup or
 permutation argument, is the way to shrink that. It becomes worth doing
 with the much wider secp256k1 gadget.
 
+**The secp256k1 gadget** (`src/stark/secp256k1.rs`) computes k·G and its
+compressed encoding.
+
+*The computation.* The scalar is split into 64 4-bit windows. Row `t`
+adds one public table point to the accumulator: `acc_t = acc_{t+1} + P_t`,
+running from row 65 up to row 0.
+* `P_t = (w + 1)·16^(t−1)·G` for that row's window `w`, chosen from 16
+  periodic candidates by a one-hot. The `+1` keeps every entry finite.
+* The accumulator starts at `S + C`. `S` is an offset point with a
+  hash-derived discrete log. `C = −(Σ 16^i)·G` cancels the `+1`s.
+* Row 0 adds `−S`, so the result, k·G, lands on row 0: the row holding
+  SHA-256's message words. No copy columns are needed.
+
+*Non-native arithmetic.* Each coordinate mod p is 16 limbs of 16 bits,
+held as 8 base-4 digits each, range-checked by `d(d−1)(d−2)(d−3) = 0`.
+* Each addition proves four congruences as integer identities,
+  `A·B + K·p − C = q·p`:
+  * `λ·(x₂ − x₁) ≡ y₂ − y₁`
+  * `inv·(x₂ − x₁) ≡ 1`
+  * `λ² ≡ x₃ + x₁ + x₂`
+  * `λ·(x₁ − x₃) ≡ y₃ + y₁`
+* Each identity is checked limb by limb, with a range-checked quotient
+  and 31 signed, range-checked carries.
+* Every intermediate value stays below 2^40. That is far under the
+  Goldilocks modulus, so the field equations are the integer ones.
+
+*Row 0.* Both coordinates are proven canonical (`v + gap = p − 1`, with
+limb carries), and two bits of y's lowest digit give the parity.
+
+**Doubling is excluded, not assumed away.** Incomplete addition formulas
+leave λ free when the two points coincide. A prover who can steer the
+accumulator could then forge any result, and adversary A can, because it
+computes discrete logs. The `inv` congruence makes every step prove
+`x₁ ≢ x₂`, so each step is the true group sum whatever the prover knows.
+A test builds the trace of a key whose row-1 step *is* a doubling. The
+offset's discrete log is public, so such keys are computable. The test
+fills that row with the *correct* tangent-slope doubling, and checks that
+it is rejected at exactly that row, in the `inv` identity only.
+
+The flip side is completeness. With the offset fixed, exactly three valid
+keys meet an exceptional addition, and the prover refuses them:
+* `−s`: the point at infinity on row 1;
+* `4 − s`: a doubling on row 1;
+* `−2s`: a doubling on row 0, the final `−S`.
+
+Here `s` is the offset's discrete log. Checking every window and both
+signs leaves no others: a row's high windows would have to be a multiple
+of 16^t, which fails from row 2 up. The PR #7 review derived this, and
+it was re-checked independently. Tests force a correct doubling at both
+row 1 and row 0, and each is rejected at that row only.
+
+**What the AIR proves about the scalar.** The windows define an integer
+`K` in [0, 2^256), and the AIR proves the result is `K·G`. It does not
+compare `K` with n.
+* A trace for `n + 1`, or for 2^256 − 1, satisfies every constraint,
+  giving the key of `K mod n`.
+* `0` and `n` need the point at infinity and have no trace.
+* Only the prover's input check requires 0 < k < n.
+
+That suffices for ownership: whenever the result is a point, `K mod n` is
+a valid private key for it. Tests show both sides: the bypass, and the
+refusal. **Before composing with BIP-32,** whose HMAC hashes the 32-byte
+private key, the canonical scalar bytes must be constrained wherever they
+enter the hash.
+
+**Side channels.** The prover-side secp256k1 arithmetic is not
+constant-time. It uses variable-time big integers, branches on scalar
+bits, and indexes tables by secret windows. The public `prove` and
+`public_key` functions say so. Hardening is a prerequisite before real
+wallet keys are used (open problem 10).
+
+**The claim** (`src/stark/claim.rs`) proves "I know a private key `k`
+(0 < k < n) such that HASH160 of the compressed encoding of `k·G` is `h`".
+This is the claim for compressed-key P2PKH and native P2WPKH outputs.
+* One 128-row trace, 3,718 columns: HASH160 (870) next to the secp256k1
+  gadget (2,848).
+* On row 0, SHA-256's first nine message words are bound to the encoding's
+  33 bytes (the prefix `2 + parity`, then x big-endian) and the first
+  padding byte.
+* Tests:
+  * reference keys against `k256`, including k = 1 and n − 1;
+  * out-of-range scalars are refused by the prover, while the AIR alone
+    accepts any integer congruent to a key (`n + 1`, 2^256 − 1);
+  * eleven tamperings each break a constraint (slope, accumulator,
+    inverse, quotient, carry, table choice, non-digit, start, canonical
+    gap, parity);
+  * HASH160 columns consistent for the *other* prefix byte fail only on
+    row 0;
+  * the forced-doubling tests above, at rows 1 and 0;
+  * proofs bind hash, context, profile, statement (a HASH160-preimage
+    proof doesn't verify as a claim) and height.
+
+| Claim proof (release build) | `conjectured-128` (default) | `proven-128` |
+|---|---|---|
+| Plonky3 estimator: conjectured / proven | 128 / 73 bits | 128 / 128 bits |
+| Proof size | ~1.26 MB | ~1.74 MB |
+| Prove / verify | ~0.8 s / ~45 ms | ~2.6 s / ~35 ms |
+
+*Compared with the HASH160-preimage relation.* Both rest on HASH160's
+generic preimage resistance for `h`, but they are not equivalent:
+* **The preimage relation** accepts any 33 bytes, including invalid
+  prefixes and x-coordinates off the curve. Computing discrete logs gives
+  no way to turn such a preimage into a valid key with the same hash.
+* **The claim** pins a valid compressed key and a scalar for it. For
+  adversary A, knowing a *valid* public key and knowing its scalar are
+  interchangeable. So against A the claim adds the key's validity, not
+  secrecy beyond the key's own.
+
+While discrete logs remain hard in practice, the claim also protects
+against anyone who saw the public key off chain (an xpub on a watch-only
+service, a shared PSBT). The same scalar multiplication is required anyway
+for the exposed-HD claim.
+
+*Proof size* is ~1.26 MB, dominated by the gadget's range-checked digits.
+Range checks by lookup would shrink it substantially: Plonky3's
+`p3-batch-stark` offers LogUp lookups across separate tables. So would
+splitting gadgets into tables of their own height. That is the main
+optimisation still open.
+
 **Next,** in order:
-1. secp256k1 scalar multiplication (non-native 256-bit arithmetic): the
-   compressed public key from the private key, inside the proof. Together
-   with HASH160, this completes the claim for **compressed-key P2PKH and
-   native P2WPKH** outputs.
-2. **P2SH-P2WPKH:** a second HASH160 instance over the 22-byte redeem
+1. **P2SH-P2WPKH:** a second HASH160 instance over the 22-byte redeem
    script `0x0014 ‖ HASH160(key)` (one block), bound to the inner hash.
-3. **Uncompressed-key P2PKH:** SHA-256 over two blocks for the 65-byte key,
+2. **Uncompressed-key P2PKH:** SHA-256 over two blocks for the 65-byte key,
    and the uncompressed encoding from the same scalar multiplication.
-4. Consensus: a snapshot commitment, claim transactions and a set of
+3. Consensus: a snapshot commitment, claim transactions and a set of
    claimed outputs.
-5. HMAC-SHA512 for hardened BIP-32 steps: the exposed-HD claim.
+4. HMAC-SHA512 for hardened BIP-32 steps: the exposed-HD claim. It must
+   constrain the canonical private-key bytes it hashes (the scalar gadget
+   alone accepts `K + n`).
+5. Smaller proofs: lookup-based range checks and per-gadget tables.
 
 [2025/2010]: https://eprint.iacr.org/2025/2010
 [Don–Fehr–Majenz, arXiv:2003.05207]: https://arxiv.org/abs/2003.05207
@@ -857,7 +975,7 @@ with the much wider secp256k1 gadget.
 | L1 signatures | SLH-DSA-SHAKE-256s / 192s (128s pending decision) | 64 / 48 B pk | 29,792 / 16,224 B | Hash only | built |
 | Hashes and commitments | SHAKE256-512, domain-separated | — | 64 B | Hash only | built |
 | PoW | SeqMem-SHAKE, M = R = 2^17 | 8 MiB scratchpad | 64 B digest | Hash only | built |
-| BTC claims | ZK FRI-STARK (Plonky3, hiding FRI), Keccak-f / SHAKE256 | BIP-39 seed or *k* | ~370 KB for HASH160 alone; full circuit to be measured | Hash only | proof system, SHA-256, RIPEMD-160 and HASH160 built; secp256k1 next |
+| BTC claims | ZK FRI-STARK (Plonky3, hiding FRI), Keccak-f / SHAKE256 | BIP-39 seed or *k* | ~1.26 MB (compressed-key P2PKH / P2WPKH claim) | Hash only | compressed-key P2PKH / P2WPKH claim built; P2SH-P2WPKH, uncompressed keys and consensus next |
 | P2P ephemeral KEM | FrodoKEM-976-SHAKE ⊕ HQC-192 | 20.1 KB | 24.8 KB | Plain LWE ∨ QC syndrome decoding | built |
 | P2P identity | SLH-DSA-SHAKE-192s | 48 B | 16,224 B per handshake | Hash only | built |
 | P2P records | ChaCha20-Poly1305 | 2 × 32 B keys | +16 B per record | Symmetric | built |
@@ -886,3 +1004,7 @@ with the much wider secp256k1 gadget.
    supported.
 9. **Independent review of the KEM crates,** including constant-time
    testing (§5).
+10. **Side-channel hardening of the claim prover** (§6). Its secp256k1
+    arithmetic uses variable-time big integers, branches on scalar bits
+    and indexes tables by secret windows. It must be constant-time before
+    real wallet keys are used.

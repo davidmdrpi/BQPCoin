@@ -84,16 +84,14 @@ impl<F: PrimeCharacteristicRing + Sync> BaseAir<F> for Hash160Air {
     }
 
     fn num_periodic_columns(&self) -> usize {
-        sha256::NUM_PERIODIC + ripemd160::NUM_PERIODIC
+        NUM_PERIODIC
     }
 
     fn periodic_columns(&self) -> Cow<'_, [Vec<F>]>
     where
         F: Clone,
     {
-        let mut p = sha256::periodic(PREIMAGE_LEN);
-        p.extend(ripemd160::periodic());
-        Cow::Owned(p)
+        Cow::Owned(periodic())
     }
 }
 
@@ -108,6 +106,31 @@ impl<AB: AirBuilder> Air<AB> for Hash160Air {
             .map(|&x| x.into())
             .collect();
         let hash: Vec<AB::Expr> = builder.public_values().iter().map(|&x| x.into()).collect();
+        eval(builder, &cur, &nxt, &periodic, &hash);
+    }
+}
+
+/// Periodic columns the composition reads.
+pub(crate) const NUM_PERIODIC: usize = sha256::NUM_PERIODIC + ripemd160::NUM_PERIODIC;
+
+/// The composition's periodic columns.
+pub(crate) fn periodic<F: PrimeCharacteristicRing>() -> Vec<Vec<F>> {
+    let mut p = sha256::periodic(PREIMAGE_LEN);
+    p.extend(ripemd160::periodic());
+    p
+}
+
+/// The composition's constraints, on its own columns (`cur` and `nxt`, each
+/// [`WIDTH`] wide) and periodic columns. `hash` is the five little-endian
+/// HASH160 words to check: public values here, or another gadget's columns.
+pub(crate) fn eval<AB: AirBuilder>(
+    builder: &mut AB,
+    cur: &[AB::Expr],
+    nxt: &[AB::Expr],
+    periodic: &[AB::Expr],
+    hash: &[AB::Expr],
+) {
+    {
         let m = |i: usize| cur[RMD + ripemd160::cols::M + i].dup();
 
         // The link: boolean bits decomposing RIPEMD-160's message words 0-7.
@@ -139,7 +162,7 @@ impl<AB: AirBuilder> Air<AB> for Hash160Air {
         }
         let (sp, rp) = periodic.split_at(sha256::NUM_PERIODIC);
         sha256::eval(builder, &cur[SHA..RMD], &nxt[SHA..RMD], sp, &digest);
-        ripemd160::eval(builder, &cur[RMD..LINK], &nxt[RMD..LINK], rp, &hash);
+        ripemd160::eval(builder, &cur[RMD..LINK], &nxt[RMD..LINK], rp, hash);
     }
 }
 
@@ -158,16 +181,43 @@ pub fn trace_with_ripemd_input(
     ripemd_input: &[u8; 32],
 ) -> RowMajorMatrix<Val> {
     let mut v = Val::zero_vec(TRACE_HEIGHT * WIDTH);
-    sha256::fill(&mut v, WIDTH, SHA, preimage);
+    fill_with_ripemd_input(&mut v, WIDTH, 0, preimage, ripemd_input);
+    RowMajorMatrix::new(v, WIDTH)
+}
+
+/// Write the composition's trace for `preimage` into columns `offset..offset
+/// + WIDTH` of a row-major matrix of `stride` columns.
+pub(crate) fn fill(
+    values: &mut [Val],
+    stride: usize,
+    offset: usize,
+    preimage: &[u8; PREIMAGE_LEN],
+) {
+    fill_with_ripemd_input(
+        values,
+        stride,
+        offset,
+        preimage,
+        &sha256::sha256_short(preimage),
+    );
+}
+
+fn fill_with_ripemd_input(
+    values: &mut [Val],
+    stride: usize,
+    offset: usize,
+    preimage: &[u8; PREIMAGE_LEN],
+    ripemd_input: &[u8; 32],
+) {
+    sha256::fill(values, stride, offset + SHA, preimage);
     let m = ripemd160::padded_block(ripemd_input);
-    ripemd160::fill(&mut v, WIDTH, RMD, &m);
+    ripemd160::fill(values, stride, offset + RMD, &m);
     for t in 0..TRACE_HEIGHT {
-        let row = &mut v[t * WIDTH..(t + 1) * WIDTH];
+        let row = &mut values[t * stride + offset..t * stride + offset + WIDTH];
         for (i, &w) in m.iter().take(8).enumerate() {
             put_bits(row, LINK + 32 * i, w as u64, 32);
         }
     }
-    RowMajorMatrix::new(v, WIDTH)
 }
 
 const STATEMENT: &str = "hash160/preimage33";
