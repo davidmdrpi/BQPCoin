@@ -129,7 +129,7 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `src/stark/config.rs` | The claim proof configuration: Goldilocks⁵, Keccak-f commitments, SHAKE256 transcript, hiding FRI |
 | `src/stark/sha256.rs` | SHA-256 AIR gadget (one block) and the preimage-knowledge statement |
 | `src/stark/ripemd160.rs` | RIPEMD-160 AIR gadget (one block, both lines) |
-| `src/stark/hash160.rs` | HASH160 = RIPEMD-160(SHA-256) of a 33-byte public key: the composed AIR and its statement |
+| `src/stark/hash160.rs` | HASH160 = RIPEMD-160(SHA-256) of a 33-byte input: the composed AIR, and knowledge of a 33-byte HASH160 preimage (key validity not checked) |
 | `tests/chain.rs` | Tests: payments, double-spends, forgeries, replay, reorgs, invalid branches, bad PoW, retargeting, sync helpers |
 | `tests/storage.rs` | Persistence: restart, reorg after restart, invalid status, failure injection, network binding |
 | `tests/stark.rs` | Claim proofs: SHA-256 against `sha2`, AIR soundness under tampering, statement and profile binding, security estimates, hiding budget, proof height and encoding, timings |
@@ -161,8 +161,10 @@ Details and status are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 1. A zero-knowledge FRI-STARK proof of seed possession for claiming BTC
    snapshot balances without ECDSA. In progress: the proof system and the
-   SHA-256, RIPEMD-160 and HASH160 gadgets are built; secp256k1 and the
-   consensus side come next.
+   SHA-256, RIPEMD-160 and HASH160 gadgets are built. Next comes secp256k1,
+   which completes the claim for compressed-key P2PKH and native P2WPKH.
+   Then P2SH-P2WPKH (a nested HASH160 of the redeem script), uncompressed-key
+   P2PKH (two-block SHA-256), and the consensus side.
 2. A block-wide STARK aggregating SLH-DSA signatures, for throughput.
 3. Hash-based multisig and timelock scripts.
 4. Re-tuning PoW parameters from concrete quantum resource estimates.

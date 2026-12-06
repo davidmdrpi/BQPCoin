@@ -1,12 +1,12 @@
-//! The RIPEMD-160 gadget and the HASH160 statement: reference hashes,
-//! soundness of the AIRs under tampering, the statement's bindings, and the
-//! security estimates.
+//! The RIPEMD-160 gadget and the HASH160 relation (knowledge of a 33-byte
+//! HASH160 preimage): reference hashes, soundness of the AIRs under
+//! tampering, the statement's bindings, and the security estimates.
 
 use bqpcoin::stark::config::{
     COLLISION_RESISTANCE_BITS, CONJECTURED_128, Challenge, DEFAULT_PROFILE, FriProfile,
     NUM_RANDOM_CODEWORDS, PROVEN_128, TARGET_SECURITY_BITS, Val,
 };
-use bqpcoin::stark::hash160::{self, Hash160Air, PUBKEY_LEN, generate_trace};
+use bqpcoin::stark::hash160::{self, Hash160Air, PREIMAGE_LEN, generate_trace};
 use bqpcoin::stark::ripemd160::{self, Ripemd160BlockAir, block_trace, ripemd160_short};
 use bqpcoin::stark::sha256::sha256_short;
 use bqpcoin::stark::{StarkError, StarkProof, TRACE_HEIGHT};
@@ -26,10 +26,12 @@ fn msg(len: usize, seed: u8) -> Vec<u8> {
         .collect()
 }
 
-/// A deterministic compressed-key-shaped input.
-fn pubkey(seed: u8) -> [u8; PUBKEY_LEN] {
-    let mut k = [0u8; PUBKEY_LEN];
-    k.copy_from_slice(&msg(PUBKEY_LEN, seed));
+/// A deterministic 33-byte preimage, *shaped* like a compressed key (prefix
+/// 0x02 or 0x03) but generally not a valid one: its x-coordinate need not
+/// be on secp256k1 (`preimage(1)`'s isn't). The relation doesn't check.
+fn preimage(seed: u8) -> [u8; PREIMAGE_LEN] {
+    let mut k = [0u8; PREIMAGE_LEN];
+    k.copy_from_slice(&msg(PREIMAGE_LEN, seed));
     k[0] = 0x02 | (seed & 1);
     k
 }
@@ -65,7 +67,7 @@ fn reference_ripemd160_matches_known_vectors_and_the_ripemd_crate() {
 #[test]
 fn reference_hash160_matches_sha2_then_ripemd() {
     for seed in 0..8 {
-        let k = pubkey(seed);
+        let k = preimage(seed);
         let sha = sha2::Sha256::digest(k);
         let expect: [u8; 20] = ripemd::Ripemd160::digest(sha).into();
         assert_eq!(hash160::hash160(&k), expect);
@@ -159,7 +161,7 @@ fn h160_violations(trace: &RowMajorMatrix<Val>, hash: &[u8; 20]) -> usize {
 #[test]
 fn hash160_honest_traces_satisfy_every_constraint() {
     for seed in [0, 1, 7] {
-        let k = pubkey(seed);
+        let k = preimage(seed);
         assert_eq!(
             h160_violations(&generate_trace(&k), &hash160::hash160(&k)),
             0
@@ -173,7 +175,7 @@ fn hash160_honest_traces_satisfy_every_constraint() {
 fn hash160_tampering_violates_constraints() {
     use bqpcoin::stark::hash160::cols::{LINK, RMD, SHA};
     use ripemd160::cols as r;
-    let k = pubkey(9);
+    let k = preimage(9);
     let hash = hash160::hash160(&k);
     let honest = generate_trace(&k);
     let w = hash160::WIDTH;
@@ -240,7 +242,7 @@ fn hash160_tampering_violates_constraints() {
 /// fails exactly at the SHA-256 digest check on row 64, and nowhere else.
 #[test]
 fn hash160_link_binds_sha256_output_to_ripemd160_input() {
-    let k = pubkey(10);
+    let k = preimage(10);
     let mut other = sha256_short(&k);
     other[7] ^= 0x10;
     let trace = hash160::trace_with_ripemd_input(&k, &other);
@@ -264,9 +266,43 @@ fn hash160_link_binds_sha256_output_to_ripemd160_input() {
     assert_eq!(h160_violations(&honest, &hash160::hash160(&k)), 0);
 }
 
+/// The relation is knowledge of *some* 33-byte HASH160 preimage. It
+/// doesn't check that the bytes are a compressed key. Two inputs that are
+/// not keys prove and verify:
+/// * `preimage(1)` has a valid prefix (0x03), but its x-coordinate isn't on
+///   secp256k1: x³ + 7 is a non-residue mod p (checked with Euler's
+///   criterion while reviewing PR #6);
+/// * an input with an impossible prefix byte (0x05).
+///
+/// Key validity will come from deriving the encoding from the private
+/// scalar in-proof.
+#[test]
+fn the_relation_does_not_check_key_validity() {
+    let mut bad_prefix = preimage(6);
+    bad_prefix[0] = 0x05;
+    for not_a_key in [preimage(1), bad_prefix] {
+        let hash = hash160::hash160(&not_a_key);
+        let proof = hash160::prove(&not_a_key, CONTEXT).unwrap();
+        hash160::verify(&hash, CONTEXT, &proof).unwrap();
+    }
+}
+
+/// `expected_degree_bits` moved to `stark`, and `sha256` re-exports it so
+/// the old import path still works.
+#[test]
+fn sha256_reexports_expected_degree_bits() {
+    use bqpcoin::stark::config::config;
+    let cfg = config("any", b"");
+    assert_eq!(
+        bqpcoin::stark::sha256::expected_degree_bits(&cfg),
+        bqpcoin::stark::expected_degree_bits(&cfg)
+    );
+    assert_eq!(bqpcoin::stark::sha256::TRACE_HEIGHT, TRACE_HEIGHT);
+}
+
 #[test]
 fn proves_and_verifies_knowledge_of_a_hash160_preimage() {
-    let k = pubkey(2);
+    let k = preimage(2);
     let hash = hash160::hash160(&k);
     let proof = hash160::prove(&k, CONTEXT).unwrap();
     hash160::verify(&hash, CONTEXT, &proof).unwrap();
@@ -274,13 +310,13 @@ fn proves_and_verifies_knowledge_of_a_hash160_preimage() {
     let decoded = StarkProof::from_bytes(&bytes).unwrap();
     hash160::verify(&hash, CONTEXT, &decoded).unwrap();
     // Neither the key nor its SHA-256 appears in the proof.
-    assert!(!bytes.windows(PUBKEY_LEN).any(|w| w == k));
+    assert!(!bytes.windows(PREIMAGE_LEN).any(|w| w == k));
     assert!(!bytes.windows(32).any(|w| w == sha256_short(&k)));
 }
 
 #[test]
 fn hash160_proof_is_bound_to_hash_context_profile_and_height() {
-    let k = pubkey(3);
+    let k = preimage(3);
     let hash = hash160::hash160(&k);
     let mut proof = hash160::prove(&k, CONTEXT).unwrap();
     let mut wrong = hash;
@@ -328,7 +364,7 @@ fn estimate(profile: &FriProfile, degree_bits: usize) -> (usize, usize) {
 #[test]
 fn hash160_meets_the_security_targets_under_both_profiles() {
     assert_eq!(DEFAULT_PROFILE, CONJECTURED_128);
-    let k = pubkey(4);
+    let k = preimage(4);
     let hash = hash160::hash160(&k);
     for profile in [CONJECTURED_128, PROVEN_128] {
         let t = std::time::Instant::now();
@@ -359,7 +395,7 @@ fn a_profile_over_the_hiding_budget_is_refused() {
         ..CONJECTURED_128
     };
     assert!(matches!(
-        hash160::prove_with(&doubled, &pubkey(5), CONTEXT),
+        hash160::prove_with(&doubled, &preimage(5), CONTEXT),
         Err(StarkError::Profile(_))
     ));
 }

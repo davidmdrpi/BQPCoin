@@ -652,7 +652,9 @@ proof depends on whether the public key has been *exposed*.
 
 | Snapshot output | Public key on chain? | What adversary A knows | Sufficient claim proof |
 |---|---|---|---|
-| Unspent, never-reused P2PKH / P2WPKH / P2SH-P2WPKH | No (only HASH160) | Nothing usable | Knowledge of *k* with HASH160(k·G) = address |
+| Unspent, never-reused P2PKH with a **compressed** key, and native P2WPKH | No (only HASH160 of the 33-byte compressed key) | Nothing usable | Knowledge of *k* with HASH160(compress(k·G)) = the output's hash. **The next milestone** |
+| Unspent, never-reused P2SH-P2WPKH | No (only HASH160 of the redeem script `0x0014 ‖ HASH160(compressed key)`) | Nothing usable | As above, plus a second HASH160 in the same proof: of the 22-byte redeem script built from the inner hash, which must equal the output's script hash |
+| Unspent, never-reused P2PKH with an **uncompressed** key | No (only HASH160 of the 65-byte key `0x04 ‖ x ‖ y`) | Nothing usable | Knowledge of *k* with HASH160(uncompressed(k·G)) = the output's hash: SHA-256 over two blocks (65 bytes don't fit one) |
 | P2PK, reused addresses, P2TR | Yes (**every P2TR output exposes its tweaked key**) | *k* | Knowledge of a seed or chain code *above a hardened derivation step* |
 | Exposed, non-HD (raw random keys, early wallets) | Yes | *k*, which is everything | **None exists**: indistinguishable from the thief (your open problem 1) |
 
@@ -792,8 +794,15 @@ The step's output `T` is the next row's `b`, so it needs no columns of
 its own. The gadget leaves the message to its caller. A test-only harness,
 with block and digest public, checks it on its own.
 
-**HASH160** (`src/stark/hash160.rs`) proves "I know a 33-byte public key
-whose HASH160 is `h`". It is the hash half of the unexposed-output claim.
+**HASH160** (`src/stark/hash160.rs`) proves **knowledge of a 33-byte
+HASH160 preimage**: "I know 33 bytes whose HASH160 is `h`".
+* The AIR fixes the length and checks both hashes. It does **not** check
+  that the input is a valid compressed secp256k1 key: neither the prefix
+  byte nor that the x-coordinate is on the curve. A test proves the
+  relation for an off-curve x-coordinate and for a 0x05 prefix.
+* It is the hash half of the claim for compressed-key P2PKH and native
+  P2WPKH outputs. Key validity comes from the next gadget, which derives
+  the compressed encoding from the private scalar inside the same proof.
 * One 128-row trace holds three column groups side by side, 870 columns in
   all: the SHA-256 gadget (its padding fixed for 33 bytes), the RIPEMD-160
   gadget, and 256 link bits.
@@ -809,7 +818,7 @@ Tests:
 * tampering with either gadget, its padding or the link breaks a
   constraint;
 * a trace whose RIPEMD-160 half is fully consistent, but for an input other
-  than the key's SHA-256, fails **only** at the row-64 digest check: the
+  than the preimage's SHA-256, fails **only** at the row-64 digest check: the
   link alone binds the two hashes;
 * proofs bind hash, context, profile, statement and height.
 
@@ -827,11 +836,16 @@ with the much wider secp256k1 gadget.
 
 **Next,** in order:
 1. secp256k1 scalar multiplication (non-native 256-bit arithmetic): the
-   public key from the private key, inside the proof. Together with HASH160,
-   this completes the unexposed-output claim.
-2. Consensus: a snapshot commitment, claim transactions and a set of
+   compressed public key from the private key, inside the proof. Together
+   with HASH160, this completes the claim for **compressed-key P2PKH and
+   native P2WPKH** outputs.
+2. **P2SH-P2WPKH:** a second HASH160 instance over the 22-byte redeem
+   script `0x0014 ‖ HASH160(key)` (one block), bound to the inner hash.
+3. **Uncompressed-key P2PKH:** SHA-256 over two blocks for the 65-byte key,
+   and the uncompressed encoding from the same scalar multiplication.
+4. Consensus: a snapshot commitment, claim transactions and a set of
    claimed outputs.
-3. HMAC-SHA512 for hardened BIP-32 steps: the exposed-HD claim.
+5. HMAC-SHA512 for hardened BIP-32 steps: the exposed-HD claim.
 
 [2025/2010]: https://eprint.iacr.org/2025/2010
 [Don–Fehr–Majenz, arXiv:2003.05207]: https://arxiv.org/abs/2003.05207

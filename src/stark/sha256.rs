@@ -47,10 +47,11 @@ use p3_air::{Air, AirBuilder, BaseAir, WindowAccess};
 use p3_field::{Dup, PrimeCharacteristicRing};
 use p3_matrix::dense::RowMajorMatrix;
 
-pub use super::TRACE_HEIGHT;
+// Re-exported so existing `sha256::` import paths keep working.
 use super::config::{DEFAULT_PROFILE, FriProfile, Val};
 use super::util::{put_bits, word};
 use super::{StarkError, StarkProof, prove_air, verify_air};
+pub use super::{TRACE_HEIGHT, expected_degree_bits};
 
 /// The longest message that fits one block with its padding.
 pub const MAX_MSG_LEN: usize = 55;

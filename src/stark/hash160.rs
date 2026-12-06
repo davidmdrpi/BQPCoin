@@ -1,9 +1,19 @@
-//! HASH160 — RIPEMD-160(SHA-256(·)) — of a 33-byte compressed public key,
-//! and the statement "I know a public key whose HASH160 is `h`".
+//! HASH160 — RIPEMD-160(SHA-256(·)) — of a 33-byte input, and the relation
+//! **knowledge of a 33-byte HASH160 preimage**: "I know 33 bytes whose
+//! HASH160 is `h`".
 //!
-//! This is the hash half of the unexposed-output claim (§6): a P2PKH or
-//! P2WPKH output commits to HASH160 of the public key. A later gadget
-//! derives the public key from a private key inside the same proof.
+//! # What is and isn't proven
+//!
+//! The AIR fixes the input length and checks both hashes, nothing more. It
+//! does **not** check that the input is a valid compressed secp256k1 key:
+//! neither the prefix byte (0x02 or 0x03) nor that the x-coordinate is on
+//! the curve. Any 33 bytes with the right HASH160 satisfy it.
+//!
+//! That is enough for its role. It is the hash half of the claim for
+//! compressed-key P2PKH and native P2WPKH outputs (ARCHITECTURE.md §6),
+//! which commit to HASH160 of a 33-byte compressed key. Key validity will
+//! come from the next gadget, which derives the compressed encoding from
+//! the private scalar inside the same proof.
 //!
 //! # Composition
 //!
@@ -12,7 +22,7 @@
 //!
 //! | columns | content |
 //! |---|---|
-//! | the SHA-256 gadget | SHA-256 of the 33-byte key, its padding fixed for that length |
+//! | the SHA-256 gadget | SHA-256 of the 33-byte input, its padding fixed for that length |
 //! | the RIPEMD-160 gadget | RIPEMD-160 of the 32-byte SHA-256 digest |
 //! | `link` | the bits of RIPEMD-160's message words 0-7 |
 //!
@@ -33,8 +43,11 @@ use super::config::{DEFAULT_PROFILE, FriProfile, Val};
 use super::util::{put_bits, word};
 use super::{StarkError, StarkProof, TRACE_HEIGHT, prove_air, ripemd160, sha256, verify_air};
 
-/// A compressed secp256k1 public key.
-pub const PUBKEY_LEN: usize = 33;
+/// The input length the relation fixes.
+pub const PREIMAGE_LEN: usize = 33;
+/// The length of a compressed secp256k1 public key, the intended input.
+/// The relation doesn't check that the input is one.
+pub const PUBKEY_LEN: usize = PREIMAGE_LEN;
 
 /// Column offsets of the composed trace.
 pub mod cols {
@@ -57,7 +70,7 @@ pub fn hash160(msg: &[u8]) -> [u8; 20] {
     ripemd160::ripemd160_short(&sha256::sha256_short(msg))
 }
 
-/// HASH160 of a 33-byte public key.
+/// HASH160 of a 33-byte input, with the hash as the public values.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Hash160Air;
 
@@ -78,7 +91,7 @@ impl<F: PrimeCharacteristicRing + Sync> BaseAir<F> for Hash160Air {
     where
         F: Clone,
     {
-        let mut p = sha256::periodic(PUBKEY_LEN);
+        let mut p = sha256::periodic(PREIMAGE_LEN);
         p.extend(ripemd160::periodic());
         Cow::Owned(p)
     }
@@ -130,22 +143,22 @@ impl<AB: AirBuilder> Air<AB> for Hash160Air {
     }
 }
 
-/// The trace proving knowledge of `pubkey`.
-pub fn generate_trace(pubkey: &[u8; PUBKEY_LEN]) -> RowMajorMatrix<Val> {
-    trace_with_ripemd_input(pubkey, &sha256::sha256_short(pubkey))
+/// The trace proving knowledge of `preimage`.
+pub fn generate_trace(preimage: &[u8; PREIMAGE_LEN]) -> RowMajorMatrix<Val> {
+    trace_with_ripemd_input(preimage, &sha256::sha256_short(preimage))
 }
 
-/// A trace whose SHA-256 half hashes `pubkey` and whose RIPEMD-160 half
+/// A trace whose SHA-256 half hashes `preimage` and whose RIPEMD-160 half
 /// (and link) hashes `ripemd_input`. Each half is internally consistent;
 /// only a mismatched input makes it invalid. For testing that the link is
 /// what binds the two.
 #[doc(hidden)]
 pub fn trace_with_ripemd_input(
-    pubkey: &[u8; PUBKEY_LEN],
+    preimage: &[u8; PREIMAGE_LEN],
     ripemd_input: &[u8; 32],
 ) -> RowMajorMatrix<Val> {
     let mut v = Val::zero_vec(TRACE_HEIGHT * WIDTH);
-    sha256::fill(&mut v, WIDTH, SHA, pubkey);
+    sha256::fill(&mut v, WIDTH, SHA, preimage);
     let m = ripemd160::padded_block(ripemd_input);
     ripemd160::fill(&mut v, WIDTH, RMD, &m);
     for t in 0..TRACE_HEIGHT {
@@ -157,18 +170,20 @@ pub fn trace_with_ripemd_input(
     RowMajorMatrix::new(v, WIDTH)
 }
 
-const STATEMENT: &str = "hash160/pubkey33";
+const STATEMENT: &str = "hash160/preimage33";
 
-/// Prove knowledge of a public key with the given HASH160, revealing only
-/// the hash, bound to `context`, under the default profile.
-pub fn prove(pubkey: &[u8; PUBKEY_LEN], context: &[u8]) -> Result<StarkProof, StarkError> {
-    prove_with(&DEFAULT_PROFILE, pubkey, context)
+/// Prove knowledge of a 33-byte HASH160 preimage, revealing only its
+/// HASH160, bound to `context`, under the default profile. The preimage is
+/// meant to be a compressed public key, but the proof doesn't attest that
+/// it is one (see the module docs).
+pub fn prove(preimage: &[u8; PREIMAGE_LEN], context: &[u8]) -> Result<StarkProof, StarkError> {
+    prove_with(&DEFAULT_PROFILE, preimage, context)
 }
 
 /// [`prove`] under a given FRI profile.
 pub fn prove_with(
     profile: &FriProfile,
-    pubkey: &[u8; PUBKEY_LEN],
+    preimage: &[u8; PREIMAGE_LEN],
     context: &[u8],
 ) -> Result<StarkProof, StarkError> {
     prove_air(
@@ -176,13 +191,14 @@ pub fn prove_with(
         STATEMENT,
         context,
         &Hash160Air,
-        generate_trace(pubkey),
-        &ripemd160::digest_words(&hash160(pubkey)),
+        generate_trace(preimage),
+        &ripemd160::digest_words(&hash160(preimage)),
     )
 }
 
-/// Verify a proof that its prover knows a public key whose HASH160 is
-/// `hash`, made for `context`, under the default profile.
+/// Verify a proof that its prover knows 33 bytes whose HASH160 is `hash`,
+/// made for `context`, under the default profile. A valid proof says
+/// nothing about whether those bytes are a valid public key.
 pub fn verify(hash: &[u8; 20], context: &[u8], proof: &StarkProof) -> Result<(), StarkError> {
     verify_with(&DEFAULT_PROFILE, hash, context, proof)
 }
