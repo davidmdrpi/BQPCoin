@@ -131,13 +131,15 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `src/stark/ripemd160.rs` | RIPEMD-160 AIR gadget (one block, both lines) |
 | `src/stark/secp256k1.rs` | secp256k1 fixed-base k·G gadget: non-native mod-p arithmetic (base-4 digit range checks, limb identities with carries), doubling-free additions, canonical compressed encoding |
 | `src/stark/claim.rs` | The compressed-key P2PKH / P2WPKH claim: HASH160 composed with k·G |
+| `src/snapshot.rs` | BTC snapshot eligibility: a revealed public key (either encoding) exposes its outputs in every format (P2PKH both encodings, P2WPKH, P2SH-P2WPKH) |
 | `src/stark/p2sh_p2wpkh.rs` | The P2SH-P2WPKH claim: the key-hash claim, a constant link, and HASH160 of the redeem script |
 | `src/stark/hash160.rs` | HASH160 = RIPEMD-160(SHA-256) of a 33-byte input: the composed AIR, and knowledge of a 33-byte HASH160 preimage (key validity not checked) |
 | `tests/chain.rs` | Tests: payments, double-spends, forgeries, replay, reorgs, invalid branches, bad PoW, retargeting, sync helpers |
 | `tests/storage.rs` | Persistence: restart, reorg after restart, invalid status, failure injection, network binding |
 | `tests/stark.rs` | Claim proofs: SHA-256 against `sha2`, AIR soundness under tampering, statement and profile binding, security estimates, hiding budget, proof height and encoding, timings |
 | `tests/hash160.rs` | RIPEMD-160 and HASH160: references against `ripemd`/`sha2`, tampering, the SHA-256 to RIPEMD-160 link, statement binding, security estimates |
-| `tests/p2sh_p2wpkh.rs` | P2SH-P2WPKH: the BIP143 vector, references, the key-hash link isolated, tampering, statement binding, security estimates |
+| `tests/p2sh_p2wpkh.rs` | P2SH-P2WPKH: the BIP143 vector, references, the key-hash link isolated at both ends, booleanity isolated, tampering, statement binding, security estimates |
+| `tests/snapshot.rs` | Snapshot eligibility: multi-block SHA-256 and key parsing against `sha2`/`k256`, per-format output hashes, one spent output exposing the key's untouched outputs |
 | `tests/claim.rs` | secp256k1 and the claim: references against `k256`, tampering, a correct-but-forbidden doubling, encoding link, statement binding, security estimates |
 | `tests/p2p.rs` | Networking tests over localhost: sync, batched headers, tx/block relay, multi-hop, cross-node reorg, identity pinning, banning, discovery, seeds, anchors, address flooding, block-relay-only links, feelers, inbound eviction, false-claim correction |
 

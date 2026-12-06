@@ -135,11 +135,12 @@ fn tampering_violates_constraints() {
             edit(&[(30, LINK + 5, 1 - get(30, LINK + 5))]),
         ),
         // The script's first word must be 0x00 0x14 ‖ key-hash bytes 0-1.
+        // (This also breaks SHA-256's own decompositions; the isolated test
+        // of the row-0 binding is `the_link_binds_the_script_message`.)
         (
             "the script's version bytes",
             edit(&[(0, sha_w0, get(0, sha_w0) ^ (1 << 16))]),
         ),
-        ("a non-boolean link bit", edit(&[(3, LINK + 100, 2)])),
     ];
     for (what, trace) in cases {
         assert!(!violations(&trace, &hash).is_empty(), "undetected: {what}");
@@ -153,6 +154,63 @@ fn tampering_violates_constraints() {
     // The key hash itself is not the script hash.
     let key_hash = claim::key_hash(&k).unwrap();
     assert!(!violations(&honest, &key_hash).is_empty());
+}
+
+/// The other end of the link. Keep the key-hash claim and the link
+/// honest, and replace only the script columns, on every row, with a fully
+/// consistent HASH160 of a *different* redeem script. Check against that
+/// script's hash. Only the row-0 binding (link bytes = outer message) can
+/// fail.
+#[test]
+fn the_link_binds_the_script_message() {
+    use p2sh_p2wpkh::cols::SCRIPT;
+    let k = key(10);
+    let mut trace = generate_trace(&k).unwrap();
+    let mut other = claim::key_hash(&k).unwrap();
+    other[2] ^= 0x40;
+    let (substitute, substitute_hash) = p2sh_p2wpkh::trace_with_key_hash(&k, other).unwrap();
+    let w = p2sh_p2wpkh::WIDTH;
+    for row in 0..TRACE_HEIGHT {
+        let r = row * w;
+        trace.values[r + SCRIPT..r + w].copy_from_slice(&substitute.values[r + SCRIPT..r + w]);
+    }
+    let v = violations(&trace, &substitute_hash);
+    assert!(!v.is_empty(), "a substituted redeem script was accepted");
+    assert!(v.iter().all(|f| f.row == 0), "{v:?}");
+}
+
+/// Booleanity on its own. On every row, two adjacent bits of one link byte
+/// become b₀' = b₀ + 2 and b₁' = b₁ − 1 (field arithmetic). The byte's value
+/// b₀ + 2b₁ is unchanged, so both hash links and the row-to-row constancy
+/// still hold. Only the boolean constraints can reject it: two per row.
+#[test]
+fn link_bits_must_be_boolean() {
+    use p2sh_p2wpkh::cols::LINK;
+    let k = key(11);
+    let hash = p2sh_p2wpkh::script_hash(&k).unwrap();
+    let mut trace = generate_trace(&k).unwrap();
+    let w = p2sh_p2wpkh::WIDTH;
+    let at = LINK + 8 * 7; // byte 7, bits 0 and 1
+    for row in 0..TRACE_HEIGHT {
+        trace.values[row * w + at] += Val::TWO;
+        trace.values[row * w + at + 1] -= Val::ONE;
+    }
+    let failures = check_all_constraints(
+        &ScriptHashAir,
+        &trace,
+        &ripemd160::digest_words(&hash),
+        None,
+    )
+    .failures;
+    assert_eq!(
+        failures.len(),
+        2 * TRACE_HEIGHT,
+        "{:?}",
+        &failures[..4.min(failures.len())]
+    );
+    for row in 0..TRACE_HEIGHT {
+        assert_eq!(failures.iter().filter(|f| f.row == row).count(), 2);
+    }
 }
 
 #[test]

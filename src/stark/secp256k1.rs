@@ -209,6 +209,52 @@ pub fn compress(pt: &Affine) -> [u8; 33] {
     out
 }
 
+/// The 65-byte uncompressed encoding, `0x04 ‖ x ‖ y`.
+pub fn uncompress(pt: &Affine) -> [u8; 65] {
+    let mut out = [0u8; 65];
+    out[0] = 0x04;
+    let (x, y) = (pt.x.to_bytes_be(), pt.y.to_bytes_be());
+    out[33 - x.len()..33].copy_from_slice(&x);
+    out[65 - y.len()..].copy_from_slice(&y);
+    out
+}
+
+/// Whether `(x, y)` is a point of the curve, with canonical coordinates.
+fn on_curve(pt: &Affine) -> bool {
+    let p = field_modulus();
+    &pt.x < p && &pt.y < p && (&pt.y * &pt.y) % p == (&pt.x * &pt.x * &pt.x + 7u32) % p
+}
+
+/// Parse a public key in either SEC1 encoding (33-byte compressed or
+/// 65-byte uncompressed), checking that it is a curve point.
+pub fn parse_public_key(bytes: &[u8]) -> Option<Affine> {
+    let p = field_modulus();
+    match (bytes.len(), bytes.first()?) {
+        (33, 0x02 | 0x03) => {
+            let x = BigUint::from_bytes_be(&bytes[1..]);
+            if &x >= p {
+                return None;
+            }
+            // p ≡ 3 (mod 4), so a square root of r is r^((p + 1) / 4).
+            let r = (&x * &x * &x + 7u32) % p;
+            let mut y = r.modpow(&((p + 1u32) >> 2), p);
+            if y.bit(0) != (bytes[0] == 0x03) {
+                y = (p - &y) % p;
+            }
+            let pt = Affine { x, y };
+            on_curve(&pt).then_some(pt)
+        }
+        (65, 0x04) => {
+            let pt = Affine {
+                x: BigUint::from_bytes_be(&bytes[1..33]),
+                y: BigUint::from_bytes_be(&bytes[33..]),
+            };
+            on_curve(&pt).then_some(pt)
+        }
+        _ => None,
+    }
+}
+
 /// The scalar as an integer, if it is a valid private key (1 ≤ k < n).
 pub fn scalar(k: &[u8; 32]) -> Option<BigUint> {
     let k = BigUint::from_bytes_be(k);

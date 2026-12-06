@@ -652,11 +652,36 @@ proof depends on whether the public key has been *exposed*.
 
 | Snapshot output | Public key on chain? | What adversary A knows | Sufficient claim proof |
 |---|---|---|---|
-| Unspent, never-reused P2PKH with a **compressed** key, and native P2WPKH | No (only HASH160 of the 33-byte compressed key) | Nothing usable | Knowledge of *k* with HASH160(compress(k·G)) = the output's hash. **Built** (`stark::claim`) |
-| Unspent, never-reused P2SH-P2WPKH | No (only HASH160 of the redeem script `0x0014 ‖ HASH160(compressed key)`) | Nothing usable | As above, plus a second HASH160 in the same proof: of the 22-byte redeem script built from the inner hash, which must equal the output's script hash. **Built** (`stark::p2sh_p2wpkh`) |
-| Unspent, never-reused P2PKH with an **uncompressed** key | No (only HASH160 of the 65-byte key `0x04 ‖ x ‖ y`) | Nothing usable | Knowledge of *k* with HASH160(uncompressed(k·G)) = the output's hash: SHA-256 over two blocks (65 bytes don't fit one) |
-| P2PK, reused addresses, P2TR | Yes (**every P2TR output exposes its tweaked key**) | *k* | Knowledge of a seed or chain code *above a hardened derivation step* |
+| Unspent P2PKH with a **compressed** key, and native P2WPKH, whose key was **never revealed in any format** | No (only HASH160 of the 33-byte compressed key) | Nothing usable | Knowledge of *k* with HASH160(compress(k·G)) = the output's hash. **Built** (`stark::claim`) |
+| Unspent P2SH-P2WPKH whose key was never revealed in any format | No (only HASH160 of the redeem script `0x0014 ‖ HASH160(compressed key)`) | Nothing usable | As above, plus a second HASH160 in the same proof: of the 22-byte redeem script built from the inner hash, which must equal the output's script hash. **Built** (`stark::p2sh_p2wpkh`) |
+| Unspent P2PKH with an **uncompressed** key, never revealed in any format | No (only HASH160 of the 65-byte key `0x04 ‖ x ‖ y`) | Nothing usable | Knowledge of *k* with HASH160(uncompressed(k·G)) = the output's hash: SHA-256 over two blocks (65 bytes don't fit one) |
+| P2PK, reused addresses, P2TR, and *any* output whose key was revealed by spending an output in another format | Yes (**every P2TR output exposes its tweaked key**) | *k* | Knowledge of a seed or chain code *above a hardened derivation step* |
 | Exposed, non-HD (raw random keys, early wallets) | Yes | *k*, which is everything | **None exists**: indistinguishable from the thief (your open problem 1) |
+
+**Exposure is a property of the key, not the address.** One key controls
+outputs in several formats, all derived from the same public key:
+* P2PKH with the compressed or uncompressed encoding;
+* native P2WPKH;
+* P2SH-P2WPKH.
+
+Spending any one of them reveals the public key, and adversary A computes
+the private key from it. A can then produce a valid claim for every
+*other* output of that key, including ones whose own address was never
+used. So an output is unexposed only if its key was never revealed
+anywhere on chain, in any format.
+
+`src/snapshot.rs` applies this rule ahead of the consensus side. Given
+every public key revealed on chain, in either SEC1 encoding (parsed and
+checked to be on the curve), `snapshot::classify` derives the output hash
+each key determines in all four formats, and flags matching snapshot
+outputs as exposed. Those fall under the exposed-key policy rather than
+the unexposed-output claims.
+
+A regression test covers one key with three outputs. Its legacy P2PKH
+output was spent, revealing the key; its native P2WPKH and P2SH-P2WPKH
+outputs were never touched. All three are flagged, while another key's
+outputs are not. Revealing the *uncompressed* encoding exposes the
+compressed-key formats too.
 
 Refinements to the proposal:
 
@@ -981,10 +1006,17 @@ The public values are the script hash.
   chain before use.
 * **References** against `k256`, `sha2` and `ripemd`.
 * **Honest traces** satisfy every constraint.
-* **The link alone binds the hashes.** A substituted key hash in the link
-  and the script fails only at the row-80 check.
-* **Tampering** (a one-row link bit, the version bytes, a non-boolean bit)
-  breaks a constraint.
+* **The link alone binds the hashes, at both ends:**
+  * a substituted key hash in the link and the script fails only at the
+    row-80 inner check;
+  * honest key and link columns with the *script* columns replaced by a
+    consistent HASH160 of a different redeem script fail only at the
+    row-0 binding.
+* **Booleanity alone:** a paired edit (b₀ + 2, b₁ − 1) on every row keeps
+  each link byte's value, so the links and constancy still hold. It is
+  rejected only by the boolean constraints, two per row.
+* **Tampering** (a one-row link bit, the version bytes) breaks a
+  constraint.
 * **Statement binding:** neither direction verifies against the key-hash
   claim. Neither the private key, the public key nor the key hash appears
   in the proof.
