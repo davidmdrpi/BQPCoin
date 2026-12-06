@@ -32,11 +32,14 @@ p3-symmetric = "=0.9.0-rc.2"
 p3-uni-stark = "=0.9.0-rc.2"
 rand = { version = "0.10", default-features = false, features = ["std_rng"] }
 postcard = { version = "1", default-features = false, features = ["alloc"] }
+# Witness generation for the secp256k1 gadget (prover-side big integers).
+num-bigint = "0.4"
 
 [dev-dependencies]
 # Only to cross-check the hashes the claim circuits prove.
 sha2 = "0.10"
 ripemd = "0.1"
+k256 = { version = "0.13", default-features = false, features = ["arithmetic"] }
 
 # SLH-DSA is far too slow unoptimised; always optimise dependencies,
 # even in debug and test builds.
