@@ -348,6 +348,7 @@ fn intra_block_spend_reorg_digest_survives_reopen() {
         let tx1 = alice.pay(&c, bob.address(), 10 * COIN, 0).unwrap();
         let mut tx2 = Transaction {
             version: 1,
+            claim: None,
             inputs: vec![TxIn {
                 prev: OutPoint {
                     txid: tx1.txid(),

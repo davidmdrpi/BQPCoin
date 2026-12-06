@@ -25,7 +25,7 @@ nothing but SHAKE256:
 | P2P transport | FrodoKEM-976 ⊕ HQC-192 ephemeral KEM, SLH-DSA node identities, ChaCha20-Poly1305 records, header-first sync |
 | Peer discovery | Identity-pinned address gossip, keyed new/tried address book (eclipse-resistant), one outbound per network group (IPv4 /16, IPv6 /32), persisted anchors, block-relay-only and feeler connections, diversity-based inbound eviction |
 | Commitments | Domain-separated Merkle trees (no CVE-2012-2459 duplication) |
-| Claim proofs (in progress) | Zero-knowledge STARKs (Plonky3, hiding FRI) over hash-only commitments (Keccak-f, SHAKE256 transcript). 128 bits by Plonky3's conjectured estimate (default profile) or proven estimate (tested `proven-128` profile). SHA-256, RIPEMD-160, HASH160 and secp256k1 gadgets built; claims for every never-exposed format: compressed-key P2PKH / P2WPKH (HASH160(compress(k·G)) = h), P2SH-P2WPKH (a nested HASH160 of the redeem script) and uncompressed-key P2PKH (two chained SHA-256 blocks) |
+| Claim proofs (in progress) | Zero-knowledge STARKs (Plonky3, hiding FRI) over hash-only commitments (Keccak-f, SHAKE256 transcript). 128 bits by Plonky3's conjectured estimate (default profile) or proven estimate (tested `proven-128` profile). SHA-256, RIPEMD-160, HASH160 and secp256k1 gadgets built; claims for every never-exposed format: compressed-key P2PKH / P2WPKH (HASH160(compress(k·G)) = h), P2SH-P2WPKH (a nested HASH160 of the redeem script) and uncompressed-key P2PKH (two chained SHA-256 blocks); enforced by consensus as claim transactions against a snapshot root |
 
 **Signature-scheme agility.** An address commits to `(scheme ‖ public key)`,
 and the scheme byte is only revealed when the output is spent. The
@@ -131,7 +131,8 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `src/stark/ripemd160.rs` | RIPEMD-160 AIR gadget (one block, both lines) |
 | `src/stark/secp256k1.rs` | secp256k1 fixed-base k·G gadget: non-native mod-p arithmetic (base-4 digit range checks, limb identities with carries), doubling-free additions, canonical compressed encoding |
 | `src/stark/claim.rs` | The compressed-key P2PKH / P2WPKH claim: HASH160 composed with k·G |
-| `src/snapshot.rs` | BTC snapshot eligibility: a revealed public key (either encoding) exposes its outputs in every format (P2PKH both encodings, P2WPKH, P2SH-P2WPKH) |
+| `src/snapshot.rs` | BTC snapshot: eligibility (a revealed public key exposes its outputs in every format), entries, the snapshot tree and its nullifiers |
+| `src/claims.rs` | Claim transactions: proof dispatch by output kind, verification, and building a claim transaction |
 | `src/stark/p2pkh_uncompressed.rs` | The uncompressed-key P2PKH claim: two chained SHA-256 blocks, RIPEMD-160 and k·G |
 | `src/stark/p2sh_p2wpkh.rs` | The P2SH-P2WPKH claim: the key-hash claim, a constant link, and HASH160 of the redeem script |
 | `src/stark/hash160.rs` | HASH160 = RIPEMD-160(SHA-256) of a 33-byte input: the composed AIR, and knowledge of a 33-byte HASH160 preimage (key validity not checked) |
@@ -141,6 +142,7 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `tests/hash160.rs` | RIPEMD-160 and HASH160: references against `ripemd`/`sha2`, tampering, the SHA-256 to RIPEMD-160 link, statement binding, security estimates |
 | `tests/p2pkh_uncompressed.rs` | Uncompressed-key P2PKH: the key-1 vector, references, chaining value and message link isolated, booleanity, statement binding, security estimates |
 | `tests/p2sh_p2wpkh.rs` | P2SH-P2WPKH: the BIP143 vector, references, the key-hash link isolated at both ends, booleanity isolated, tampering, statement binding, security estimates |
+| `tests/claims.rs` | Claims in consensus: accept, mine, double claims, front-running (outputs, fee, network), malformed and ineligible claims, reorg un-claim, restart, all four kinds |
 | `tests/snapshot.rs` | Snapshot eligibility: multi-block SHA-256 and key parsing against `sha2`/`k256`, per-format output hashes, one spent output exposing the key's untouched outputs |
 | `tests/claim.rs` | secp256k1 and the claim: references against `k256`, tampering, a correct-but-forbidden doubling, encoding link, statement binding, security estimates |
 | `tests/p2p.rs` | Networking tests over localhost: sync, batched headers, tx/block relay, multi-hop, cross-node reorg, identity pinning, banning, discovery, seeds, anchors, address flooding, block-relay-only links, feelers, inbound eviction, false-claim correction |
@@ -172,12 +174,15 @@ Details and status are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
    a proof of **private-key possession** for outputs whose key was never
    revealed. For P2PKH and P2WPKH the output's hash is HASH160 of `k·G`'s
    encoding; for P2SH-P2WPKH it is the nested redeem-script hash,
-   HASH160(`0x0014` ‖ HASH160(compress(k·G))). Built: the proof system, the hash and secp256k1 gadgets,
-   claims for all four never-exposed formats (compressed- and
+   HASH160(`0x0014` ‖ HASH160(compress(k·G))). Built: the proof system,
+   the hash and secp256k1 gadgets, claims for all four never-exposed
+   formats (compressed- and
    uncompressed-key P2PKH, native P2WPKH, P2SH-P2WPKH), and the exposure
-   rule (`snapshot::classify`). Next: the consensus side, then smaller
-   proofs. Outputs whose key *was* revealed have no claim path: that would
-   need a seed-possession proof through a hardened BIP-32 step, which is
+   rule (`snapshot::classify`). Consensus enforces them: claim
+   transactions against a snapshot root, a claimed set with reorg undo,
+   and proofs bound to the outputs and fee. Next: smaller proofs. Outputs
+   whose key *was* revealed have no claim path: that would need a
+   seed-possession proof through a hardened BIP-32 step, which is
    deferred.
 2. A block-wide STARK aggregating SLH-DSA signatures, for throughput.
 3. Hash-based multisig and timelock scripts.

@@ -828,6 +828,16 @@ impl PeerCtx {
                     Err(MempoolError::Invalid(ChainError::BadSignature { .. })) => {
                         return Verdict::Misbehaved("relayed tx with invalid signature".into());
                     }
+                    // Likewise a claim whose proof fails (it is bound to the
+                    // txid) or whose entry isn't in the fixed snapshot. Each
+                    // costs tens of milliseconds to reject, so relaying them
+                    // is not free. (An already-claimed entry can be an
+                    // honest race, and is not misbehaviour.)
+                    Err(MempoolError::Invalid(
+                        ChainError::BadClaimProof { .. } | ChainError::BadSnapshotProof,
+                    )) => {
+                        return Verdict::Misbehaved("relayed an invalid claim".into());
+                    }
                     Err(_) => {}
                 }
             }

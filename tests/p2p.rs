@@ -1563,3 +1563,63 @@ fn recent_block_relayer_survives_eviction() {
     assert!(has_peer(&a, ps[3].node_id()), "block relayer kept");
     assert_eq!(a.peers().len(), 4);
 }
+
+/// Relaying a claim whose proof doesn't verify is misbehaviour, like a
+/// forged signature: the proof is bound to the txid and the snapshot is
+/// fixed, so no race explains it, and each one costs the node a
+/// verification. The peer is dropped and its IP refused.
+#[test]
+fn relaying_an_invalid_claim_gets_the_peer_banned() {
+    use bqpcoin::snapshot::{OutputKind, SnapshotEntry, snapshot_proof, snapshot_root};
+    use bqpcoin::tx::{CLAIM_TX_VERSION, Claim};
+    let entry = SnapshotEntry {
+        index: 0,
+        kind: OutputKind::P2wpkh,
+        hash: [7; 20],
+        value: COIN,
+    };
+    let root = snapshot_root(&[entry]);
+    let a = node_with("a-claim", |c| c.params.snapshot_root = Some(root));
+    let (mut s, mut est) = raw_client(&a, "claim-spammer");
+    let tx = Transaction {
+        version: CLAIM_TX_VERSION,
+        inputs: vec![],
+        outputs: vec![TxOut {
+            value: COIN - 1000,
+            address: identity("x").address(),
+        }],
+        lock_time: 0,
+        claim: Some(Claim {
+            entry,
+            path: snapshot_proof(&[entry], 0),
+            proof: vec![1, 2, 3],
+        }),
+    };
+    est.send
+        .write_record(&mut s, &Message::Tx(tx).encode())
+        .unwrap();
+    let mut closed = false;
+    for _ in 0..200 {
+        if est.recv.read_record(&mut s).is_err() {
+            closed = true;
+            break;
+        }
+    }
+    assert!(closed, "the peer was not dropped");
+    assert!(eventually(|| a.peers().is_empty()));
+    let params = Params::regtest();
+    let me = identity("claim-spammer-2");
+    let cfg = HandshakeConfig {
+        identity: &me,
+        chain_id: params.chain_id(),
+        identity_scheme: params.p2p_identity_scheme,
+        puzzle_bits: params.p2p_puzzle_bits,
+        admission: None,
+    };
+    let mut s2 = TcpStream::connect(a.local_addr().unwrap()).unwrap();
+    s2.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    assert!(
+        handshake::initiate(&mut s2, &cfg, None).is_err(),
+        "the IP is banned"
+    );
+}

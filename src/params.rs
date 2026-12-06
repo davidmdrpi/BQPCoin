@@ -10,7 +10,13 @@ use crate::tx::{Amount, COIN};
 /// to the parameters). Bumped whenever validation logic changes, and
 /// committed in [`Params::consensus_digest`].
 /// v2: exact retarget arithmetic; retarget windows exclude genesis.
-pub const CONSENSUS_RULES_VERSION: u32 = 2;
+/// v3: claim transactions (BTC snapshot claims, ARCHITECTURE.md §6).
+pub const CONSENSUS_RULES_VERSION: u32 = 3;
+
+/// The default ceiling on a claim's proof. The default-profile claim
+/// proofs measure 1.26-1.58 MB, so this leaves room without letting one
+/// transaction take a block.
+pub const DEFAULT_MAX_CLAIM_PROOF_BYTES: usize = 2 * 1024 * 1024;
 
 /// `floor(a * b / c)`, computed exactly with a 192-bit intermediate.
 /// Saturates at `u128::MAX`. Panics if `c == 0`.
@@ -98,6 +104,12 @@ pub struct Params {
     /// message before the responder spends anything on it. P2P-only, so
     /// not part of the consensus digest.
     pub p2p_puzzle_bits: u32,
+    /// Root of the BTC snapshot tree (`snapshot::snapshot_root`), whose
+    /// entries are the claimable, never-exposed outputs. `None` disables
+    /// claims: no snapshot has been fixed for this network.
+    pub snapshot_root: Option<Hash512>,
+    /// Largest accepted claim proof, in bytes.
+    pub max_claim_proof_bytes: usize,
 }
 
 impl Params {
@@ -131,6 +143,9 @@ impl Params {
             // ~2^18 small SHAKE256 calls (~90 ms) per connection attempt,
             // ~10x the responder's ~9.4 ms pre-authentication cost.
             p2p_puzzle_bits: 18,
+            // No snapshot is fixed for mainnet yet.
+            snapshot_root: None,
+            max_claim_proof_bytes: DEFAULT_MAX_CLAIM_PROOF_BYTES,
         }
     }
 
@@ -158,6 +173,9 @@ impl Params {
             p2p_identity_scheme: SigScheme::SlhDsaShake128f,
             default_port: 19444,
             p2p_puzzle_bits: 8,
+            // Tests that exercise claims set their own snapshot.
+            snapshot_root: None,
+            max_claim_proof_bytes: DEFAULT_MAX_CLAIM_PROOF_BYTES,
         }
     }
 
@@ -191,6 +209,11 @@ impl Params {
             .u64(self.median_time_span as u64)
             .u32(self.pow.memory_blocks)
             .u32(self.pow.rounds);
+        match &self.snapshot_root {
+            Some(root) => w.u8(1).raw(root.as_bytes()),
+            None => w.u8(0),
+        };
+        w.u64(self.max_claim_proof_bytes as u64);
         w.u32(CONSENSUS_RULES_VERSION);
         tagged_hash("BQPCOIN/consensus-params/v2", &[&w.buf])
     }
@@ -245,6 +268,9 @@ impl Params {
         }
         if self.p2p_puzzle_bits > 32 {
             return fail("p2p_puzzle_bits above 32 would make connecting impractical");
+        }
+        if self.max_claim_proof_bytes == 0 || self.max_claim_proof_bytes >= self.max_block_bytes {
+            return fail("max_claim_proof_bytes must be positive and below max_block_bytes");
         }
         Ok(())
     }

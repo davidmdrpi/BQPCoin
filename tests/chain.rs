@@ -221,6 +221,7 @@ fn coinbase_rules() {
     });
     let mut tx = Transaction {
         version: 1,
+        claim: None,
         inputs: vec![TxIn {
             prev: OutPoint {
                 txid: tip_cb,
@@ -441,6 +442,7 @@ fn chained_pair(chain: &Chain, alice: &Wallet) -> (Transaction, Transaction) {
     let spent = tx1.outputs[0].clone();
     let mut tx2 = Transaction {
         version: 1,
+        claim: None,
         inputs: vec![TxIn {
             prev: OutPoint {
                 txid: tx1.txid(),

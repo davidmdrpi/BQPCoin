@@ -3,6 +3,7 @@
 use crate::crypto::{Address, PublicKey, decode_pubkey, encode_pubkey};
 use crate::encoding::{DecodeError, Reader, Writer};
 use crate::hash::{Hash512, tagged_hash};
+use crate::snapshot::SnapshotEntry;
 
 /// Smallest unit: 1 BQP = 10^8 base units.
 pub type Amount = u64;
@@ -36,33 +37,70 @@ pub struct TxIn {
     pub witness: Witness,
 }
 
-/// A transaction. A *coinbase* has no inputs, and its `lock_time` must
-/// equal the height of the block it is in (making every coinbase txid
-/// unique, cf. BIP 34).
+/// Ordinary transactions.
+pub const TX_VERSION: u32 = 1;
+/// Claim transactions: no inputs, one [`Claim`].
+pub const CLAIM_TX_VERSION: u32 = 2;
+
+/// A claim of a BTC snapshot output (ARCHITECTURE.md §6). The entry is part
+/// of the txid, and the inclusion proof and the STARK proof are witness
+/// data, like signatures. The proof's context is
+/// [`Transaction::claim_context`], which commits to the txid: the entry,
+/// every output and the lock time. So a relay or miner can't redirect the
+/// outputs or change the fee without invalidating the proof.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Claim {
+    pub entry: SnapshotEntry,
+    /// The entry's inclusion proof in the snapshot tree:
+    /// (sibling is on the left, sibling).
+    pub path: Vec<(bool, Hash512)>,
+    /// The zero-knowledge proof, in its canonical encoding.
+    pub proof: Vec<u8>,
+}
+
+/// A transaction. A *coinbase* has no inputs and no claim, and its
+/// `lock_time` must equal the height of the block it is in (making every
+/// coinbase txid unique, cf. BIP 34). A *claim* transaction
+/// ([`CLAIM_TX_VERSION`]) has no inputs and one claim; its fee is the
+/// claimed value minus its outputs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Transaction {
     pub version: u32,
     pub inputs: Vec<TxIn>,
     pub outputs: Vec<TxOut>,
     pub lock_time: u32,
+    pub claim: Option<Claim>,
 }
 
 impl Transaction {
     pub fn is_coinbase(&self) -> bool {
-        self.inputs.is_empty()
+        self.inputs.is_empty() && self.claim.is_none()
     }
 
     pub fn coinbase(height: u32, outputs: Vec<TxOut>) -> Self {
         Transaction {
-            version: 1,
+            version: TX_VERSION,
             inputs: vec![],
             outputs,
             lock_time: height,
+            claim: None,
         }
     }
 
+    /// The context a claim's proof is bound to: the chain and the txid.
+    pub fn claim_context(&self, chain_id: &Hash512) -> Hash512 {
+        tagged_hash(
+            "BQPCOIN/claim-context/v1",
+            &[chain_id.as_bytes(), self.txid().as_bytes()],
+        )
+    }
+
     fn encode_core(&self, w: &mut Writer) {
-        w.u32(self.version).varint(self.inputs.len() as u64);
+        w.u32(self.version);
+        if let Some(c) = &self.claim {
+            c.entry.encode(w);
+        }
+        w.varint(self.inputs.len() as u64);
         for i in &self.inputs {
             w.raw(i.prev.txid.as_bytes()).u32(i.prev.index);
         }
@@ -77,6 +115,13 @@ impl Transaction {
         for i in &self.inputs {
             encode_pubkey(w, &i.witness.public_key);
             w.bytes(&i.witness.signature);
+        }
+        if let Some(c) = &self.claim {
+            w.varint(c.path.len() as u64);
+            for (left, h) in &c.path {
+                w.u8(*left as u8).raw(h.as_bytes());
+            }
+            w.bytes(&c.proof);
         }
     }
 
@@ -122,6 +167,11 @@ impl Transaction {
 
     pub fn decode(r: &mut Reader) -> Result<Self, DecodeError> {
         let version = r.u32()?;
+        let entry = if version == CLAIM_TX_VERSION {
+            Some(SnapshotEntry::decode(r)?)
+        } else {
+            None
+        };
         let n_in = r.count(68)?;
         let mut prevs = Vec::with_capacity(n_in);
         for _ in 0..n_in {
@@ -149,11 +199,32 @@ impl Transaction {
                 },
             });
         }
+        let claim = match entry {
+            None => None,
+            Some(entry) => {
+                let n = r.count(1 + 64)?;
+                let mut path = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let left = match r.u8()? {
+                        0 => false,
+                        1 => true,
+                        _ => return Err(DecodeError::Invalid("path direction")),
+                    };
+                    path.push((left, Hash512(r.array()?)));
+                }
+                Some(Claim {
+                    entry,
+                    path,
+                    proof: r.bytes()?,
+                })
+            }
+        };
         Ok(Transaction {
             version,
             inputs,
             outputs,
             lock_time,
+            claim,
         })
     }
 

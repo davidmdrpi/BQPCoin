@@ -27,7 +27,9 @@ pub fn build_template(chain: &Chain, mempool: &Mempool, reward_to: Address, time
                 .filter_map(|i| chain.utxo(&i.prev))
                 .map(|u| u.output.value)
                 .sum();
-            input.saturating_sub(tx.total_output().unwrap_or(0))
+            // A claim's value is its input (consensus checks it).
+            let claimed = tx.claim.as_ref().map_or(0, |c| c.entry.value);
+            (input + claimed).saturating_sub(tx.total_output().unwrap_or(0))
         })
         .sum();
     let coinbase = Transaction::coinbase(

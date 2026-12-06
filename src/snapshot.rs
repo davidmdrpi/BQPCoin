@@ -110,3 +110,120 @@ pub fn classify(outputs: &[SnapshotOutput], revealed_keys: &[&[u8]]) -> Vec<Expo
         })
         .collect()
 }
+
+// ---------------------------------------------------------------------------
+// The snapshot tree (consensus)
+// ---------------------------------------------------------------------------
+
+use crate::block::{merkle_proof, merkle_root, verify_merkle_proof};
+use crate::encoding::{DecodeError, Reader, Writer};
+use crate::hash::{Hash512, tagged_hash};
+use crate::tx::Amount;
+
+impl OutputKind {
+    /// The kind's byte in encodings.
+    pub fn to_u8(self) -> u8 {
+        match self {
+            OutputKind::P2pkhCompressed => 0,
+            OutputKind::P2pkhUncompressed => 1,
+            OutputKind::P2wpkh => 2,
+            OutputKind::P2shP2wpkh => 3,
+        }
+    }
+
+    pub fn from_u8(b: u8) -> Option<Self> {
+        Some(match b {
+            0 => OutputKind::P2pkhCompressed,
+            1 => OutputKind::P2pkhUncompressed,
+            2 => OutputKind::P2wpkh,
+            3 => OutputKind::P2shP2wpkh,
+            _ => return None,
+        })
+    }
+}
+
+/// One claimable snapshot output: a leaf of the tree whose root is
+/// `Params::snapshot_root`. The snapshot holds **only unexposed outputs**
+/// (built with [`build_snapshot`]), so membership is eligibility.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnapshotEntry {
+    /// Position in the snapshot. It makes every leaf unique, so a leaf's
+    /// hash identifies the entry, and is what a claim spends.
+    pub index: u64,
+    pub kind: OutputKind,
+    /// The hash the output's script commits to (a key hash or script hash).
+    pub hash: [u8; 20],
+    /// The claimable amount, in base units (1 satoshi = 1 base unit).
+    pub value: Amount,
+}
+
+impl SnapshotEntry {
+    pub fn encode(&self, w: &mut Writer) {
+        w.u64(self.index)
+            .u8(self.kind.to_u8())
+            .raw(&self.hash)
+            .u64(self.value);
+    }
+
+    pub fn decode(r: &mut Reader) -> Result<Self, DecodeError> {
+        let index = r.u64()?;
+        let kind = OutputKind::from_u8(r.u8()?).ok_or(DecodeError::Invalid("output kind"))?;
+        let hash = r.array()?;
+        let value = r.u64()?;
+        Ok(SnapshotEntry {
+            index,
+            kind,
+            hash,
+            value,
+        })
+    }
+
+    /// The entry's leaf hash. It is also its **nullifier**: the chain
+    /// records it when the entry is claimed, so each entry is claimed once.
+    pub fn leaf(&self) -> Hash512 {
+        let mut w = Writer::new();
+        self.encode(&mut w);
+        tagged_hash("BQPCOIN/snapshot-leaf/v1", &[&w.buf])
+    }
+}
+
+/// The snapshot root committed in `Params::snapshot_root`.
+pub fn snapshot_root(entries: &[SnapshotEntry]) -> Hash512 {
+    merkle_root(&entries.iter().map(|e| e.leaf()).collect::<Vec<_>>())
+}
+
+/// The inclusion proof of entry `i`.
+pub fn snapshot_proof(entries: &[SnapshotEntry], i: usize) -> Vec<(bool, Hash512)> {
+    merkle_proof(&entries.iter().map(|e| e.leaf()).collect::<Vec<_>>(), i)
+}
+
+/// Whether `entry` is in the snapshot with root `root`.
+pub fn verify_snapshot_proof(
+    entry: &SnapshotEntry,
+    proof: &[(bool, Hash512)],
+    root: &Hash512,
+) -> bool {
+    verify_merkle_proof(&entry.leaf(), proof, root)
+}
+
+/// Build the snapshot from BTC outputs (kind, hash, value) and every public
+/// key revealed on chain. Exposed outputs are left out (see [`classify`]).
+/// The rest are indexed in the given order.
+pub fn build_snapshot(
+    outputs: &[(SnapshotOutput, Amount)],
+    revealed_keys: &[&[u8]],
+) -> Vec<SnapshotEntry> {
+    let bare: Vec<SnapshotOutput> = outputs.iter().map(|(o, _)| *o).collect();
+    classify(&bare, revealed_keys)
+        .into_iter()
+        .zip(outputs)
+        .filter(|(e, _)| *e == Exposure::Unexposed)
+        .enumerate()
+        .map(|(i, (_, (o, value)))| SnapshotEntry {
+            index: i as u64,
+            kind: o.kind,
+            hash: o.hash,
+            value: *value,
+        })
+        .collect()
+}

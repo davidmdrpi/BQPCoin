@@ -1090,19 +1090,96 @@ compressed-key P2PKH, native P2WPKH, P2SH-P2WPKH and uncompressed-key
 P2PKH. `snapshot::classify` decides which of a key's outputs are still
 unexposed.
 
-**Next,** in order:
-1. Consensus: a snapshot commitment, claim transactions and a set of
-   claimed outputs, with eligibility from `snapshot::classify`.
-2. Smaller proofs: lookup-based range checks and per-gadget tables. They
-   live in `src/stark/`, but they are **consensus-visible**. The verifier
-   checks a proof's openings against the AIR's shape (its width, columns
-   and constraints), so a narrower trace makes older proofs fail even when
-   both fit the size ceiling. Any change to a claim AIR, the proof
-   configuration or a profile must therefore be a versioned consensus
-   rule:
-   * a new statement or proof version (the transcript already carries the
-     statement tag and `BQPCoin/stark/v1`), activated at a height;
-   * the old verifier kept for claims in historical blocks.
+### Claims in consensus **[built]**
+
+Consensus rules version 3; database format 3.
+
+**The snapshot.** `Params::snapshot_root` commits to a Merkle tree (the
+block Merkle construction, with domain-separated leaves) of
+`SnapshotEntry { index, kind, hash, value }`.
+* `snapshot::build_snapshot` builds it from BTC outputs and every revealed
+  public key. It keeps only *unexposed* outputs (`classify`), so membership
+  is eligibility.
+* Each entry's leaf hash is its **nullifier**. The index makes leaves
+  unique.
+* `None` (mainnet, until a snapshot is fixed) disables claims.
+* `Params::max_claim_proof_bytes` (2 MiB) caps a proof.
+* Both parameters are part of the consensus digest.
+
+**Claim transactions** (`tx.rs`, version 2) have no inputs and one
+`Claim { entry, path, proof }`.
+* The entry is part of the txid. The inclusion path and the STARK proof
+  are witness data, like signatures.
+* The proof's context is `claim_context` = `H(chain_id ‖ txid)`. So it
+  commits to the entry, **every output and the lock time**: a relay or
+  miner can't redirect the outputs or raise the fee without invalidating
+  the proof.
+* The fee is the entry's value minus the outputs, so a claimer needs no
+  BQP up front.
+* `claims::build_claim_tx` builds one. `claims::verify_claim_proof`
+  dispatches by kind: compressed-key P2PKH and P2WPKH to `stark::claim`,
+  P2SH-P2WPKH to `stark::p2sh_p2wpkh`, and uncompressed-key P2PKH to
+  `stark::p2pkh_uncompressed`.
+
+**Validation** (`chain.rs`). A claim must meet all of these:
+* claims are enabled;
+* version 2, with a claim and no inputs (`MalformedClaim` otherwise);
+* the proof is under the size cap;
+* the entry's inclusion path checks against the root
+  (`BadSnapshotProof`);
+* the entry is not already claimed (`AlreadyClaimed`), nor claimed twice
+  in one block (`DuplicateClaim`);
+* the proof verifies for the entry's kind, hash and context
+  (`BadClaimProof`).
+
+Proofs are verified in parallel and cached by context and proof, like
+signatures, so a mempool claim isn't re-verified when mined.
+
+**The claimed set** is held in memory and persisted in a `claimed` redb
+table. Connecting a block records each nullifier with an undo op
+(`UndoOp::Claimed`), so a **reorg un-claims** the entry and the claim can
+be mined again.
+
+**Mempool and network.** Two pooled claims of one entry conflict
+(first-seen), and a pooled claim is dropped once its entry is claimed on
+chain. The miner counts claim values in fees. A peer that relays a claim
+whose proof fails, or whose entry isn't in the snapshot, is **banned** like
+one relaying a forged signature: neither can be an honest race, and each
+costs a verification.
+
+*Tests* (`tests/claims.rs`, plus a P2P test):
+* the builder leaves out a revealed key's output;
+* claim transactions round-trip, and the txid excludes proof and path;
+* a claim is accepted, conflicts in the pool, is mined (the coinbase
+  collects its fee), produces spendable outputs, and can't be repeated in
+  the pool, in a later block, or twice in one block;
+* **front-running:** redirecting an output, raising the fee, adding an
+  output, or replaying on another network all fail the proof;
+* an inflated value, a changed kind, a broken path, another entry's proof,
+  garbage, overpaying, wrong shapes, the size cap and claims-disabled are
+  each rejected;
+* a reorg un-claims, and the claim is mined again on the new branch;
+* the claimed set survives a restart (`DiskStore`);
+* **all four kinds are claimed in one block**;
+* relaying an invalid claim gets the peer banned (and the test fails
+  without that rule).
+
+**Open, for a real snapshot [decision]:**
+* fixing mainnet's `snapshot_root` (from a chosen BTC block, through
+  `build_snapshot`);
+* the BTC→BQP value mapping and how snapshot value relates to the mined
+  supply (`MAX_MONEY` only bounds each claim);
+* the exposed-key policy below.
+
+**Next:** smaller proofs: lookup-based range checks and per-gadget
+tables. They live in `src/stark/`, but they are **consensus-visible**. The
+verifier checks a proof's openings against the AIR's shape (its width,
+columns and constraints), so a narrower trace makes older proofs fail
+even when both fit the size ceiling. Any change to a claim AIR, the proof
+configuration or a profile must therefore be a versioned consensus rule:
+* a new statement or proof version (the transcript already carries the
+  statement tag and `BQPCoin/stark/v1`), activated at a height;
+* the old verifier kept for claims in historical blocks.
 
 **Deferred: the exposed-HD claim.** Direct key-possession proofs cover only
 keys that were never revealed. For a revealed key, adversary A knows `k`,
@@ -1124,7 +1201,7 @@ path. That is a policy outcome for the snapshot **[decision]**.
 | L1 signatures | SLH-DSA-SHAKE-256s / 192s (128s pending decision) | 64 / 48 B pk | 29,792 / 16,224 B | Hash only | built |
 | Hashes and commitments | SHAKE256-512, domain-separated | — | 64 B | Hash only | built |
 | PoW | SeqMem-SHAKE, M = R = 2^17 | 8 MiB scratchpad | 64 B digest | Hash only | built |
-| BTC claims | ZK FRI-STARK (Plonky3, hiding FRI), Keccak-f / SHAKE256 | BIP-39 seed or *k* | ~1.26 MB (compressed-key P2PKH / P2WPKH), ~1.58 MB (P2SH-P2WPKH), ~1.44 MB (uncompressed-key P2PKH) | Hash only | claims for every never-exposed format built; consensus next |
+| BTC claims | ZK FRI-STARK (Plonky3, hiding FRI), Keccak-f / SHAKE256 | BIP-39 seed or *k* | ~1.26 MB (compressed-key P2PKH / P2WPKH), ~1.58 MB (P2SH-P2WPKH), ~1.44 MB (uncompressed-key P2PKH) | Hash only | claims for every never-exposed format built and enforced by consensus (claim transactions, snapshot root, claimed set); smaller proofs next |
 | P2P ephemeral KEM | FrodoKEM-976-SHAKE ⊕ HQC-192 | 20.1 KB | 24.8 KB | Plain LWE ∨ QC syndrome decoding | built |
 | P2P identity | SLH-DSA-SHAKE-192s | 48 B | 16,224 B per handshake | Hash only | built |
 | P2P records | ChaCha20-Poly1305 | 2 × 32 B keys | +16 B per record | Symmetric | built |
