@@ -644,7 +644,7 @@ set. Tests use it to check that a restarted chain, and a disk-backed chain
 against an in-memory one, agree exactly. It is also the natural starting
 point for a future UTXO commitment.
 
-## 6. Migrating BTC value: proof of seed possession **[in progress]**
+## 6. Migrating BTC value: claim proofs **[in progress]**
 
 ECC signatures prove nothing once ECDLP ∈ P. Claims must instead prove
 knowledge of a **hash preimage** that the attacker cannot compute. The right
@@ -1085,10 +1085,18 @@ unexposed.
 **Next,** in order:
 1. Consensus: a snapshot commitment, claim transactions and a set of
    claimed outputs, with eligibility from `snapshot::classify`.
-2. HMAC-SHA512 for hardened BIP-32 steps: the exposed-HD claim. It must
-   constrain the canonical private-key bytes it hashes (the scalar gadget
-   alone accepts `K + n`).
-3. Smaller proofs: lookup-based range checks and per-gadget tables.
+2. Smaller proofs: lookup-based range checks and per-gadget tables. These
+   are internal to `src/stark/`, under a consensus ceiling on proof size.
+
+**Deferred: the exposed-HD claim.** Direct key-possession proofs cover only
+keys that were never revealed. For a revealed key, adversary A knows `k`,
+so proving knowledge of `k` proves nothing. Those outputs (the P2PK,
+reused, P2TR and revealed-key rows of the table above) can only be claimed
+by proving a hardened BIP-32 derivation from a secret parent, which means
+HMAC-SHA512 in the circuit. That circuit must also constrain the canonical
+private-key bytes it hashes, since the scalar gadget alone accepts `K + n`.
+It is not scheduled. Until it is, revealed-key outputs have no claim
+path. That is a policy outcome for the snapshot **[decision]**.
 
 [2025/2010]: https://eprint.iacr.org/2025/2010
 [Don–Fehr–Majenz, arXiv:2003.05207]: https://arxiv.org/abs/2003.05207

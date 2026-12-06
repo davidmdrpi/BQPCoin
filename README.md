@@ -168,13 +168,16 @@ suite in release mode for this reason. See
 
 Details and status are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-1. A zero-knowledge FRI-STARK proof of seed possession for claiming BTC
-   snapshot balances without ECDSA. In progress: the proof system and the
-   SHA-256, RIPEMD-160, HASH160 and secp256k1 gadgets are built, and the
-   claims for every never-exposed output format (compressed- and
-   uncompressed-key P2PKH, native P2WPKH, P2SH-P2WPKH) work end to end,
-   and `snapshot::classify` applies the exposure rule. Next: the consensus
-   side, the exposed-HD claim (BIP-32), and smaller proofs.
+1. Zero-knowledge FRI-STARK claims of BTC snapshot balances without ECDSA:
+   a proof of **private-key possession** (`k` with HASH160 of `k·G`'s
+   encoding equal to the output's hash) for outputs whose key was never
+   revealed. Built: the proof system, the hash and secp256k1 gadgets,
+   claims for all four never-exposed formats (compressed- and
+   uncompressed-key P2PKH, native P2WPKH, P2SH-P2WPKH), and the exposure
+   rule (`snapshot::classify`). Next: the consensus side, then smaller
+   proofs. Outputs whose key *was* revealed have no claim path: that would
+   need a seed-possession proof through a hardened BIP-32 step, which is
+   deferred.
 2. A block-wide STARK aggregating SLH-DSA signatures, for throughput.
 3. Hash-based multisig and timelock scripts.
 4. Re-tuning PoW parameters from concrete quantum resource estimates.
