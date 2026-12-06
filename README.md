@@ -25,6 +25,7 @@ nothing but SHAKE256:
 | P2P transport | FrodoKEM-976 ⊕ HQC-192 ephemeral KEM, SLH-DSA node identities, ChaCha20-Poly1305 records, header-first sync |
 | Peer discovery | Identity-pinned address gossip, keyed new/tried address book (eclipse-resistant), one outbound per network group (IPv4 /16, IPv6 /32), persisted anchors, block-relay-only and feeler connections, diversity-based inbound eviction |
 | Commitments | Domain-separated Merkle trees (no CVE-2012-2459 duplication) |
+| Claim proofs (in progress) | Zero-knowledge STARKs (Plonky3, hiding FRI) over hash-only commitments (Keccak-f, SHAKE256 transcript). 128 bits by Plonky3's conjectured estimate (default profile) or proven estimate (tested `proven-128` profile). SHA-256 gadget built |
 
 **Signature-scheme agility.** An address commits to `(scheme ‖ public key)`,
 and the scheme byte is only revealed when the output is spent. The
@@ -125,8 +126,11 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `src/net/message.rs` | Wire protocol |
 | `src/net/node.rs` | Node: peers, header-first sync, relay, banning, connection manager |
 | `src/net/addrman.rs` | Address book: keyed new/tried buckets, network groups, persistence |
+| `src/stark/config.rs` | The claim proof configuration: Goldilocks⁵, Keccak-f commitments, SHAKE256 transcript, hiding FRI |
+| `src/stark/sha256.rs` | SHA-256 AIR (one block) and the preimage-knowledge statement |
 | `tests/chain.rs` | Tests: payments, double-spends, forgeries, replay, reorgs, invalid branches, bad PoW, retargeting, sync helpers |
 | `tests/storage.rs` | Persistence: restart, reorg after restart, invalid status, failure injection, network binding |
+| `tests/stark.rs` | Claim proofs: SHA-256 against `sha2`, AIR soundness under tampering, statement and profile binding, security estimates, hiding budget, proof height and encoding, timings |
 | `tests/p2p.rs` | Networking tests over localhost: sync, batched headers, tx/block relay, multi-hop, cross-node reorg, identity pinning, banning, discovery, seeds, anchors, address flooding, block-relay-only links, feelers, inbound eviction, false-claim correction |
 
 ## Status
@@ -153,7 +157,9 @@ suite in release mode for this reason. See
 Details and status are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 1. A zero-knowledge FRI-STARK proof of seed possession for claiming BTC
-   snapshot balances without ECDSA.
+   snapshot balances without ECDSA. In progress: the proof system and the
+   SHA-256 gadget are built; RIPEMD-160, secp256k1 and the consensus side
+   come next.
 2. A block-wide STARK aggregating SLH-DSA signatures, for throughput.
 3. Hash-based multisig and timelock scripts.
 4. Re-tuning PoW parameters from concrete quantum resource estimates.

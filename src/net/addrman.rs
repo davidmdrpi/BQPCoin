@@ -1121,23 +1121,26 @@ mod tests {
     fn select_respects_exclusions_and_backoff() {
         let src: IpAddr = "8.8.8.8".parse().unwrap();
         let mut b = AddrBook::new(false);
-        b.add(pa("1.2.3.4:1"), src, NOW);
-        b.add(pa("5.6.7.8:1"), src, NOW);
+        assert!(b.add(pa("1.2.3.4:1"), src, NOW));
+        // Both entries share a source, so with the book's random key the
+        // second can land on the first's new-table slot (and, correctly,
+        // not be stored). Take the first candidate that is stored.
+        let other: SocketAddr = (1..=64)
+            .map(|i| format!("5.6.7.{i}:1").parse().unwrap())
+            .find(|a: &SocketAddr| b.add(pa(&a.to_string()), src, NOW))
+            .expect("a free slot");
         let mut ex = Exclusions::default();
         ex.groups.insert(netgroup(&"1.2.0.0".parse().unwrap()));
         for _ in 0..20 {
-            assert_eq!(
-                b.select(NOW, &ex).unwrap().addr,
-                "5.6.7.8:1".parse().unwrap()
-            );
+            assert_eq!(b.select(NOW, &ex).unwrap().addr, other);
         }
-        // After a failed attempt, 5.6.7.8 is in backoff.
-        b.mark_attempt(&"5.6.7.8:1".parse().unwrap(), NOW);
+        // After a failed attempt, it is in backoff.
+        b.mark_attempt(&other, NOW);
         assert!(b.select(NOW + 1, &ex).is_none());
         assert!(b.select(NOW + 2 * RETRY_BASE_SECS + 1, &ex).is_some());
         // Repeated failures without success make an entry terrible.
         for _ in 0..MAX_FRESH_FAILURES {
-            b.mark_attempt(&"5.6.7.8:1".parse().unwrap(), NOW);
+            b.mark_attempt(&other, NOW);
         }
         assert!(b.select(NOW + 1_000_000, &ex).is_none());
         ex.addrs.insert("1.2.3.4:1".parse().unwrap());
