@@ -885,12 +885,29 @@ pub(crate) fn eval<AB: AirBuilder>(
 /// the prefix `2 + parity`, then x big-endian.
 pub(crate) fn encoding<AB: AirBuilder>(cur: &[AB::Expr]) -> Vec<AB::Expr> {
     let mut out = vec![AB::Expr::TWO + cur[PAR].dup()];
-    for byte in (0..32).rev() {
-        // Little-endian byte `byte` of x is digits 4·byte .. 4·byte + 4.
-        let d = &cur[X + 4 * byte..X + 4 * byte + 4];
-        out.push(d.iter().enumerate().fold(AB::Expr::ZERO, |acc, (m, x)| {
-            acc + x.dup() * AB::Expr::from_u64(1 << (2 * m))
-        }));
-    }
+    out.extend(coordinate_bytes::<AB>(cur, X));
     out
+}
+
+/// The 65-byte uncompressed encoding of row 0's result, as expressions:
+/// `0x04`, then x and y big-endian.
+pub(crate) fn uncompressed_encoding<AB: AirBuilder>(cur: &[AB::Expr]) -> Vec<AB::Expr> {
+    let mut out = vec![AB::Expr::from_u32(0x04)];
+    out.extend(coordinate_bytes::<AB>(cur, X));
+    out.extend(coordinate_bytes::<AB>(cur, Y));
+    out
+}
+
+/// A coordinate's 32 bytes, big-endian, from its base-4 digits at `at`.
+fn coordinate_bytes<AB: AirBuilder>(cur: &[AB::Expr], at: usize) -> Vec<AB::Expr> {
+    (0..32)
+        .rev()
+        .map(|byte| {
+            // Little-endian byte `byte` is digits 4·byte .. 4·byte + 4.
+            let d = &cur[at + 4 * byte..at + 4 * byte + 4];
+            d.iter().enumerate().fold(AB::Expr::ZERO, |acc, (m, x)| {
+                acc + x.dup() * AB::Expr::from_u64(1 << (2 * m))
+            })
+        })
+        .collect()
 }

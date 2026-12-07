@@ -182,7 +182,9 @@ fn the_link_binds_the_script_message() {
 /// Booleanity on its own. On every row, two adjacent bits of one link byte
 /// become b₀' = b₀ + 2 and b₁' = b₁ − 1 (field arithmetic). The byte's value
 /// b₀ + 2b₁ is unchanged, so both hash links and the row-to-row constancy
-/// still hold. Only the boolean constraints can reject it: two per row.
+/// still hold. Only the boolean constraints can reject it: b₀ + 2 on every
+/// row, plus b₁ − 1 where b₁ was 0 (where it was 1, b₁ − 1 = 0 is still a
+/// bit).
 #[test]
 fn link_bits_must_be_boolean() {
     use p2sh_p2wpkh::cols::LINK;
@@ -191,6 +193,7 @@ fn link_bits_must_be_boolean() {
     let mut trace = generate_trace(&k).unwrap();
     let w = p2sh_p2wpkh::WIDTH;
     let at = LINK + 8 * 7; // byte 7, bits 0 and 1
+    let b1_was_zero = trace.values[at + 1] == Val::ZERO;
     for row in 0..TRACE_HEIGHT {
         trace.values[row * w + at] += Val::TWO;
         trace.values[row * w + at + 1] -= Val::ONE;
@@ -202,14 +205,15 @@ fn link_bits_must_be_boolean() {
         None,
     )
     .failures;
+    let per_row = 1 + b1_was_zero as usize;
     assert_eq!(
         failures.len(),
-        2 * TRACE_HEIGHT,
+        per_row * TRACE_HEIGHT,
         "{:?}",
         &failures[..4.min(failures.len())]
     );
     for row in 0..TRACE_HEIGHT {
-        assert_eq!(failures.iter().filter(|f| f.row == row).count(), 2);
+        assert_eq!(failures.iter().filter(|f| f.row == row).count(), per_row);
     }
 }
 

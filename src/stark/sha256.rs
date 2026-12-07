@@ -218,8 +218,13 @@ struct RowValues {
 }
 
 fn trace_values(msg: &[u8]) -> Vec<RowValues> {
-    let mut state = IV;
-    let mut window = padded_block(msg);
+    block_trace_values(&padded_block(msg), &IV)
+}
+
+/// The rows of one compression of `block` from chaining value `iv`.
+fn block_trace_values(block: &[u32; 16], iv: &[u32; 8]) -> Vec<RowValues> {
+    let mut state = *iv;
+    let mut window = *block;
     let mut rows = Vec::with_capacity(TRACE_HEIGHT);
     for t in 0..TRACE_HEIGHT {
         let [a, b, c, d, e, f, g, h] = state;
@@ -246,11 +251,30 @@ fn trace_values(msg: &[u8]) -> Vec<RowValues> {
     rows
 }
 
-/// Write the gadget's trace for `msg` into columns `offset..offset +
-/// WIDTH` of a row-major matrix of `stride` columns and [`TRACE_HEIGHT`]
-/// rows.
+/// The compression function: `block` from chaining value `iv`.
+pub fn compress_block(block: &[u32; 16], iv: &[u32; 8]) -> [u32; 8] {
+    let s = block_trace_values(block, iv)[ROWS_USED].state;
+    std::array::from_fn(|i| iv[i].wrapping_add(s[i]))
+}
+
+/// Write the gadget's trace for `msg` (one block, standard IV) into
+/// columns `offset..offset + WIDTH` of a row-major matrix of `stride`
+/// columns and [`TRACE_HEIGHT`] rows.
 pub(crate) fn fill(values: &mut [Val], stride: usize, offset: usize, msg: &[u8]) {
-    for (t, r) in trace_values(msg).iter().enumerate() {
+    fill_block(values, stride, offset, &padded_block(msg), &IV);
+}
+
+/// Write the gadget's trace for compressing `block` from chaining value
+/// `iv`. Returns the new chaining value.
+pub(crate) fn fill_block(
+    values: &mut [Val],
+    stride: usize,
+    offset: usize,
+    block: &[u32; 16],
+    iv: &[u32; 8],
+) -> [u32; 8] {
+    let rows = block_trace_values(block, iv);
+    for (t, r) in rows.iter().enumerate() {
         let row = &mut values[t * stride + offset..t * stride + offset + WIDTH];
         let [a, b, c, d, e, f, g, h] = r.state;
         for (col, x) in [(A, a), (B, b), (C, c), (E, e), (F, f), (G, g)] {
@@ -269,10 +293,12 @@ pub(crate) fn fill(values: &mut [Val], stride: usize, offset: usize, msg: &[u8])
         put_bits(row, CW, r.cw, 2);
         if t == ROWS_USED {
             for i in 0..8 {
-                row[OC + i] = Val::from_u64((IV[i] as u64 + r.state[i] as u64) >> 32);
+                row[OC + i] = Val::from_u64((iv[i] as u64 + r.state[i] as u64) >> 32);
             }
         }
     }
+    let s = rows[ROWS_USED].state;
+    std::array::from_fn(|i| iv[i].wrapping_add(s[i]))
 }
 
 /// The trace proving knowledge of `msg`.
@@ -289,24 +315,56 @@ pub fn generate_trace(msg: &[u8]) -> RowMajorMatrix<Val> {
 /// Periodic columns the gadget reads.
 pub(crate) const NUM_PERIODIC: usize = 2 + 64;
 
-/// The gadget's periodic columns for a message of `msg_len` bytes: the
-/// round constant, the row-64 selector, and the padding as a mask and a
-/// value for each bit of `x0`. Word `j` of the block is `W[j]`, at the
-/// front of the window on row `j`; byte `k` is byte `k mod 4` (big-endian)
-/// of word `k/4`. Every byte from `msg_len` on is padding.
+/// How the block a gadget instance compresses is padded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// Supported messages: those whose final block holds both the 0x80 marker
+/// and the 8-byte length, i.e. lengths ≢ 56..=63 (mod 64). For those other
+/// lengths the marker falls in the penultimate block and the length in an
+/// extra last block; that split padding is not supported (no claim needs
+/// it: the inputs are 22, 33, 32 and 65 bytes).
+pub(crate) enum Padding {
+    /// The last block of a `total`-byte message, holding its final `bytes`
+    /// bytes (at most 55), the 0x80 marker and the length. A one-block
+    /// message of length `n` is `Final { bytes: n, total: n }`.
+    Final { bytes: usize, total: usize },
+    /// A block of message bytes only, with no padding.
+    None,
+}
+
+/// The gadget's periodic columns for a message of `msg_len` bytes in one
+/// block. See [`periodic_padded`].
 pub(crate) fn periodic<Fld: PrimeCharacteristicRing>(msg_len: usize) -> Vec<Vec<Fld>> {
+    periodic_padded(Padding::Final {
+        bytes: msg_len,
+        total: msg_len,
+    })
+}
+
+/// The gadget's periodic columns: the round constant, the row-64 selector,
+/// and the padding as a mask and a value for each bit of `x0`. Word `j` of
+/// the block is `W[j]`, at the front of the window on row `j`; byte `k` is
+/// byte `k mod 4` (big-endian) of word `k/4`. Every padding byte is fixed.
+pub(crate) fn periodic_padded<Fld: PrimeCharacteristicRing>(padding: Padding) -> Vec<Vec<Fld>> {
     let k = (0..TRACE_HEIGHT)
         .map(|t| Fld::from_u32(K.get(t).copied().unwrap_or(0)))
         .collect();
     let last = (0..TRACE_HEIGHT)
         .map(|t| Fld::from_bool(t == ROWS_USED))
         .collect();
-    let mut block = [0u8; 64];
-    block[msg_len] = 0x80;
-    block[56..].copy_from_slice(&((msg_len as u64) * 8).to_be_bytes());
     let mut mask = vec![vec![Fld::ZERO; TRACE_HEIGHT]; 32];
     let mut value = vec![vec![Fld::ZERO; TRACE_HEIGHT]; 32];
-    for (k, &byte) in block.iter().enumerate().skip(msg_len) {
+    let (first_pad, block) = match padding {
+        Padding::None => (64, [0u8; 64]),
+        Padding::Final { bytes, total } => {
+            assert!(bytes <= MAX_MSG_LEN, "no room for the padding");
+            let mut block = [0u8; 64];
+            block[bytes] = 0x80;
+            block[56..].copy_from_slice(&((total as u64) * 8).to_be_bytes());
+            (bytes, block)
+        }
+    };
+    for (k, &byte) in block.iter().enumerate().skip(first_pad) {
         let (row, shift) = (k / 4, 8 * (3 - k % 4));
         for i in 0..8 {
             mask[shift + i][row] = Fld::ONE;
@@ -387,19 +445,30 @@ impl<AB: AirBuilder> Air<AB> for Sha256Air {
             .map(|&x| x.into())
             .collect();
         let digest: Vec<AB::Expr> = builder.public_values().iter().map(|&x| x.into()).collect();
-        eval(builder, &cur, &nxt, &periodic, &digest);
+        eval(
+            builder,
+            &cur,
+            &nxt,
+            &periodic,
+            &standard_iv::<AB>(),
+            &digest,
+        );
     }
 }
 
 /// The gadget's constraints, on its own columns (`cur` and `nxt`, each
-/// [`WIDTH`] wide) and periodic columns. `digest` is the eight big-endian
-/// words the feed-forward on row 64 must equal: public values for the
-/// preimage statement, or another gadget's columns when composed.
+/// [`WIDTH`] wide) and periodic columns. `iv` is the eight chaining-value
+/// words the compression starts from and feeds forward: the standard IV
+/// ([`standard_iv`]) for a message's first block, or the previous block's
+/// output. They must be 32-bit words. `digest` is the eight big-endian words
+/// the feed-forward on row 64 must equal: public values for the preimage
+/// statement, or another gadget's columns when composed.
 pub(crate) fn eval<AB: AirBuilder>(
     builder: &mut AB,
     cur: &[AB::Expr],
     nxt: &[AB::Expr],
     periodic: &[AB::Expr],
+    iv: &[AB::Expr],
     digest: &[AB::Expr],
 ) {
     {
@@ -423,23 +492,15 @@ pub(crate) fn eval<AB: AirBuilder>(
             builder.assert_eq(mask * cur[X0 + i].dup(), value);
         }
 
-        // First row: the IV.
+        // First row: the chaining value. (Boolean bits summing to a
+        // 32-bit word are that word's bits.)
         {
             let mut first = builder.when_first_row();
-            for (col, iv) in [
-                (A, IV[0]),
-                (B, IV[1]),
-                (C, IV[2]),
-                (E, IV[4]),
-                (F, IV[5]),
-                (G, IV[6]),
-            ] {
-                for i in 0..32 {
-                    first.assert_eq(cur[col + i].dup(), AB::Expr::from_u32((iv >> i) & 1));
-                }
+            for (col, i) in [(A, 0), (B, 1), (C, 2), (E, 4), (F, 5), (G, 6)] {
+                first.assert_eq(word(&cur[col..col + 32]), iv[i].dup());
             }
-            first.assert_eq(cur[D].dup(), AB::Expr::from_u32(IV[3]));
-            first.assert_eq(cur[H].dup(), AB::Expr::from_u32(IV[7]));
+            first.assert_eq(cur[D].dup(), iv[3].dup());
+            first.assert_eq(cur[H].dup(), iv[7].dup());
         }
 
         // One round, current row to next.
@@ -506,11 +567,16 @@ pub(crate) fn eval<AB: AirBuilder>(
         let mut last = builder.when(is_last_round);
         for i in 0..8 {
             last.assert_eq(
-                state[i].dup() + AB::Expr::from_u32(IV[i]),
+                state[i].dup() + iv[i].dup(),
                 digest[i].dup() + two32.dup() * cur[OC + i].dup(),
             );
         }
     }
+}
+
+/// The standard SHA-256 IV, as constant expressions.
+pub(crate) fn standard_iv<AB: AirBuilder>() -> Vec<AB::Expr> {
+    IV.iter().map(|&w| AB::Expr::from_u32(w)).collect()
 }
 
 // ---------------------------------------------------------------------------
