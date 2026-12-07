@@ -317,10 +317,16 @@ pub(crate) const NUM_PERIODIC: usize = 2 + 64;
 
 /// How the block a gadget instance compresses is padded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// Supported messages: those whose final block holds both the 0x80 marker
+/// and the 8-byte length, i.e. lengths ≢ 56..=63 (mod 64). For those other
+/// lengths the marker falls in the penultimate block and the length in an
+/// extra last block; that split padding is not supported (no claim needs
+/// it: the inputs are 22, 33, 32 and 65 bytes).
 pub(crate) enum Padding {
     /// The last block of a `total`-byte message, holding its final `bytes`
-    /// bytes (at most 55) and then the padding. A one-block message of
-    /// length `n` is `Final { bytes: n, total: n }`.
+    /// bytes (at most 55), the 0x80 marker and the length. A one-block
+    /// message of length `n` is `Final { bytes: n, total: n }`.
     Final { bytes: usize, total: usize },
     /// A block of message bytes only, with no padding.
     None,

@@ -169,9 +169,10 @@ suite in release mode for this reason. See
 Details and status are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 1. Zero-knowledge FRI-STARK claims of BTC snapshot balances without ECDSA:
-   a proof of **private-key possession** (`k` with HASH160 of `k·G`'s
-   encoding equal to the output's hash) for outputs whose key was never
-   revealed. Built: the proof system, the hash and secp256k1 gadgets,
+   a proof of **private-key possession** for outputs whose key was never
+   revealed. For P2PKH and P2WPKH the output's hash is HASH160 of `k·G`'s
+   encoding; for P2SH-P2WPKH it is the nested redeem-script hash,
+   HASH160(`0x0014` ‖ HASH160(compress(k·G))). Built: the proof system, the hash and secp256k1 gadgets,
    claims for all four never-exposed formats (compressed- and
    uncompressed-key P2PKH, native P2WPKH, P2SH-P2WPKH), and the exposure
    rule (`snapshot::classify`). Next: the consensus side, then smaller

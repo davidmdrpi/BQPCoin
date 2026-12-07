@@ -1014,7 +1014,10 @@ The public values are the script hash.
     row-0 binding.
 * **Booleanity alone:** a paired edit (b₀ + 2, b₁ − 1) on every row keeps
   each link byte's value, so the links and constancy still hold. It is
-  rejected only by the boolean constraints, two per row.
+  rejected only by the boolean constraints: b₀ + 2 on every row, and
+  b₁ − 1 too where b₁ was 0 (where it was 1, b₁ − 1 = 0 is still a bit).
+  So one or two failures per row; the test derives which from the
+  original bit.
 * **Tampering** (a one-row link bit, the version bytes) breaks a
   constraint.
 * **Statement binding:** neither direction verifies against the key-hash
@@ -1035,8 +1038,13 @@ know a private key `k` such that HASH160(`0x04` ‖ x ‖ y) is `h`", where
 SHA-256 gadget is now general:
 * its starting chaining value is an input (expressions), not fixed
   constants;
-* its padding is a parameter: the final block of a message of any total
-  length, or no padding at all.
+* its padding is a parameter: no padding (a full message block), or a
+  final block holding the last bytes, the 0x80 marker and the length.
+
+That covers every message length except 56–63 (mod 64): for those, the
+marker falls in the penultimate block and the length in an extra last
+block. That split padding is not supported, and no claim needs it (the
+inputs are 22, 32, 33 and 65 bytes).
 
 *Layout.* One 128-row trace, 4,296 columns, side by side:
 * block 1 (from the standard IV, no padding);
@@ -1085,8 +1093,16 @@ unexposed.
 **Next,** in order:
 1. Consensus: a snapshot commitment, claim transactions and a set of
    claimed outputs, with eligibility from `snapshot::classify`.
-2. Smaller proofs: lookup-based range checks and per-gadget tables. These
-   are internal to `src/stark/`, under a consensus ceiling on proof size.
+2. Smaller proofs: lookup-based range checks and per-gadget tables. They
+   live in `src/stark/`, but they are **consensus-visible**. The verifier
+   checks a proof's openings against the AIR's shape (its width, columns
+   and constraints), so a narrower trace makes older proofs fail even when
+   both fit the size ceiling. Any change to a claim AIR, the proof
+   configuration or a profile must therefore be a versioned consensus
+   rule:
+   * a new statement or proof version (the transcript already carries the
+     statement tag and `BQPCoin/stark/v1`), activated at a height;
+   * the old verifier kept for claims in historical blocks.
 
 **Deferred: the exposed-HD claim.** Direct key-possession proofs cover only
 keys that were never revealed. For a revealed key, adversary A knows `k`,

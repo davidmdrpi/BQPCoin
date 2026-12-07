@@ -153,6 +153,53 @@ fn chaining_value_bits_must_be_boolean() {
     }
 }
 
+/// The last byte of y, which is all of the key that block 2 hashes, is
+/// bound on its own (the PR #9 review's vector). Key 1's y ends in 0xb8 and
+/// key 32's in 0xb9. Key 32's block 2, started from key 1's chaining value,
+/// is a fully consistent second block for a 65-byte message whose first 64
+/// bytes are key 1's. Copy only the block-2 and RIPEMD-160 columns of that
+/// trace into key 1's, keeping key 1's scalar multiplication, block 1 and
+/// chaining value. Exactly one constraint fails, on row 0: block 2's first
+/// word must hold y's last byte.
+#[test]
+fn the_last_byte_of_y_is_bound_on_its_own() {
+    use bqpcoin::stark::sha256;
+    use p2pkh_uncompressed::cols::{EC, H1, RMD, SHA2};
+    let one = scalar_bytes(&BigUint::from(1u32));
+    let thirty_two = scalar_bytes(&BigUint::from(32u32));
+    let enc = |k: &[u8; 32]| {
+        secp256k1::uncompress(
+            &secp256k1::mul(&secp256k1::scalar(k).unwrap(), secp256k1::generator()).unwrap(),
+        )
+    };
+    let (e1, e32) = (enc(&one), enc(&thirty_two));
+    assert_eq!((e1[64], e32[64]), (0xb8, 0xb9));
+    let block1: [u32; 16] =
+        std::array::from_fn(|j| u32::from_be_bytes(e1[4 * j..4 * j + 4].try_into().unwrap()));
+    let h1 = sha256::compress_block(&block1, &sha256::IV);
+    let mut trace = generate_trace(&one).unwrap();
+    let (substitute, hash) =
+        p2pkh_uncompressed::trace_with_chaining_value(&thirty_two, h1).unwrap();
+    assert_eq!(
+        hash.as_slice(),
+        bqpcoin::hash::from_hex("d52f9fdf2e9a5c8eca27b7e881e56a7482163a5a")
+            .unwrap()
+            .as_slice(),
+        "the substituted HASH160 (the review's independent figure)"
+    );
+    let w = p2pkh_uncompressed::WIDTH;
+    for row in 0..TRACE_HEIGHT {
+        let r = row * w;
+        for range in [SHA2..H1, RMD..EC] {
+            trace.values[r + range.start..r + range.end]
+                .copy_from_slice(&substitute.values[r + range.start..r + range.end]);
+        }
+    }
+    let v = violations(&trace, &hash);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert_eq!(v[0].row, 0);
+}
+
 /// The message link binds the key to the hash. Take the hash columns of
 /// another key's trace, consistent for *its* encoding, and keep this key's
 /// scalar multiplication. Only the row-0 binding can fail.
