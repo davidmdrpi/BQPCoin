@@ -65,6 +65,9 @@ an output can never be reinterpreted under a different parameter set.
 cargo test
 ```
 
+Multi-threaded STARK proving is opt-in (`--features parallel`); proofs are
+the same either way.
+
 ```bash
 cargo run --release -- params
 ```
@@ -135,6 +138,7 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `src/claims.rs` | Claim transactions: proof dispatch by claim variant, verification, and building a claim transaction |
 | `src/stark/p2pkh_uncompressed.rs` | The uncompressed-key P2PKH claim: two chained SHA-256 blocks, RIPEMD-160 and k·G |
 | `src/stark/p2sh_p2wpkh.rs` | The P2SH-P2WPKH claim: the key-hash claim, a constant link, and HASH160 of the redeem script |
+| `src/sigagg/` | Signature-aggregation feasibility prototype (not consensus): a reference SLH-DSA-SHAKE verifier that records every hash call, WOTS+ chains on Plonky3's Keccak-f AIR, a non-hiding proof configuration |
 | `src/stark/hash160.rs` | HASH160 = RIPEMD-160(SHA-256) of a 33-byte input: the composed AIR, and knowledge of a 33-byte HASH160 preimage (key validity not checked) |
 | `tests/chain.rs` | Tests: payments, double-spends, forgeries, replay, reorgs, invalid branches, bad PoW, retargeting, sync helpers |
 | `tests/storage.rs` | Persistence: restart, reorg after restart, invalid status, failure injection, network binding |
@@ -143,6 +147,7 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `tests/p2pkh_uncompressed.rs` | Uncompressed-key P2PKH: the key-1 vector, references, chaining value and message link isolated, digit range checks isolated, statement binding, security estimates |
 | `tests/p2sh_p2wpkh.rs` | P2SH-P2WPKH: the BIP143 vector, references, the key-hash link isolated at both ends, digit range checks isolated, tampering, statement binding, security estimates |
 | `tests/claims.rs` | Claims in consensus: accept, mine, double claims, twin outputs, front-running (outputs, fee, network, snapshot), malformed and ineligible claims, the wrong P2PKH encoding, early rejection of undecodable proofs, bounded verification workers, rollback after a failed proof, a `MAX_MONEY` claim through the miner, reorg un-claim, restart, all four output shapes |
+| `tests/sigagg.rs` | Signature aggregation: the reference verifier against the `slh-dsa` crate on every parameter set, exact permutation counts, the chain AIR's constraints each isolated, prove and verify; an ignored benchmark |
 | `tests/snapshot.rs` | Snapshot: outputs parsed from raw scripts, per-format output hashes, one spent output exposing the key's untouched outputs, x-only keys and both parities, entries keyed by outpoint (duplicates rejected, twins kept, order-independent root) |
 | `tests/claim.rs` | secp256k1 and the claim: references against `k256`, tampering, a correct-but-forbidden doubling, encoding link, statement binding, security estimates |
 | `tests/p2p.rs` | Networking tests over localhost: sync, batched headers, tx/block relay, multi-hop, cross-node reorg, identity pinning, banning, discovery, seeds, anchors, address flooding, block-relay-only links, feelers, inbound eviction, false-claim correction, invalid-claim bans, snapshot mismatch at the handshake, byte-bounded relay |
@@ -186,5 +191,10 @@ Details and status are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
    seed-possession proof through a hardened BIP-32 step, which is
    deferred.
 2. A block-wide STARK aggregating SLH-DSA signatures, for throughput.
+   Measured with a prototype (`src/sigagg/`): a verification is 2,085
+   (128s) to 6,174 (128f) Keccak-f permutations, and a proof only beats
+   the signatures it replaces at about 1.6 MB of them, which needs
+   hundreds of GB of prover memory. Not viable as designed; throughput via
+   signature size instead (ARCHITECTURE §3).
 3. Hash-based multisig and timelock scripts.
 4. Re-tuning PoW parameters from concrete quantum resource estimates.

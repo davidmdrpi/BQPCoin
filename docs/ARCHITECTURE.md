@@ -57,7 +57,7 @@ sighash commits to the chain ID, the spent value and the address; signing is
 deterministic; witnesses are segregated, so txids are non-malleable; and a
 signature cache with parallel verification speeds up validation.
 
-## 3. Throughput and signature aggregation **[open]**
+## 3. Throughput and signature aggregation **[open: aggregation measured, not viable as designed]**
 
 | Scheme | ≈ 1-in/2-out tx | Per 16 MiB block | At 600 s spacing |
 |---|---|---|---|
@@ -75,6 +75,89 @@ trade-offs:
   FIPS 205.
 * Witness data still has to be available somewhere for at least the reorg
   window.
+
+### Feasibility study (`src/sigagg/`, not consensus) **[measured]**
+
+**What a verification costs.** `sigagg::slh` is a reference
+SLH-DSA-SHAKE verifier written from the FIPS 205 algorithms (pure mode
+with a context string) that records every hash call. Tests check that it
+agrees with the `slh-dsa` crate on every parameter set, valid and
+tampered. Its transcripts give the exact work, in Keccak-f permutations
+(every F and H call is one; the compressions and the message digest
+absorb several blocks):
+
+| Parameter set | Permutations per verification | WOTS+ chain steps |
+|---|---|---|
+| SLH-DSA-SHAKE-128s | 2,085 | 1,800 (86%) |
+| SLH-DSA-SHAKE-192s | 3,139 | 2,745 (87%) |
+| SLH-DSA-SHAKE-256s | 4,678 | 4,140 (88%) |
+| SLH-DSA-SHAKE-128f | 6,174 | 5,760 (93%) |
+
+**The chains as an AIR.** `sigagg::wots_chain` proves a list of WOTS+
+chains on Plonky3's Keccak-f AIR (`p3-keccak-air`, 2,633 columns, 24 rows
+per permutation). For n ∈ {16, 24, 32} a step's input `PK.seed ‖ ADRS ‖ x`
+fits one SHAKE256 block in whole lanes. So the seed, the padding, the
+start and end values, the step-to-step link and the hash-address
+increment are all **linear constraints on the AIR's own limbs**, with no
+extra columns. They are selected by periodic columns the verifier derives
+from the public chain list. Tests isolate each constraint group by
+rebuilding a fully consistent Keccak trace from edited inputs, and each
+test fails without its group. The proof configuration
+(`sigagg::config`) uses the claims' commitments and transcript, without
+zero knowledge: signatures are public.
+
+**Measurements** (4-core container, `--features parallel`, all 1,800
+chain steps of one 128s signature, 2^16 rows):
+
+| Profile | Prove | Verify | Proof |
+|---|---|---|---|
+| rate 1/2, 112 queries | 7.0 s (257 permutations/s) | 59 ms | 2.93 MB |
+| rate 1/4, 56 queries | 11.1 s (163 permutations/s) | 43 ms | 1.60 MB |
+| rate 1/16, 28 queries | needs a ~22 GB extension: not run | | |
+
+The chain wiring costs almost nothing over the bare Keccak AIR; padding
+to a power of two accounts for most of the gap. At rate 1/4 the proof is
+**1.52 MB for 131 steps, 1.56 MB for 487 and 1.60 MB for 1,800**: nearly
+flat, as STARK proofs are.
+
+**Break-even.** One proof replaces signatures only once it covers about
+1.6 MB of them:
+
+| Scheme | Signature | Signatures to break even | Permutations | Trace (2,633 columns × 8 B) |
+|---|---|---|---|---|
+| 128s | 7,856 B | ~205 | ~425,000 | 2^24 rows: ~350 GB, ×4 extended |
+| 192s | 16,224 B | ~100 | ~310,000 | 2^23 rows: ~177 GB, ×4 extended |
+| 256s | 29,792 B | ~55 | ~255,000 | 2^23 rows: ~177 GB, ×4 extended |
+
+Each proven permutation costs about 0.5 MB of trace (24 rows × 2,633
+columns) before the blowup. **Merely breaking even needs hundreds of GB of
+prover memory**, and a meaningful saving needs a multiple of that. On
+this container the time would be about 45 minutes per break-even batch;
+a large machine would make the time tolerable, but not the memory.
+
+**Recursion doesn't rescue it.** Splitting a block into per-signature
+proofs and aggregating those recursively would require verifying each
+proof inside another. With hash-only commitments, that verification is
+itself Merkle and FRI hashing: tens of thousands of Keccak-f permutations
+per proof, more than the signatures it replaces. Recursion is cheap only
+with algebraic hashes (Poseidon and similar), which §1 rules out.
+
+**Verdict.** A block-wide STARK over SLH-DSA verification is **not
+viable on commodity hardware** with a uni-STARK Keccak arithmetization:
+the break-even batch alone needs hundreds of GB of prover memory. It would
+take a much narrower Keccak arithmetization (lookup-based, across
+separate tables) *and* large-memory or GPU provers to change that, and
+even then the first trade-off above (prover latency on the miner's
+critical path) remains. Throughput is better pursued through signature
+size:
+* allowing 128s on mainnet (§2, **[decision]**): 7.9 KB instead of
+  16.2 KB per input, about 2× the transactions per block;
+* an opt-in stateful scheme with an SLH-DSA fallback key in the same
+  address (§2, **[planned]**): ~0.3 KB signatures.
+
+The prototype stays in the tree as measured evidence and as the starting
+point if the hardware or arithmetization picture changes. It is not used
+by consensus.
 
 ## 4. Proof-of-work: SeqMem-SHAKE **[built]**
 
@@ -1367,7 +1450,9 @@ path. That is a policy outcome for the snapshot **[decision]**.
      The tested `proven-128` profile is a candidate default.
    * An end-to-end soundness bound for multi-round Fiat–Shamir against a
      quantum adversary is open.
-3. **Signature aggregation** for throughput (§3).
+3. **Signature aggregation** for throughput (§3): measured, and not
+   viable as a block-wide uni-STARK over SLH-DSA (hundreds of GB of
+   prover memory to break even). Throughput via signature size instead.
 4. **Constant-time FO transforms** for the KEMs with decryption failures (§5).
 5. **Concrete quantum resource estimates** for reversible Keccak and QRAM,
    to set M and R from data rather than illustration (§4).
