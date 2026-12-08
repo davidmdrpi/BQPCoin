@@ -756,7 +756,7 @@ system is versioned (see "Smaller proofs: proof system v2" below).
 | Merkle commitments | Keccak-f[1600] sponge, SHAKE256's rate and capacity, 384-bit digests | Non-algebraic. 192-bit collision resistance classically, 128 under BHT |
 | Fiat–Shamir | SHAKE256, tag `BQPCoin/stark/transcript`, 64-byte squeezes | The transcript starts from the proof-system version (`BQPCoin/stark/v2`), the FRI profile, the statement and its context (for a claim: snapshot output and destination), all length-prefixed. A proof made for one context or profile fails for any other |
 | Zero knowledge | Hiding FRI PCS (randomised trace and quotient, 5 random codewords) and salted Merkle leaves (256-bit salts) | Seeded from the OS for every proof. A non-hiding PCS is a compile error |
-| FRI | A named profile (below). Default `conjectured-128-r64`: rate 1/64, 19 queries, 16 bits of query grinding, folding arity up to 8 | Proof size is nearly `width × (8·queries + 80)` bytes, so fewer queries at a lower rate shrink every proof; the rate also allows degree-16 constraints |
+| FRI | A named profile (below). Default `conjectured-128-r64`: rate 1/64, 22 queries, no grinding, folding arity up to 8 | Proof size is nearly `width × (8·queries + 80)` bytes, so fewer queries at a lower rate shrink every proof; the rate also allows degree-16 constraints |
 
 **Security: what the figures are.** Every figure below is a **Plonky3
 estimator result** for the FRI-based IOP, computed by a test for each
@@ -773,18 +773,28 @@ protocol, and remains open.
 
 | SHA-256 circuit, Plonky3 estimator | `conjectured-128-r64` (default) | `proven-128` (candidate) |
 |---|---|---|
-| FRI | rate 1/64, 19 queries, 16-bit grinding | rate 1/64, 43 queries, no grinding |
-| Conjectured | 128 bits (121 with grinding at half credit) | 128 bits |
-| Proven (list-decoding) | 72 bits | **128 bits** |
-| Hiding mask rows used (of 128) | 58 | 106 |
-| Proof size | ~153 KB | ~297 KB |
-| Prove / verify (release) | ~0.3 s / ~2.4 ms | ~0.3 s / ~3.2 ms |
+| FRI | rate 1/64, 22 queries, no grinding | rate 1/64, 43 queries, no grinding |
+| Conjectured | 128 bits (no grinding to discount) | 128 bits |
+| Proven (list-decoding) | 65 bits | **128 bits** |
+| Hiding mask rows used (of 128) | 64 | 106 |
+| Proof size | ~175 KB | ~295 KB |
+| Prove / verify (release) | ~0.29 s / ~2.5 ms | ~0.27 s / ~3.2 ms |
 
-The default was `conjectured-128` (rate 1/16, 29 queries) until proof
-system v2. At rate 1/64 a query is worth 6 bits instead of 4, so 19
-queries replace 29 at the same conjectured estimate. Grinding is a larger
-share of the 128 bits, so its half-credit figure drops from 123 to 121
-bits.
+The default was `conjectured-128` (rate 1/16, 29 queries, 16 bits of
+grinding) until proof system v2. At rate 1/64 a query is worth 6 bits
+instead of 4. **Choosing the query count** (PR #11 review), measured on
+every claim circuit at rate 1/64:
+
+| Queries, grinding | Compressed key | Uncompressed key | P2SH-P2WPKH | Conjectured (grinding at half credit) |
+|---|---|---|---|---|
+| 19, 16 bits | 597 KB | 688 KB | 765 KB | 128 (121) |
+| 20, 16 bits | 621 KB | 713 KB | 792 KB | 128 (127) |
+| 21, 16 bits | 645 KB | 738 KB | 822 KB | 128 (128) |
+| **22, none (default)** | **663 KB** | **760 KB** | **850 KB** | **128 (128)** |
+
+With no grinding, the 128 bits don't depend on how grinding is credited
+against Grover, as for `proven-128`. That costs about 3% over 21 queries
+with grinding, and a test asserts the half-credit figure.
 
 The estimator's reference ([2025/2010]) recommends proven bounds for
 deployment. `proven-128` is a tested replacement: a test generates and
@@ -795,7 +805,7 @@ default is deferred to the full claim circuit, whose cost it scales.
 evaluations. The pinned PCS therefore requires `2·(queries + 5·points)`
 mask rows: 5 is the extension degree, and the trace is opened at 2 points.
 The mask has as many rows as the trace. A 128-row trace thus allows at
-most **54 queries**. The default's 19 leave room to double them (38), and
+most **54 queries**. The default's 22 leave room to double them (44), and
 `proven-128` uses 43. A test
 pins `FriProfile::max_queries` to the PCS itself (54 queries prove, 55 are
 refused), and the prover refuses a profile that doesn't fit. Taller
@@ -887,14 +897,14 @@ Tests:
 
 | HASH160 proof (release build) | `conjectured-128-r64` (default) | `proven-128` |
 |---|---|---|
-| Plonky3 estimator: conjectured / proven | 128 / 72 bits | 128 / 128 bits |
-| Proof size | ~302 KB | ~577 KB |
-| Prove / verify | ~0.76 s / ~6 ms | ~0.73 s / ~7 ms |
+| Plonky3 estimator: conjectured / proven | 128 / 65 bits | 128 / 128 bits |
+| Proof size | ~333 KB (was ~370 KB) | ~576 KB |
+| Prove / verify | ~0.74 s / ~6 ms | ~0.72 s / ~7 ms |
 
 Proof size grows with trace width: a uni-STARK commits every column on
-every row, even columns only read on one. (This relation alone is not a
-claim; its degree-16 link checks add quotient chunks that the narrower
-link doesn't quite pay back here, unlike in the claims.)
+every row, even columns only read on one. (v1: ~370 KB. This relation is
+not a claim; its degree-16 link checks add quotient chunks, so it gains
+less from the narrower link than the claims do.)
 
 **The secp256k1 gadget** (`src/stark/secp256k1.rs`) computes k·G and its
 compressed encoding.
@@ -1003,9 +1013,9 @@ This is the claim for compressed-key P2PKH and native P2WPKH outputs.
 
 | Claim proof (release build) | `conjectured-128-r64` (default) | `proven-128` |
 |---|---|---|
-| Plonky3 estimator: conjectured / proven | 128 / 72 bits | 128 / 128 bits |
-| Proof size | ~598 KB (was ~1.26 MB) | ~1.12 MB |
-| Prove / verify | ~1.7 s / ~27 ms | ~1.7 s / ~28 ms |
+| Plonky3 estimator: conjectured / proven | 128 / 65 bits | 128 / 128 bits |
+| Proof size | ~660 KB (was ~1.26 MB) | ~1.12 MB |
+| Prove / verify | ~1.7 s / ~26 ms | ~1.7 s / ~27 ms |
 
 *Compared with the HASH160-preimage relation.* Both rest on HASH160's
 generic preimage resistance for `h`, but they are not equivalent:
@@ -1022,7 +1032,7 @@ against anyone who saw the public key off chain (an xpub on a watch-only
 service, a shared PSBT). The same scalar multiplication is required anyway
 for the exposed-HD claim.
 
-*Proof size* is ~598 KB (proof system v2; ~1.26 MB in v1). See "Smaller
+*Proof size* is ~660 KB (proof system v2; ~1.26 MB in v1). See "Smaller
 proofs" below for where the bytes go and what remains.
 
 **P2SH-P2WPKH** (`src/stark/p2sh_p2wpkh.rs`) proves "I know a private key
@@ -1072,9 +1082,9 @@ The public values are the script hash.
 
 | P2SH-P2WPKH proof (release build) | `conjectured-128-r64` (default) | `proven-128` |
 |---|---|---|
-| Plonky3 estimator: conjectured / proven | 128 / 72 bits | 128 / 128 bits |
-| Proof size | ~764 KB (was ~1.58 MB) | ~1.43 MB |
-| Prove / verify | ~2.4 s / ~32 ms | ~2.2 s / ~42 ms |
+| Plonky3 estimator: conjectured / proven | 128 / 65 bits | 128 / 128 bits |
+| Proof size | ~850 KB (was ~1.58 MB) | ~1.43 MB |
+| Prove / verify | ~2.2 s / ~33 ms | ~2.2 s / ~34 ms |
 
 **Uncompressed-key P2PKH** (`src/stark/p2pkh_uncompressed.rs`) proves "I
 know a private key `k` such that HASH160(`0x04` ‖ x ‖ y) is `h`", where
@@ -1128,9 +1138,9 @@ inputs are 22, 32, 33 and 65 bytes).
 
 | Uncompressed-key P2PKH proof (release build) | `conjectured-128-r64` (default) | `proven-128` |
 |---|---|---|
-| Plonky3 estimator: conjectured / proven | 128 / 72 bits | 128 / 128 bits |
-| Proof size | ~688 KB (was ~1.44 MB) | ~1.29 MB |
-| Prove / verify | ~1.9 s / ~28 ms | ~2.0 s / ~31 ms |
+| Plonky3 estimator: conjectured / proven | 128 / 65 bits | 128 / 128 bits |
+| Proof size | ~763 KB (was ~1.44 MB) | ~1.29 MB |
+| Prove / verify | ~2.0 s / ~29 ms | ~2.0 s / ~31 ms |
 
 With this, every format in the never-exposed rows has a claim:
 compressed-key P2PKH, native P2WPKH, P2SH-P2WPKH and uncompressed-key
@@ -1273,15 +1283,24 @@ conjectured bits by Plonky3's estimator):
 | Step | Compressed-key claim |
 |---|---|
 | v1: rate 1/16, 29 queries, 3,718 columns | 1,257 KB |
-| Default profile at rate 1/64, 19 queries (`conjectured-128-r64`) | 944 KB |
+| Rate 1/64, 19 queries, 16 bits of grinding | 944 KB |
 | secp256k1 digits base 16 (degree-16 range checks) instead of base 4 | 643 KB (with the canonicity move) |
 | Row-0 canonicity checks moved into idle mulmod columns of the last row | (included above) |
-| HASH160 link (and the other links) as base-16 digits instead of bits | **598 KB**, 1,967 columns |
+| HASH160 link (and the other links) as base-16 digits instead of bits | 598 KB, 1,967 columns |
+| 22 queries and no grinding, so 128 bits hold at half grinding credit (PR #11 review) | **660 KB** |
 
-* P2SH-P2WPKH: 1.58 MB → 764 KB; uncompressed-key P2PKH: 1.44 MB →
-  688 KB. Proving takes about 2–2.5 s (from about 1 s); verification is
+* P2SH-P2WPKH: 1.58 MB → 850 KB; uncompressed-key P2PKH: 1.44 MB →
+  763 KB. Proving takes about 2–2.5 s (from about 1 s); verification is
   unchanged at about 30 ms.
-* `Params::max_claim_proof_bytes` drops from 2 MiB to 1 MiB.
+* `Params::max_claim_proof_bytes` drops from 2 MiB to 1 MiB, about 19%
+  above the largest proof.
+* **`proven-128` needs a larger limit.** Its claim proofs are 1.12–1.43 MB,
+  all over 1 MiB, so switching profiles alone would have every claim
+  refused as too large before verification. Adopting it means raising
+  the limit (to at least 1.5 MiB) in the same activation. A test takes a
+  `proven-128` proof of each circuit through admission: too large under
+  the 1 MiB limit, and still refused under a raised one, since consensus
+  verifies under the default profile only.
 * Each new range check has a test that isolates it (a value-preserving
   digit edit that only the range check rejects), and fails without it.
 
@@ -1291,7 +1310,9 @@ even when both fit the size ceiling. v2 is marked in the transcript
 (`PROOF_SYSTEM_VERSION` = `BQPCoin/stark/v2`, ahead of the profile name
 `conjectured-128-r64` and the statement), and `CONSENSUS_RULES_VERSION`
 goes to 4, so nodes on v1 and v2 refuse each other's databases and
-handshakes. v2 **replaces** v1 rather than activating at a height: no
+handshakes. Tests isolate each tag: a profile identical but for its name,
+and a proof built with every input the same but the version tag set back
+to `BQPCoin/stark/v1`, are both refused. v2 **replaces** v1 rather than activating at a height: no
 network ever enabled claims (mainnet's snapshot root is `None`), so no
 block holds a v1 claim. **Once a snapshot is active, any further change
 must instead activate at a height and keep the old verifier for
@@ -1331,7 +1352,7 @@ path. That is a policy outcome for the snapshot **[decision]**.
 | L1 signatures | SLH-DSA-SHAKE-256s / 192s (128s pending decision) | 64 / 48 B pk | 29,792 / 16,224 B | Hash only | built |
 | Hashes and commitments | SHAKE256-512, domain-separated | — | 64 B | Hash only | built |
 | PoW | SeqMem-SHAKE, M = R = 2^17 | 8 MiB scratchpad | 64 B digest | Hash only | built |
-| BTC claims | ZK FRI-STARK (Plonky3, hiding FRI), Keccak-f / SHAKE256 | BIP-39 seed or *k* | ~598 KB (compressed-key P2PKH / P2WPKH), ~764 KB (P2SH-P2WPKH), ~688 KB (uncompressed-key P2PKH) | Hash only | claims for every never-exposed format built and enforced by consensus (claim transactions, snapshot root, claimed set); proof system v2 roughly halves proof sizes |
+| BTC claims | ZK FRI-STARK (Plonky3, hiding FRI), Keccak-f / SHAKE256 | BIP-39 seed or *k* | ~660 KB (compressed-key P2PKH / P2WPKH), ~850 KB (P2SH-P2WPKH), ~763 KB (uncompressed-key P2PKH) | Hash only | claims for every never-exposed format built and enforced by consensus (claim transactions, snapshot root, claimed set); proof system v2 roughly halves proof sizes |
 | P2P ephemeral KEM | FrodoKEM-976-SHAKE ⊕ HQC-192 | 20.1 KB | 24.8 KB | Plain LWE ∨ QC syndrome decoding | built |
 | P2P identity | SLH-DSA-SHAKE-192s | 48 B | 16,224 B per handshake | Hash only | built |
 | P2P records | ChaCha20-Poly1305 | 2 × 32 B keys | +16 B per record | Symmetric | built |

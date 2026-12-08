@@ -3,7 +3,8 @@
 
 use bqpcoin::stark::config::{
     COLLISION_RESISTANCE_BITS, CONJECTURED_128, Challenge, DEFAULT_PROFILE, FriProfile,
-    NUM_RANDOM_CODEWORDS, PROVEN_128, TARGET_SECURITY_BITS, Val, config_with,
+    NUM_RANDOM_CODEWORDS, PROOF_SYSTEM_VERSION, PROVEN_128, TARGET_SECURITY_BITS, Val, config_with,
+    config_with_version,
 };
 use bqpcoin::stark::sha256::{
     MAX_MSG_LEN, Sha256Air, TRACE_HEIGHT, WIDTH, cols, digest_words, generate_trace,
@@ -256,6 +257,12 @@ fn default_profile_meets_the_conjectured_target() {
         conjectured >= TARGET_SECURITY_BITS,
         "{conjectured} < {TARGET_SECURITY_BITS}"
     );
+    // The target holds even with grinding at half credit (the default
+    // has none to discount).
+    assert!(
+        grover >= TARGET_SECURITY_BITS,
+        "{grover} < {TARGET_SECURITY_BITS}"
+    );
 }
 
 /// The candidate replacement reaches the target by the *proven* estimate,
@@ -287,8 +294,8 @@ fn proven_profile_generates_verifies_and_meets_the_proven_target() {
 
 /// `FriProfile::max_queries` is exactly the pinned hiding PCS's budget: for
 /// this 128-row trace, opened at two points, 54 queries prove and 55 are
-/// refused by Plonky3 itself. The default's 19 queries leave room to double
-/// them (38).
+/// refused by Plonky3 itself. The default's 22 queries leave room to double
+/// them (44).
 #[test]
 fn max_queries_matches_the_pinned_hiding_budget() {
     assert_eq!(FriProfile::max_queries(TRACE_HEIGHT, 2), 54);
@@ -412,4 +419,52 @@ fn timings() {
             proof.to_bytes().len()
         );
     }
+}
+
+/// The profile's name alone binds a proof: a profile identical to the
+/// default but for its name (same rate, queries and grinding, so the same
+/// proof shape) neither verifies the default's proofs nor has its own
+/// verified under the default.
+#[test]
+fn the_profile_name_alone_separates_proofs() {
+    let m = msg(33, 12);
+    let digest = sha256_short(&m);
+    let renamed = FriProfile {
+        name: "conjectured-128-r64-renamed",
+        ..DEFAULT_PROFILE
+    };
+    let ours = prove_preimage(&m, CONTEXT).unwrap();
+    let theirs = prove_preimage_with(&renamed, &m, CONTEXT).unwrap();
+    // Each verifies under its own profile...
+    verify_preimage(&digest, 33, CONTEXT, &ours).unwrap();
+    verify_preimage_with(&renamed, &digest, 33, CONTEXT, &theirs).unwrap();
+    // ...and under no other.
+    assert!(verify_preimage(&digest, 33, CONTEXT, &theirs).is_err());
+    assert!(verify_preimage_with(&renamed, &digest, 33, CONTEXT, &ours).is_err());
+}
+
+/// The proof-system version tag alone binds a proof: with the AIR,
+/// profile, statement and context unchanged, a proof whose transcript
+/// starts from the old `BQPCoin/stark/v1` tag doesn't verify. (A real v1
+/// proof would also fail on its shape; this catches a missing tag even
+/// where the shape agrees.)
+#[test]
+fn the_proof_system_version_alone_separates_proofs() {
+    let m = msg(33, 13);
+    let digest = sha256_short(&m);
+    let statement = "sha256-preimage/len=33";
+    let prove = |version: &str| {
+        p3_uni_stark::prove(
+            &config_with_version(version, &DEFAULT_PROFILE, statement, CONTEXT),
+            &Sha256Air::new(33),
+            generate_trace(&m),
+            &digest_words(&digest),
+        )
+        .map(StarkProof)
+        .unwrap()
+    };
+    assert_eq!(PROOF_SYSTEM_VERSION, "BQPCoin/stark/v2");
+    // The same construction under the current tag is the honest proof.
+    verify_preimage(&digest, 33, CONTEXT, &prove(PROOF_SYSTEM_VERSION)).unwrap();
+    assert!(verify_preimage(&digest, 33, CONTEXT, &prove("BQPCoin/stark/v1")).is_err());
 }

@@ -74,28 +74,33 @@ pub struct FriProfile {
     pub max_log_arity: usize,
 }
 
-/// 128 bits by the conjectured estimate: rate 1/64, 19 queries, 16 bits of
-/// grinding. The default.
+/// 128 bits by the conjectured estimate: rate 1/64, 22 queries, **no
+/// grinding**. The default.
 ///
 /// A proof is almost all trace openings (one row per query, plus two
 /// out-of-domain rows), so its size is close to `width × (8·queries + 80)`
-/// bytes. At rate 1/64 each query is worth 6 bits instead of 4, so 19
-/// queries do the work of 29 at rate 1/16: about a quarter smaller, for
-/// about three times the proving work. The lower rate also leaves room
-/// for degree-16 constraints, which the secp256k1 gadget's base-16 digit
-/// range checks need.
+/// bytes. At rate 1/64 each query is worth 6 bits instead of 4. The lower
+/// rate also leaves room for degree-16 constraints, which the secp256k1
+/// gadget's base-16 digit range checks need.
+///
+/// With no grinding, the 128 bits don't depend on how grinding is
+/// credited: against Grover it is worth about half, and 19 queries with
+/// 16 bits of grinding fall to 121 bits at half credit. 22 queries cost
+/// about 11% more bytes than 19 (measured on every claim circuit).
 pub const CONJECTURED_128: FriProfile = FriProfile {
     name: "conjectured-128-r64",
     log_blowup: 6,
-    num_queries: 19,
-    query_pow_bits: 16,
+    num_queries: 22,
+    query_pow_bits: 0,
     max_log_arity: 3,
 };
 
 /// 128 bits by the proven (list-decoding) estimate, with no grinding
 /// credited: rate 1/64, 43 queries. A candidate replacement for the
 /// default, tested end to end. It needs 106 hiding mask rows, so it fits a
-/// 128-row trace (see [`FriProfile::max_queries`]).
+/// 128-row trace (see [`FriProfile::max_queries`]). Its claim proofs
+/// (about 1.1-1.4 MB) exceed the default `max_claim_proof_bytes` (1 MiB):
+/// adopting it means raising that limit in the same activation.
 pub const PROVEN_128: FriProfile = FriProfile {
     name: "proven-128",
     log_blowup: 6,
@@ -202,13 +207,22 @@ fn os_rng() -> StdRng {
 /// changes, so proofs of different versions never verify for each other.
 pub const PROOF_SYSTEM_VERSION: &str = "BQPCoin/stark/v2";
 
-/// The transcript's initial bytes: the domain, the FRI profile, the
-/// statement and its context, each length-prefixed so the encoding is
-/// unambiguous.
+/// The transcript's initial bytes: the proof-system version, the FRI
+/// profile, the statement and its context, each length-prefixed so the
+/// encoding is unambiguous.
 pub fn transcript_prefix(profile: &FriProfile, statement: &str, context: &[u8]) -> Vec<u8> {
+    transcript_prefix_with_version(PROOF_SYSTEM_VERSION, profile, statement, context)
+}
+
+fn transcript_prefix_with_version(
+    version: &str,
+    profile: &FriProfile,
+    statement: &str,
+    context: &[u8],
+) -> Vec<u8> {
     let mut v = Vec::new();
     for part in [
-        PROOF_SYSTEM_VERSION.as_bytes(),
+        version.as_bytes(),
         profile.name.as_bytes(),
         statement.as_bytes(),
         context,
@@ -229,6 +243,18 @@ pub fn config(statement: &str, context: &[u8]) -> ClaimConfig {
 
 /// [`config`] under a given FRI profile.
 pub fn config_with(profile: &FriProfile, statement: &str, context: &[u8]) -> ClaimConfig {
+    config_with_version(PROOF_SYSTEM_VERSION, profile, statement, context)
+}
+
+/// For tests: [`config_with`] under another proof-system version tag, to
+/// show that the tag alone separates proofs.
+#[doc(hidden)]
+pub fn config_with_version(
+    version: &str,
+    profile: &FriProfile,
+    statement: &str,
+    context: &[u8],
+) -> ClaimConfig {
     let leaf = LeafHash::new(LaneSponge::new(KeccakF {}));
     let node = NodeCompress::new(LaneSponge::new(KeccakF {}));
     let val_mmcs = ValMmcs::new(leaf, node, 0, os_rng());
@@ -241,7 +267,7 @@ pub fn config_with(profile: &FriProfile, statement: &str, context: &[u8]) -> Cla
         os_rng(),
     );
     let challenger = Challenger::new(HashChallenger::new(
-        transcript_prefix(profile, statement, context),
+        transcript_prefix_with_version(version, profile, statement, context),
         TranscriptHash,
     ));
     ClaimConfig::new(pcs, challenger)

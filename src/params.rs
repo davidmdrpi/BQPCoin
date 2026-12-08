@@ -16,8 +16,10 @@ use crate::tx::{Amount, COIN};
 pub const CONSENSUS_RULES_VERSION: u32 = 4;
 
 /// The default ceiling on a claim's proof. The default-profile claim
-/// proofs measure about 0.60-0.76 MB, so this leaves room without letting
-/// one transaction take a block.
+/// proofs measure about 0.66-0.85 MB, so this leaves room without letting
+/// one transaction take a block. A profile with larger proofs (such as
+/// `proven-128`, about 1.1-1.4 MB) needs this raised in the same
+/// activation, or every claim under it is refused before verification.
 pub const DEFAULT_MAX_CLAIM_PROOF_BYTES: usize = 1024 * 1024;
 
 /// `floor(a * b / c)`, computed exactly with a 192-bit intermediate.

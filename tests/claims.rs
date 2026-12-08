@@ -738,3 +738,58 @@ fn every_variant_is_claimed_in_one_block() {
         assert!(chain.is_claimed(&nullifier(t)));
     }
 }
+
+/// Every default-profile claim proof fits the consensus size limit. The
+/// candidate `proven-128` profile's proofs don't: at admission they are
+/// refused as too large, before any verification. Raising the limit alone
+/// isn't enough either, since consensus verifies under the default profile
+/// only. Adopting the candidate needs both changes, in one activation.
+#[test]
+fn proof_sizes_against_the_consensus_limit() {
+    use bqpcoin::params::DEFAULT_MAX_CLAIM_PROOF_BYTES as LIMIT;
+    use bqpcoin::stark::config::PROVEN_128;
+    let f = fixture();
+    let mut chain = Chain::new(params());
+    let mut raised = params();
+    raised.max_claim_proof_bytes = 2 * LIMIT;
+    let mut raised = Chain::new(raised);
+    for (i, case) in [(0, f.p2wpkh), (2, f.p2sh), (3, f.p2pkh_uncompressed)] {
+        let honest = &claims()[i];
+        let len = honest.claim.as_ref().unwrap().proof.len();
+        assert!(len <= LIMIT, "{:?}: {len} > {LIMIT}", case.variant);
+        assert_eq!(raised.check_transaction(honest), Ok(1000));
+
+        let ctx = honest.claim_context(&params().chain_id(), &f.root);
+        let ctx = ctx.as_bytes();
+        let proof = match case.variant {
+            ClaimVariant::CompressedKey => claim::prove_with(&PROVEN_128, &case.key, ctx),
+            ClaimVariant::NestedP2wpkh => p2sh_p2wpkh::prove_with(&PROVEN_128, &case.key, ctx),
+            ClaimVariant::UncompressedKey => {
+                p2pkh_uncompressed::prove_with(&PROVEN_128, &case.key, ctx)
+            }
+        }
+        .unwrap()
+        .to_bytes();
+        println!(
+            "{:?}: default {len} bytes, proven-128 {} bytes",
+            case.variant,
+            proof.len()
+        );
+        assert!(
+            proof.len() > LIMIT,
+            "{:?}: {} bytes",
+            case.variant,
+            proof.len()
+        );
+        let mut candidate = honest.clone();
+        candidate.claim.as_mut().unwrap().proof = proof;
+        assert_eq!(
+            chain.check_transaction(&candidate),
+            Err(ChainError::ClaimProofTooLarge)
+        );
+        assert!(matches!(
+            raised.check_transaction(&candidate),
+            Err(ChainError::BadClaimProof { .. })
+        ));
+    }
+}

@@ -181,7 +181,7 @@ Details and status are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
    rule (`snapshot::classify`). Consensus enforces them: claim
    transactions against a snapshot root, a claimed set with reorg undo,
    and proofs bound to the snapshot, outputs and fee. Proof system v2
-   roughly halved the proofs (about 600-760 KB). Outputs
+   roughly halved the proofs (about 660-850 KB). Outputs
    whose key *was* revealed have no claim path: that would need a
    seed-possession proof through a hardened BIP-32 step, which is
    deferred.
