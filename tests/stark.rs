@@ -287,8 +287,8 @@ fn proven_profile_generates_verifies_and_meets_the_proven_target() {
 
 /// `FriProfile::max_queries` is exactly the pinned hiding PCS's budget: for
 /// this 128-row trace, opened at two points, 54 queries prove and 55 are
-/// refused by Plonky3 itself. So doubling the default's 29 queries (to 58)
-/// isn't possible without another change, such as a lower rate.
+/// refused by Plonky3 itself. The default's 19 queries leave room to double
+/// them (38).
 #[test]
 fn max_queries_matches_the_pinned_hiding_budget() {
     assert_eq!(FriProfile::max_queries(TRACE_HEIGHT, 2), 54);
@@ -314,13 +314,18 @@ fn max_queries_matches_the_pinned_hiding_budget() {
     assert!(err.contains("HidingBudgetExceeded"), "{err}");
     // Our own wrapper refuses before trying.
     let doubled = FriProfile {
-        name: "doubled",
         num_queries: 2 * CONJECTURED_128.num_queries,
         ..CONJECTURED_128
     };
-    assert!(!doubled.fits(TRACE_HEIGHT, 2));
+    assert!(doubled.fits(TRACE_HEIGHT, 2));
+    let over = FriProfile {
+        name: "over-budget",
+        num_queries: FriProfile::max_queries(TRACE_HEIGHT, 2) + 1,
+        ..CONJECTURED_128
+    };
+    assert!(!over.fits(TRACE_HEIGHT, 2));
     assert!(matches!(
-        prove_preimage_with(&doubled, &m, CONTEXT),
+        prove_preimage_with(&over, &m, CONTEXT),
         Err(StarkError::Profile(_))
     ));
 }

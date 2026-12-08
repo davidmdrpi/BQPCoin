@@ -34,7 +34,7 @@ use p3_matrix::dense::RowMajorMatrix;
 
 use super::config::{DEFAULT_PROFILE, FriProfile, Val};
 use super::secp256k1::ScalarError;
-use super::util::put_bits;
+use super::util::{digit_range, from_digits, put_digits};
 use super::{
     StarkError, StarkProof, TRACE_HEIGHT, claim, hash160, prove_air, ripemd160, secp256k1, sha256,
     verify_air,
@@ -47,9 +47,10 @@ pub const SCRIPT_LEN: usize = 22;
 pub mod cols {
     use super::{claim, hash160};
     pub const KEY: usize = 0;
-    /// The key hash, bit `i` of byte `b` at `LINK + 8·b + i`.
+    /// The key hash, byte `b` as the base-16 digits at `LINK + 2·b` (low)
+    /// and `LINK + 2·b + 1` (high).
     pub const LINK: usize = KEY + claim::WIDTH;
-    pub const SCRIPT: usize = LINK + 160;
+    pub const SCRIPT: usize = LINK + 40;
     pub const WIDTH: usize = SCRIPT + hash160::WIDTH;
 }
 pub use cols::WIDTH;
@@ -113,9 +114,9 @@ impl<AB: AirBuilder> Air<AB> for ScriptHashAir {
         let script_hash: Vec<AB::Expr> =
             builder.public_values().iter().map(|&x| x.into()).collect();
 
-        // The link: 160 bits, the same on every row.
-        for bit in &cur[LINK..SCRIPT] {
-            builder.assert_bool(bit.dup());
+        // The link: 40 digits, the same on every row.
+        for d in &cur[LINK..SCRIPT] {
+            builder.assert_zero(digit_range(d));
         }
         {
             let mut tr = builder.when_transition();
@@ -123,11 +124,7 @@ impl<AB: AirBuilder> Air<AB> for ScriptHashAir {
                 tr.assert_eq(nxt[col].dup(), cur[col].dup());
             }
         }
-        let byte = |b: usize| -> AB::Expr {
-            (0..8).fold(AB::Expr::ZERO, |acc, i| {
-                acc + cur[LINK + 8 * b + i].dup() * AB::Expr::from_u64(1 << i)
-            })
-        };
+        let byte = |b: usize| -> AB::Expr { from_digits(&cur[LINK + 2 * b..LINK + 2 * b + 2]) };
         // As the inner hash: five little-endian words (checked on row 80).
         let key_hash: Vec<AB::Expr> = (0..5)
             .map(|k| {
@@ -171,7 +168,7 @@ fn trace(
     for t in 0..TRACE_HEIGHT {
         let row = &mut v[t * WIDTH..(t + 1) * WIDTH];
         for (b, &x) in key_hash.iter().enumerate() {
-            put_bits(row, LINK + 8 * b, x as u64, 8);
+            put_digits(row, LINK + 2 * b, x as u64, 2);
         }
     }
     Ok((RowMajorMatrix::new(v, WIDTH), hash160::hash160(&script)))

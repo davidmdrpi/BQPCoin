@@ -121,33 +121,31 @@ fn the_chaining_value_binds_the_two_blocks() {
     assert!(v.iter().all(|f| f.row == 64), "{v:?}");
 }
 
-/// The chaining value's words are range-checked by booleanity alone. A
-/// paired edit (b₀ + 2, b₁ − 1) on every row keeps each word's value, so
-/// every other check still holds. Only boolean constraints can fail: b₀ + 2
-/// on every row, plus b₁ − 1 where b₁ was 0 (where it was 1, b₁ − 1 = 0 is
-/// still a bit).
+/// The chaining value's words are range-checked by their digits alone. A
+/// paired edit (d₀ + 16, d₁ − 1) of one byte's digits on every row keeps
+/// each word's value, so every other check still holds. Only range checks
+/// can fail: d₀ + 16 on every row, plus d₁ − 1 where d₁ was 0.
 #[test]
-fn chaining_value_bits_must_be_boolean() {
+fn chaining_value_digits_must_be_digits() {
     use p2pkh_uncompressed::cols::H1;
     let k = key(5);
     let hash = p2pkh_uncompressed::key_hash(&k).unwrap();
     let mut trace = generate_trace(&k).unwrap();
     let w = p2pkh_uncompressed::WIDTH;
-    let at = H1 + 32 * 6 + 10;
-    let b1_was_zero = trace.values[at + 1] == Val::ZERO;
+    let at = H1 + 8 * 6 + 2; // word 6, byte 1: its low and high digits
+    let d1_was_zero = trace.values[at + 1] == Val::ZERO;
     for row in 0..TRACE_HEIGHT {
-        trace.values[row * w + at] += Val::TWO;
+        trace.values[row * w + at] += Val::from_u64(16);
         trace.values[row * w + at + 1] -= Val::ONE;
     }
-    let failures = check_all_constraints(
-        &UncompressedKeyHashAir,
-        &trace,
-        &ripemd160::digest_words(&hash),
-        None,
-    )
-    .failures;
-    let per_row = 1 + b1_was_zero as usize;
-    assert_eq!(failures.len(), per_row * TRACE_HEIGHT);
+    let failures = violations(&trace, &hash);
+    let per_row = 1 + d1_was_zero as usize;
+    assert_eq!(
+        failures.len(),
+        per_row * TRACE_HEIGHT,
+        "{:?}",
+        &failures[..4.min(failures.len())]
+    );
     for row in 0..TRACE_HEIGHT {
         assert_eq!(failures.iter().filter(|f| f.row == row).count(), per_row);
     }
@@ -237,8 +235,8 @@ fn tampering_violates_constraints() {
     let w2 = SHA2 + bqpcoin::stark::sha256::cols::W;
     let cases = [
         (
-            "an h1 bit on one row",
-            edit(&[(40, H1 + 77, 1 - get(40, H1 + 77))]),
+            "an h1 digit on one row",
+            edit(&[(40, H1 + 21, (get(40, H1 + 21) + 1) % 16)]),
         ),
         (
             "block 2's first word",
@@ -326,5 +324,34 @@ fn meets_the_security_targets_under_both_profiles() {
         if profile == PROVEN_128 {
             assert!(proven >= TARGET_SECURITY_BITS);
         }
+    }
+}
+
+/// The RIPEMD-160 link's digit range checks on their own, as in HASH160:
+/// a value-preserving edit of one byte's two digits on every row (d₀ + 16,
+/// d₁ − 1) fails only the range checks.
+#[test]
+fn link_digits_must_be_digits() {
+    use p2pkh_uncompressed::cols::LINK;
+    let k = key(6);
+    let hash = p2pkh_uncompressed::key_hash(&k).unwrap();
+    let mut trace = generate_trace(&k).unwrap();
+    let w = p2pkh_uncompressed::WIDTH;
+    let at = LINK + 8 * 2 + 4; // word 2, byte 2: its low and high digits
+    let d1_was_zero = trace.values[at + 1] == Val::ZERO;
+    for row in 0..TRACE_HEIGHT {
+        trace.values[row * w + at] += Val::from_u64(16);
+        trace.values[row * w + at + 1] -= Val::ONE;
+    }
+    let failures = violations(&trace, &hash);
+    let per_row = 1 + d1_was_zero as usize;
+    assert_eq!(
+        failures.len(),
+        per_row * TRACE_HEIGHT,
+        "{:?}",
+        &failures[..4.min(failures.len())]
+    );
+    for row in 0..TRACE_HEIGHT {
+        assert_eq!(failures.iter().filter(|f| f.row == row).count(), per_row);
     }
 }

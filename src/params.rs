@@ -11,12 +11,14 @@ use crate::tx::{Amount, COIN};
 /// committed in [`Params::consensus_digest`].
 /// v2: exact retarget arithmetic; retarget windows exclude genesis.
 /// v3: claim transactions (BTC snapshot claims, ARCHITECTURE.md §6).
-pub const CONSENSUS_RULES_VERSION: u32 = 3;
+/// v4: smaller claim proofs (proof system v2: rate 1/64, base-16 digits),
+///     replacing v3's, which no network ever activated.
+pub const CONSENSUS_RULES_VERSION: u32 = 4;
 
 /// The default ceiling on a claim's proof. The default-profile claim
-/// proofs measure 1.26-1.58 MB, so this leaves room without letting one
-/// transaction take a block.
-pub const DEFAULT_MAX_CLAIM_PROOF_BYTES: usize = 2 * 1024 * 1024;
+/// proofs measure about 0.60-0.76 MB, so this leaves room without letting
+/// one transaction take a block.
+pub const DEFAULT_MAX_CLAIM_PROOF_BYTES: usize = 1024 * 1024;
 
 /// `floor(a * b / c)`, computed exactly with a 192-bit intermediate.
 /// Saturates at `u128::MAX`. Panics if `c == 0`.

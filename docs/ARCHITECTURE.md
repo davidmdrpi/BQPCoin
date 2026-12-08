@@ -747,15 +747,16 @@ Refinements to the proposal:
 Implemented in `src/stark/` on Plonky3 (`p3-uni-stark`), pinned exactly at
 `0.9.0-rc.2`, a release candidate, so the proof format can't change
 underneath us. Winterfell 0.13 was the other candidate, but it has no
-zero-knowledge mode. Nothing here is consensus yet.
+zero-knowledge mode. Claim proofs are consensus-visible, so the proof
+system is versioned (see "Smaller proofs: proof system v2" below).
 
 | Choice | Value | Why |
 |---|---|---|
 | Field | Goldilocks (2^64 − 2^32 + 1); challenges in its degree-5 extension (~2^320) | Fast 64-bit arithmetic; the extension keeps the DEEP and batching rounds far from binding |
 | Merkle commitments | Keccak-f[1600] sponge, SHAKE256's rate and capacity, 384-bit digests | Non-algebraic. 192-bit collision resistance classically, 128 under BHT |
-| Fiat–Shamir | SHAKE256, tag `BQPCoin/stark/transcript`, 64-byte squeezes | The transcript starts from `BQPCoin/stark/v1`, the FRI profile, the statement and its context (for a claim: snapshot output and destination), all length-prefixed. A proof made for one context or profile fails for any other |
+| Fiat–Shamir | SHAKE256, tag `BQPCoin/stark/transcript`, 64-byte squeezes | The transcript starts from the proof-system version (`BQPCoin/stark/v2`), the FRI profile, the statement and its context (for a claim: snapshot output and destination), all length-prefixed. A proof made for one context or profile fails for any other |
 | Zero knowledge | Hiding FRI PCS (randomised trace and quotient, 5 random codewords) and salted Merkle leaves (256-bit salts) | Seeded from the OS for every proof. A non-hiding PCS is a compile error |
-| FRI | A named profile (below). Default `conjectured-128`: rate 1/16, 29 queries, 16 bits of query grinding, folding arity up to 8 | Smallest proof at moderate prover cost |
+| FRI | A named profile (below). Default `conjectured-128-r64`: rate 1/64, 19 queries, 16 bits of query grinding, folding arity up to 8 | Proof size is nearly `width × (8·queries + 80)` bytes, so fewer queries at a lower rate shrink every proof; the rate also allows degree-16 constraints |
 
 **Security: what the figures are.** Every figure below is a **Plonky3
 estimator result** for the FRI-based IOP, computed by a test for each
@@ -770,14 +771,20 @@ soundness of *multi-round* Fiat–Shamir in the quantum random-oracle model
 ([Don–Fehr–Majenz, arXiv:2003.05207]) is not established here for this
 protocol, and remains open.
 
-| SHA-256 circuit, Plonky3 estimator | `conjectured-128` (default) | `proven-128` (candidate) |
+| SHA-256 circuit, Plonky3 estimator | `conjectured-128-r64` (default) | `proven-128` (candidate) |
 |---|---|---|
-| FRI | rate 1/16, 29 queries, 16-bit grinding | rate 1/64, 43 queries, no grinding |
-| Conjectured | 128 bits (123 with grinding at half credit) | 128 bits |
-| Proven (list-decoding) | 73 bits | **128 bits** |
-| Hiding mask rows used (of 128) | 78 | 106 |
-| Proof size | ~200 KB | ~298 KB |
-| Prove / verify (release) | ~130 ms / ~4 ms | ~390 ms / ~5 ms |
+| FRI | rate 1/64, 19 queries, 16-bit grinding | rate 1/64, 43 queries, no grinding |
+| Conjectured | 128 bits (121 with grinding at half credit) | 128 bits |
+| Proven (list-decoding) | 72 bits | **128 bits** |
+| Hiding mask rows used (of 128) | 58 | 106 |
+| Proof size | ~153 KB | ~297 KB |
+| Prove / verify (release) | ~0.3 s / ~2.4 ms | ~0.3 s / ~3.2 ms |
+
+The default was `conjectured-128` (rate 1/16, 29 queries) until proof
+system v2. At rate 1/64 a query is worth 6 bits instead of 4, so 19
+queries replace 29 at the same conjectured estimate. Grinding is a larger
+share of the 128 bits, so its half-credit figure drops from 123 to 121
+bits.
 
 The estimator's reference ([2025/2010]) recommends proven bounds for
 deployment. `proven-128` is a tested replacement: a test generates and
@@ -788,8 +795,8 @@ default is deferred to the full claim circuit, whose cost it scales.
 evaluations. The pinned PCS therefore requires `2·(queries + 5·points)`
 mask rows: 5 is the extension degree, and the trace is opened at 2 points.
 The mask has as many rows as the trace. A 128-row trace thus allows at
-most **54 queries**, so simply doubling the default's 29 queries (to 58) is
-refused. `proven-128` instead lowers the rate and drops grinding. A test
+most **54 queries**. The default's 19 leave room to double them (38), and
+`proven-128` uses 43. A test
 pins `FriProfile::max_queries` to the PCS itself (54 queries prove, 55 are
 refused), and the prover refuses a profile that doesn't fit. Taller
 circuits get proportionally more room.
@@ -852,12 +859,15 @@ HASH160 preimage**: "I know 33 bytes whose HASH160 is `h`".
 * It is the hash half of the claim for compressed-key P2PKH and native
   P2WPKH outputs. Key validity comes from the next gadget, which derives
   the compressed encoding from the private scalar inside the same proof.
-* One 128-row trace holds three column groups side by side, 870 columns in
+* One 128-row trace holds three column groups side by side, 678 columns in
   all: the SHA-256 gadget (its padding fixed for 33 bytes), the RIPEMD-160
-  gadget, and 256 link bits.
-* The link bits decompose RIPEMD-160's message words 0–7 on every row.
-  Their byte-swapped words are what SHA-256's row-64 feed-forward must
-  equal: SHA-256 output is big-endian, and RIPEMD-160 reads little-endian.
+  gadget, and 64 link digits.
+* The link digits (base 16, range-checked, 8 per word) decompose
+  RIPEMD-160's message words 0–7 on every row. A byte is two whole
+  digits, so the byte-swapped words are linear in them; they are what
+  SHA-256's row-64 feed-forward must equal: SHA-256 output is big-endian,
+  and RIPEMD-160 reads little-endian. (Bits did this until proof system
+  v2, at four times the columns.)
 * Words 8–15 are the fixed padding of a 32-byte message.
 * The public values are the HASH160's five little-endian words.
 
@@ -869,19 +879,22 @@ Tests:
 * a trace whose RIPEMD-160 half is fully consistent, but for an input other
   than the preimage's SHA-256, fails **only** at the row-64 digest check: the
   link alone binds the two hashes;
+* a value-preserving edit of one byte's two link digits (d₀ + 16, d₁ − 1)
+  on every row fails **only** the range checks. Without them each word's
+  digits would have many field solutions, and the link would bind
+  nothing;
 * proofs bind hash, context, profile, statement and height.
 
-| HASH160 proof (release build) | `conjectured-128` (default) | `proven-128` |
+| HASH160 proof (release build) | `conjectured-128-r64` (default) | `proven-128` |
 |---|---|---|
-| Plonky3 estimator: conjectured / proven | 128 / 73 bits | 128 / 128 bits |
-| Proof size | ~370 KB | ~526 KB |
-| Prove / verify | ~270 ms / ~7 ms | ~730 ms / ~7 ms |
+| Plonky3 estimator: conjectured / proven | 128 / 72 bits | 128 / 128 bits |
+| Proof size | ~302 KB | ~577 KB |
+| Prove / verify | ~0.76 s / ~6 ms | ~0.73 s / ~7 ms |
 
-Proof size grows with trace width. The 256 link bits are almost a third of it,
-although they are only read on row 64: a uni-STARK commits every column on
-every row. Splitting gadgets into separate tables, joined by a lookup or
-permutation argument, is the way to shrink that. It becomes worth doing
-with the much wider secp256k1 gadget.
+Proof size grows with trace width: a uni-STARK commits every column on
+every row, even columns only read on one. (This relation alone is not a
+claim; its degree-16 link checks add quotient chunks that the narrower
+link doesn't quite pay back here, unlike in the claims.)
 
 **The secp256k1 gadget** (`src/stark/secp256k1.rs`) computes k·G and its
 compressed encoding.
@@ -897,7 +910,10 @@ running from row 65 up to row 0.
   SHA-256's message words. No copy columns are needed.
 
 *Non-native arithmetic.* Each coordinate mod p is 16 limbs of 16 bits,
-held as 8 base-4 digits each, range-checked by `d(d−1)(d−2)(d−3) = 0`.
+held as 4 base-16 digits each, range-checked by `d(d−1)⋯(d−15) = 0`.
+* The range check has degree 16, the AIR's highest, which the rate-1/64
+  profile accommodates. Base-4 digits (degree 4) took twice the columns
+  until proof system v2.
 * Each addition proves four congruences as integer identities,
   `A·B + K·p − C = q·p`:
   * `λ·(x₂ − x₁) ≡ y₂ − y₁`
@@ -909,8 +925,17 @@ held as 8 base-4 digits each, range-checked by `d(d−1)(d−2)(d−3) = 0`.
 * Every intermediate value stays below 2^40. That is far under the
   Goldilocks modulus, so the field equations are the integer ones.
 
-*Row 0.* Both coordinates are proven canonical (`v + gap = p − 1`, with
-limb carries), and two bits of y's lowest digit give the parity.
+*Row 0's result.* Both coordinates are proven canonical
+(`v + gap = p − 1`, with limb carries), and y's lowest digit is split
+into the parity bit plus twice a digit.
+* These checks run on the **last row**, which reads row 0 as its next row
+  (the trace is cyclic), in mulmod columns that are idle there. Only the
+  parity bit has a column of its own. Until proof system v2 they took
+  286 columns of their own, used on one row.
+* The limb carries need no bit constraints: summed with their weights,
+  the limb equations telescope to `v + gap = p − 1` as integers, whatever
+  small values the carries take, and the gap's digits make it
+  non-negative.
 
 **Doubling is excluded, not assumed away.** Incomplete addition formulas
 leave λ free when the two points coincide. A prover who can steer the
@@ -957,8 +982,8 @@ wallet keys are used (open problem 10).
 **The claim** (`src/stark/claim.rs`) proves "I know a private key `k`
 (0 < k < n) such that HASH160 of the compressed encoding of `k·G` is `h`".
 This is the claim for compressed-key P2PKH and native P2WPKH outputs.
-* One 128-row trace, 3,718 columns: HASH160 (870) next to the secp256k1
-  gadget (2,848).
+* One 128-row trace, 1,967 columns: HASH160 (678) next to the secp256k1
+  gadget (1,289). Before proof system v2: 3,718 (870 and 2,848).
 * On row 0, SHA-256's first nine message words are bound to the encoding's
   33 bytes (the prefix `2 + parity`, then x big-endian) and the first
   padding byte.
@@ -966,20 +991,21 @@ This is the claim for compressed-key P2PKH and native P2WPKH outputs.
   * reference keys against `k256`, including k = 1 and n − 1;
   * out-of-range scalars are refused by the prover, while the AIR alone
     accepts any integer congruent to a key (`n + 1`, 2^256 − 1);
-  * eleven tamperings each break a constraint (slope, accumulator,
-    inverse, quotient, carry, table choice, non-digit, start, canonical
-    gap, parity);
+  * thirteen tamperings each break a constraint (slope, accumulator,
+    inverse, quotient, carry, table choice, non-digit, start, and on the
+    last row the canonical gap, its carry and the rest of y's lowest
+    digit, plus parity);
   * HASH160 columns consistent for the *other* prefix byte fail only on
     row 0;
   * the forced-doubling tests above, at rows 1 and 0;
   * proofs bind hash, context, profile, statement (a HASH160-preimage
     proof doesn't verify as a claim) and height.
 
-| Claim proof (release build) | `conjectured-128` (default) | `proven-128` |
+| Claim proof (release build) | `conjectured-128-r64` (default) | `proven-128` |
 |---|---|---|
-| Plonky3 estimator: conjectured / proven | 128 / 73 bits | 128 / 128 bits |
-| Proof size | ~1.26 MB | ~1.74 MB |
-| Prove / verify | ~0.8 s / ~45 ms | ~2.6 s / ~35 ms |
+| Plonky3 estimator: conjectured / proven | 128 / 72 bits | 128 / 128 bits |
+| Proof size | ~598 KB (was ~1.26 MB) | ~1.12 MB |
+| Prove / verify | ~1.7 s / ~27 ms | ~1.7 s / ~28 ms |
 
 *Compared with the HASH160-preimage relation.* Both rest on HASH160's
 generic preimage resistance for `h`, but they are not equivalent:
@@ -996,27 +1022,24 @@ against anyone who saw the public key off chain (an xpub on a watch-only
 service, a shared PSBT). The same scalar multiplication is required anyway
 for the exposed-HD claim.
 
-*Proof size* is ~1.26 MB, dominated by the gadget's range-checked digits.
-Range checks by lookup would shrink it substantially: Plonky3's
-`p3-batch-stark` offers LogUp lookups across separate tables. So would
-splitting gadgets into tables of their own height. That is the main
-optimisation still open.
+*Proof size* is ~598 KB (proof system v2; ~1.26 MB in v1). See "Smaller
+proofs" below for where the bytes go and what remains.
 
 **P2SH-P2WPKH** (`src/stark/p2sh_p2wpkh.rs`) proves "I know a private key
 `k` such that HASH160(`0x00 0x14` ‖ HASH160(compress(k·G))) is `h`": the
 output's script hash, over its BIP141 redeem script.
 
-*Layout.* One 128-row trace, 4,748 columns:
-* the compressed-key claim (3,718);
-* 160 link bits;
-* a second HASH160 (870), its SHA-256 padding fixed for a 22-byte input.
+*Layout.* One 128-row trace, 2,685 columns (4,748 in v1):
+* the compressed-key claim (1,967);
+* 40 link digits (base 16, two per byte);
+* a second HASH160 (678), its SHA-256 padding fixed for a 22-byte input.
 
 HASH160 is parameterised by input length, and the key-hash claim is
 composable.
 
 *The link.* The inner hash and the outer message sit on different rows:
 RIPEMD-160 finishes on row 80, and SHA-256 reads its message on row 0. So
-the key hash crosses in link bits that are constant across rows:
+the key hash crosses in link digits that are constant across rows:
 * on row 80 they are the inner RIPEMD-160's five output words;
 * on row 0 they are bytes 2–21 of the outer message, after `0x00 0x14` and
   before the 0x80 padding byte.
@@ -1036,23 +1059,22 @@ The public values are the script hash.
   * honest key and link columns with the *script* columns replaced by a
     consistent HASH160 of a different redeem script fail only at the
     row-0 binding.
-* **Booleanity alone:** a paired edit (b₀ + 2, b₁ − 1) on every row keeps
-  each link byte's value, so the links and constancy still hold. It is
-  rejected only by the boolean constraints: b₀ + 2 on every row, and
-  b₁ − 1 too where b₁ was 0 (where it was 1, b₁ − 1 = 0 is still a bit).
-  So one or two failures per row; the test derives which from the
-  original bit.
-* **Tampering** (a one-row link bit, the version bytes) breaks a
+* **Range checks alone:** a paired edit of one link byte's digits
+  (d₀ + 16, d₁ − 1) on every row keeps the byte's value, so the links and
+  constancy still hold. It is rejected only by the digit range checks:
+  d₀ + 16 on every row, and d₁ − 1 too where d₁ was 0. So one or two
+  failures per row; the test derives which from the original digit.
+* **Tampering** (a one-row link digit, the version bytes) breaks a
   constraint.
 * **Statement binding:** neither direction verifies against the key-hash
   claim. Neither the private key, the public key nor the key hash appears
   in the proof.
 
-| P2SH-P2WPKH proof (release build) | `conjectured-128` (default) | `proven-128` |
+| P2SH-P2WPKH proof (release build) | `conjectured-128-r64` (default) | `proven-128` |
 |---|---|---|
-| Plonky3 estimator: conjectured / proven | 128 / 73 bits | 128 / 128 bits |
-| Proof size | ~1.58 MB | ~2.17 MB |
-| Prove / verify | ~1.0 s / ~35 ms | ~2.8 s / ~37 ms |
+| Plonky3 estimator: conjectured / proven | 128 / 72 bits | 128 / 128 bits |
+| Proof size | ~764 KB (was ~1.58 MB) | ~1.43 MB |
+| Prove / verify | ~2.4 s / ~32 ms | ~2.2 s / ~42 ms |
 
 **Uncompressed-key P2PKH** (`src/stark/p2pkh_uncompressed.rs`) proves "I
 know a private key `k` such that HASH160(`0x04` ‖ x ‖ y) is `h`", where
@@ -1070,20 +1092,20 @@ marker falls in the penultimate block and the length in an extra last
 block. That split padding is not supported, and no claim needs it (the
 inputs are 22, 32, 33 and 65 bytes).
 
-*Layout.* One 128-row trace, 4,296 columns, side by side:
+*Layout.* One 128-row trace, 2,353 columns (4,296 in v1), side by side:
 * block 1 (from the standard IV, no padding);
 * block 2 (padding fixed for a 65-byte message);
-* 256 constant bits `h1`;
-* RIPEMD-160 with its 256 link bits;
+* 64 constant digits `h1` (base 16);
+* RIPEMD-160 with its 64 link digits;
 * the secp256k1 gadget.
 
 *The seams.*
 * **The chaining value `h1`.** Block 1's output appears on its row 64, but
   block 2 needs it on its row 0 (the starting state) and row 64 (the
-  feed-forward). It crosses in bits held constant across rows. Being bits,
-  they also range-check each chaining-value word. Without that, a wrong
-  carry bit in block 1's feed-forward could hand block 2 a word that isn't
-  32-bit.
+  feed-forward). It crosses in digits held constant across rows. Being
+  range-checked digits (bits in v1), they also range-check each
+  chaining-value word. Without that, a wrong carry bit in block 1's
+  feed-forward could hand block 2 a word that isn't 32-bit.
 * **The message.** On row 0, block 1's sixteen message words are bound to
   `0x04 ‖ x ‖ y[0..31]` from the scalar multiplication's canonical
   coordinates. Block 2's first word is bound to `y[31]` and the 0x80
@@ -1099,15 +1121,16 @@ inputs are 22, 32, 33 and 65 bytes).
   * a block 2 that is consistent but starts from a different chaining
     value fails only at row 64;
   * the hash columns of another key's trace fail only at the row-0 link;
-  * a paired bit edit on `h1` fails only booleanity.
+  * a paired digit edit on `h1`, or on the RIPEMD-160 link, fails only the
+    range checks.
 * **Binding:** in both directions against the compressed-key claim, plus
   hash, context, profile and height.
 
-| Uncompressed-key P2PKH proof (release build) | `conjectured-128` (default) | `proven-128` |
+| Uncompressed-key P2PKH proof (release build) | `conjectured-128-r64` (default) | `proven-128` |
 |---|---|---|
-| Plonky3 estimator: conjectured / proven | 128 / 73 bits | 128 / 128 bits |
-| Proof size | ~1.44 MB | ~1.98 MB |
-| Prove / verify | ~1.1 s / ~45 ms | ~3.3 s / ~45 ms |
+| Plonky3 estimator: conjectured / proven | 128 / 72 bits | 128 / 128 bits |
+| Proof size | ~688 KB (was ~1.44 MB) | ~1.29 MB |
+| Prove / verify | ~1.9 s / ~28 ms | ~2.0 s / ~31 ms |
 
 With this, every format in the never-exposed rows has a claim:
 compressed-key P2PKH, native P2WPKH, P2SH-P2WPKH and uncompressed-key
@@ -1135,7 +1158,7 @@ block Merkle construction, with domain-separated leaves) of
   outputs with the same script and value (a reused address paid the same
   amount twice) are two entries, each claimable once.
 * `None` (mainnet, until a snapshot is fixed) disables claims.
-* `Params::max_claim_proof_bytes` (2 MiB) caps a proof.
+* `Params::max_claim_proof_bytes` (1 MiB) caps a proof.
 * Both parameters are part of the consensus digest, and so of the network
   ID the handshake checks (§5).
 
@@ -1235,15 +1258,58 @@ handshake, neither can be an honest race, and each costs a verification.
   supply (`MAX_MONEY` only bounds each claim);
 * the exposed-key policy below.
 
-**Next:** smaller proofs: lookup-based range checks and per-gadget
-tables. They live in `src/stark/`, but they are **consensus-visible**. The
-verifier checks a proof's openings against the AIR's shape (its width,
-columns and constraints), so a narrower trace makes older proofs fail
-even when both fit the size ceiling. Any change to a claim AIR, the proof
-configuration or a profile must therefore be a versioned consensus rule:
-* a new statement or proof version (the transcript already carries the
-  statement tag and `BQPCoin/stark/v1`), activated at a height;
-* the old verifier kept for claims in historical blocks.
+### Smaller proofs: proof system v2 **[built]**
+
+**Where the bytes go.** Measured on a v1 compressed-key claim
+(1,257,433 bytes, 3,718 columns): 864 KB were the 29 query
+openings of the trace rows, 297 KB its out-of-domain values at two
+points, and under 100 KB everything else (quotient, FRI layers, Merkle
+paths). So a proof costs about `8·queries + 80` bytes per trace column,
+and only fewer or cheaper columns make it much smaller.
+
+**What v2 changes** (each step measured, every claim AIR still at 128
+conjectured bits by Plonky3's estimator):
+
+| Step | Compressed-key claim |
+|---|---|
+| v1: rate 1/16, 29 queries, 3,718 columns | 1,257 KB |
+| Default profile at rate 1/64, 19 queries (`conjectured-128-r64`) | 944 KB |
+| secp256k1 digits base 16 (degree-16 range checks) instead of base 4 | 643 KB (with the canonicity move) |
+| Row-0 canonicity checks moved into idle mulmod columns of the last row | (included above) |
+| HASH160 link (and the other links) as base-16 digits instead of bits | **598 KB**, 1,967 columns |
+
+* P2SH-P2WPKH: 1.58 MB → 764 KB; uncompressed-key P2PKH: 1.44 MB →
+  688 KB. Proving takes about 2–2.5 s (from about 1 s); verification is
+  unchanged at about 30 ms.
+* `Params::max_claim_proof_bytes` drops from 2 MiB to 1 MiB.
+* Each new range check has a test that isolates it (a value-preserving
+  digit edit that only the range check rejects), and fails without it.
+
+**Versioning.** The proof format is consensus-visible: the verifier
+checks openings against the AIR's shape, so a v1 proof fails under v2
+even when both fit the size ceiling. v2 is marked in the transcript
+(`PROOF_SYSTEM_VERSION` = `BQPCoin/stark/v2`, ahead of the profile name
+`conjectured-128-r64` and the statement), and `CONSENSUS_RULES_VERSION`
+goes to 4, so nodes on v1 and v2 refuse each other's databases and
+handshakes. v2 **replaces** v1 rather than activating at a height: no
+network ever enabled claims (mainnet's snapshot root is `None`), so no
+block holds a v1 claim. **Once a snapshot is active, any further change
+must instead activate at a height and keep the old verifier for
+historical blocks.**
+
+**What remains.** The hash gadgets (SHA-256 322 columns, RIPEMD-160 292)
+are now about a third of a claim, nearly all bits their boolean functions
+need. Further cuts mean a different proof architecture:
+* LogUp lookups (`p3-lookup` with `p3-batch-stark`, which supports zero
+  knowledge) for 16-bit range checks and byte-wise boolean tables. Each
+  lookup costs a base column plus a share of an extension-field
+  auxiliary column (five base columns in openings), so the saving on the
+  remaining digit columns is about 2× at best, more if the hashes move
+  to byte tables;
+* taller, narrower traces: one mulmod per row instead of four per
+  addition, at four times the rows.
+
+Either is a new proof system version, with the activation rule above.
 
 **Deferred: the exposed-HD claim.** Direct key-possession proofs cover only
 keys that were never revealed. For a revealed key, adversary A knows `k`,
@@ -1265,7 +1331,7 @@ path. That is a policy outcome for the snapshot **[decision]**.
 | L1 signatures | SLH-DSA-SHAKE-256s / 192s (128s pending decision) | 64 / 48 B pk | 29,792 / 16,224 B | Hash only | built |
 | Hashes and commitments | SHAKE256-512, domain-separated | — | 64 B | Hash only | built |
 | PoW | SeqMem-SHAKE, M = R = 2^17 | 8 MiB scratchpad | 64 B digest | Hash only | built |
-| BTC claims | ZK FRI-STARK (Plonky3, hiding FRI), Keccak-f / SHAKE256 | BIP-39 seed or *k* | ~1.26 MB (compressed-key P2PKH / P2WPKH), ~1.58 MB (P2SH-P2WPKH), ~1.44 MB (uncompressed-key P2PKH) | Hash only | claims for every never-exposed format built and enforced by consensus (claim transactions, snapshot root, claimed set); smaller proofs next |
+| BTC claims | ZK FRI-STARK (Plonky3, hiding FRI), Keccak-f / SHAKE256 | BIP-39 seed or *k* | ~598 KB (compressed-key P2PKH / P2WPKH), ~764 KB (P2SH-P2WPKH), ~688 KB (uncompressed-key P2PKH) | Hash only | claims for every never-exposed format built and enforced by consensus (claim transactions, snapshot root, claimed set); proof system v2 roughly halves proof sizes |
 | P2P ephemeral KEM | FrodoKEM-976-SHAKE ⊕ HQC-192 | 20.1 KB | 24.8 KB | Plain LWE ∨ QC syndrome decoding | built |
 | P2P identity | SLH-DSA-SHAKE-192s | 48 B | 16,224 B per handshake | Hash only | built |
 | P2P records | ChaCha20-Poly1305 | 2 × 32 B keys | +16 B per record | Symmetric | built |

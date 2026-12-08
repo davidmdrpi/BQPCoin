@@ -74,12 +74,20 @@ pub struct FriProfile {
     pub max_log_arity: usize,
 }
 
-/// 128 bits by the conjectured estimate: rate 1/16, 29 queries, 16 bits of
-/// grinding. The default: smallest proofs at moderate prover cost.
+/// 128 bits by the conjectured estimate: rate 1/64, 19 queries, 16 bits of
+/// grinding. The default.
+///
+/// A proof is almost all trace openings (one row per query, plus two
+/// out-of-domain rows), so its size is close to `width × (8·queries + 80)`
+/// bytes. At rate 1/64 each query is worth 6 bits instead of 4, so 19
+/// queries do the work of 29 at rate 1/16: about a quarter smaller, for
+/// about three times the proving work. The lower rate also leaves room
+/// for degree-16 constraints, which the secp256k1 gadget's base-16 digit
+/// range checks need.
 pub const CONJECTURED_128: FriProfile = FriProfile {
-    name: "conjectured-128",
-    log_blowup: 4,
-    num_queries: 29,
+    name: "conjectured-128-r64",
+    log_blowup: 6,
+    num_queries: 19,
     query_pow_bits: 16,
     max_log_arity: 3,
 };
@@ -188,13 +196,19 @@ fn os_rng() -> StdRng {
     StdRng::from_seed(seed)
 }
 
+/// The proof system's version, the first thing in every transcript. v2:
+/// the rate-1/64 default profile and base-16 digit columns (smaller
+/// proofs). Bumped whenever an AIR, the configuration or a profile
+/// changes, so proofs of different versions never verify for each other.
+pub const PROOF_SYSTEM_VERSION: &str = "BQPCoin/stark/v2";
+
 /// The transcript's initial bytes: the domain, the FRI profile, the
 /// statement and its context, each length-prefixed so the encoding is
 /// unambiguous.
 pub fn transcript_prefix(profile: &FriProfile, statement: &str, context: &[u8]) -> Vec<u8> {
     let mut v = Vec::new();
     for part in [
-        b"BQPCoin/stark/v1".as_slice(),
+        PROOF_SYSTEM_VERSION.as_bytes(),
         profile.name.as_bytes(),
         statement.as_bytes(),
         context,

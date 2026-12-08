@@ -9,7 +9,8 @@
 //!
 //! Later gadgets (RIPEMD-160, secp256k1 scalar multiplication, BIP-32
 //! hardened derivation) build the claim statement out of these pieces.
-//! Nothing here is consensus yet.
+//! Claim proofs are consensus-visible: any change to an AIR, the
+//! configuration or a profile is a new [`config::PROOF_SYSTEM_VERSION`].
 
 pub mod claim;
 pub mod config;

@@ -196,8 +196,8 @@ fn hash160_tampering_violates_constraints() {
     let m0 = get(0, RMD + r::M);
     let cases: Vec<(&str, RowMajorMatrix<Val>)> = vec![
         (
-            "a link bit alone",
-            edit(&|t| set(t, 10, LINK + 3, 1 - get(10, LINK + 3))),
+            "a link digit alone",
+            edit(&|t| set(t, 10, LINK + 3, (get(10, LINK + 3) + 1) % 16)),
         ),
         (
             // RIPEMD's input changed consistently on every row: the link
@@ -206,7 +206,8 @@ fn hash160_tampering_violates_constraints() {
             "RIPEMD-160's input, consistently, but not SHA-256's output",
             edit(&|t| {
                 every_row(t, RMD + r::M, m0 ^ 1);
-                every_row(t, LINK, 1 - get(0, LINK));
+                // Bit 0 of word 0 is bit 0 of its lowest digit.
+                every_row(t, LINK, get(0, LINK) ^ 1);
             }),
         ),
         (
@@ -389,13 +390,47 @@ fn hash160_meets_the_security_targets_under_both_profiles() {
 
 #[test]
 fn a_profile_over_the_hiding_budget_is_refused() {
-    let doubled = FriProfile {
-        name: "doubled",
-        num_queries: 2 * CONJECTURED_128.num_queries,
+    let over = FriProfile {
+        name: "over-budget",
+        num_queries: FriProfile::max_queries(TRACE_HEIGHT, 2) + 1,
         ..CONJECTURED_128
     };
     assert!(matches!(
-        hash160::prove_with(&doubled, &preimage(5), CONTEXT),
+        hash160::prove_with(&over, &preimage(5), CONTEXT),
         Err(StarkError::Profile(_))
     ));
+}
+
+/// The link's digit range checks on their own. On every row, the two
+/// digits of one byte of a RIPEMD-160 message word become d₀ + 16 and
+/// d₁ − 1 (field arithmetic). The byte's value is unchanged, so the word,
+/// its byte swap, and so both hashes still agree: only the range checks
+/// can reject it, d₀ + 16 on every row and d₁ − 1 where d₁ was 0. Without
+/// them, each word's digits would have many field solutions, and the link
+/// would no longer bind RIPEMD-160's input to SHA-256's output.
+#[test]
+fn link_digits_must_be_digits() {
+    use hash160::cols::LINK;
+    let p = preimage(12);
+    let hash = hash160::hash160(&p);
+    let mut trace = generate_trace(&p);
+    let w = hash160::WIDTH;
+    let at = LINK + 8 * 5 + 2; // word 5, byte 1: its low and high digits
+    let d1_was_zero = trace.values[at + 1] == Val::ZERO;
+    for row in 0..TRACE_HEIGHT {
+        trace.values[row * w + at] += Val::from_u64(16);
+        trace.values[row * w + at + 1] -= Val::ONE;
+    }
+    let failures =
+        check_all_constraints(&Hash160Air, &trace, &ripemd160::digest_words(&hash), None).failures;
+    let per_row = 1 + d1_was_zero as usize;
+    assert_eq!(
+        failures.len(),
+        per_row * TRACE_HEIGHT,
+        "{:?}",
+        &failures[..4.min(failures.len())]
+    );
+    for row in 0..TRACE_HEIGHT {
+        assert_eq!(failures.iter().filter(|f| f.row == row).count(), per_row);
+    }
 }
