@@ -46,6 +46,7 @@ impl Params {
             SigScheme::SlhDsaShake128f => (16, 66, 22, 3, 6, 33, 34),
             SigScheme::SlhDsaShake192s => (24, 63, 7, 9, 14, 17, 39),
             SigScheme::SlhDsaShake256s => (32, 64, 8, 8, 14, 22, 47),
+            SigScheme::LmsShake192Hybrid => panic!("not an SLH-DSA parameter set"),
         };
         Params {
             n,

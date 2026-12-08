@@ -17,7 +17,7 @@ nothing but SHAKE256:
 | Layer | Construction |
 |---|---|
 | Hashing | SHAKE256, domain-separated, 512-bit digests (Grover/BHT budgeted) |
-| Signatures | SLH-DSA (FIPS 205 / SPHINCS+), SHAKE parameter sets, stateless |
+| Signatures | SLH-DSA (FIPS 205 / SPHINCS+), SHAKE parameter sets, stateless; and an opt-in hybrid: LMS (SP 800-208, SHAKE256/192, 901-byte one-time signatures) with an SLH-DSA-192s fallback key, consensus refusing any one-time leaf used before |
 | Addresses | `SHAKE256(scheme ‖ public key)`, 512-bit, `bqp1…` encoding |
 | Ledger | UTXO, segregated witnesses, non-malleable txids |
 | Proof-of-work | SeqMem-SHAKE: 8 MiB data-dependent scratchpad, 2^18 chained hashes per evaluation, to limit Grover miners |
@@ -113,7 +113,8 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 |---|---|
 | `src/hash.rs` | `Hash512`, tagged SHAKE256 |
 | `src/encoding.rs` | Canonical binary encoding (minimal varints, no trailing bytes) |
-| `src/crypto.rs` | `SigScheme`, `KeyPair`, `PublicKey`, `Address` (SLH-DSA) |
+| `src/crypto.rs` | `SigScheme`, `KeyPair`, `PublicKey`, `Address` (SLH-DSA, and the LMS hybrid with its one-time leaf nullifiers) |
+| `src/lms.rs` | LMS / LM-OTS (RFC 8554) with SP 800-208's SHAKE256/192 parameters: key derivation, one-time signing, verification |
 | `src/tx.rs` | Transactions, txid/wtxid, sighash |
 | `src/block.rs` | Headers, target/work, Merkle roots and proofs |
 | `src/pow.rs` | SeqMem-SHAKE sequential-memory proof-of-work |
@@ -122,7 +123,7 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `src/store.rs` | Storage: `MemStore`, and `DiskStore` (redb, ACID) for bodies, index, UTXOs and undo |
 | `src/mempool.rs` | Fee-rate-ordered transaction pool |
 | `src/miner.rs` | Block templates and nonce search |
-| `src/wallet.rs` | Deterministic single-seed wallet, coin selection, signing |
+| `src/wallet.rs` | Deterministic single-seed wallet, coin selection, signing; a fresh one-time leaf per input for hybrid keys, never one the wallet or the chain has used |
 | `src/net/kem.rs` | Hybrid FrodoKEM-976-SHAKE ⊕ HQC-192 KEM |
 | `src/net/handshake.rs` | Mutually authenticated, forward-secret handshake (SLH-DSA identities) |
 | `src/net/transport.rs` | ChaCha20-Poly1305 record layer |
@@ -140,6 +141,8 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `src/stark/p2sh_p2wpkh.rs` | The P2SH-P2WPKH claim: the key-hash claim, a constant link, and HASH160 of the redeem script |
 | `src/sigagg/` | Signature-aggregation feasibility prototype (not consensus): a reference SLH-DSA-SHAKE verifier that records every hash call, WOTS+ chains on Plonky3's Keccak-f AIR, a non-hiding proof configuration |
 | `src/stark/hash160.rs` | HASH160 = RIPEMD-160(SHA-256) of a 33-byte input: the composed AIR, and knowledge of a 33-byte HASH160 preimage (key validity not checked) |
+| `tests/lms.rs` | LMS: RFC 8554 Test Case 2 byte for byte, chain counts, SHAKE256/192 signatures against `hbs-lms` both ways, tampering |
+| `tests/stateful.rs` | The hybrid: both signing paths and contexts, a one-time spend recorded, a used leaf refused forever, one leaf twice in a transaction or block, pending conflicts, reorg and restart, the wallet's leaf allocation, mainnet policy |
 | `tests/chain.rs` | Tests: payments, double-spends, forgeries, replay, reorgs, invalid branches, bad PoW, retargeting, sync helpers |
 | `tests/storage.rs` | Persistence: restart, reorg after restart, invalid status, failure injection, network binding |
 | `tests/stark.rs` | Claim proofs: SHA-256 against `sha2`, AIR soundness under tampering, statement and profile binding, security estimates, hiding budget, proof height and encoding, timings |
@@ -195,6 +198,8 @@ Details and status are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
    2,100–2,300 (128s) to 6,100–6,400 (128f) Keccak-f permutations, and
    even a complete circuit would only beat the signatures it replaces at
    about 1.6 MB of them, which needs hundreds of GB of prover memory. Not viable as designed; throughput via
-   signature size instead (ARCHITECTURE §3).
+   signature size instead (ARCHITECTURE §3): built as an opt-in hybrid,
+   LMS (SP 800-208) one-time signatures of 901 bytes, about 18× smaller
+   than 192s, with an SLH-DSA-192s fallback key in the same address.
 3. Hash-based multisig and timelock scripts.
 4. Re-tuning PoW parameters from concrete quantum resource estimates.

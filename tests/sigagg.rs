@@ -24,7 +24,7 @@ type Signed = (SigScheme, Vec<u8>, Vec<u8>);
 fn signed() -> &'static Vec<Signed> {
     static S: OnceLock<Vec<Signed>> = OnceLock::new();
     S.get_or_init(|| {
-        SigScheme::ALL
+        SigScheme::SLH_DSA
             .into_iter()
             .map(|scheme| {
                 let kp = KeyPair::from_seed(scheme, b"sigagg test key");
@@ -457,7 +457,7 @@ fn every_profile_meets_the_conjectured_target() {
 #[ignore]
 fn permutation_counts_across_signatures() {
     const SAMPLES: u8 = 8;
-    for scheme in SigScheme::ALL {
+    for scheme in SigScheme::SLH_DSA {
         let kp = KeyPair::from_seed(scheme, b"sigagg test key");
         let pk = &kp.public_key().bytes;
         let mut totals: Vec<usize> = (1..=SAMPLES)

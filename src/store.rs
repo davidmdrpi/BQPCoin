@@ -28,7 +28,7 @@ use std::fmt;
 use std::path::Path;
 
 /// On-disk format version. Bump on any incompatible change.
-pub const FORMAT_VERSION: u32 = 3;
+pub const FORMAT_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreError(pub String);
@@ -89,8 +89,9 @@ pub enum UndoOp {
     Created(OutPoint),
     /// An output was removed; this was its value.
     Spent(OutPoint, UtxoEntry),
-    /// A snapshot entry was claimed (its nullifier was recorded).
-    Claimed(Hash512),
+    /// A one-time nullifier was recorded: a claimed snapshot entry, or a
+    /// used LMS leaf.
+    Nullified(Hash512),
 }
 
 /// Data needed to disconnect a block from the UTXO set: every change in
@@ -110,9 +111,9 @@ pub struct Batch {
     pub entries: Vec<(Hash512, IndexEntry)>,
     pub utxos: Vec<(OutPoint, Option<UtxoEntry>)>,
     pub undo: Vec<(Hash512, Option<Undo>)>,
-    /// Claimed snapshot entries (nullifiers): `true` to record, `false` to
-    /// forget (a reorg un-claimed it).
-    pub claimed: Vec<(Hash512, bool)>,
+    /// One-time nullifiers (claimed snapshot entries, used LMS leaves):
+    /// `true` to record, `false` to forget (a reorg undid it).
+    pub nullifiers: Vec<(Hash512, bool)>,
     /// The active chain from this height upwards is replaced by `active_tail`.
     pub active_from: Option<u32>,
     pub active_tail: Vec<Hash512>,
@@ -128,7 +129,7 @@ impl Batch {
             && self.entries.is_empty()
             && self.utxos.is_empty()
             && self.undo.is_empty()
-            && self.claimed.is_empty()
+            && self.nullifiers.is_empty()
             && self.active_from.is_none()
             && self.meta.is_empty()
     }
@@ -139,8 +140,8 @@ pub struct Snapshot {
     pub entries: Vec<(Hash512, IndexEntry)>,
     pub active: Vec<Hash512>,
     pub utxos: Vec<(OutPoint, UtxoEntry)>,
-    /// Nullifiers of the claimed snapshot entries.
-    pub claimed: Vec<Hash512>,
+    /// One-time nullifiers: claimed snapshot entries and used LMS leaves.
+    pub nullifiers: Vec<Hash512>,
     /// Digest of the consensus parameters the database was created under.
     pub consensus: Hash512,
 }
@@ -250,7 +251,7 @@ fn encode_undo(u: &Undo) -> Vec<u8> {
                 w.u8(1).raw(&encode_outpoint(o));
                 put_utxo(&mut w, e);
             }
-            UndoOp::Claimed(n) => {
+            UndoOp::Nullified(n) => {
                 w.u8(2).raw(n.as_bytes());
             }
         }
@@ -267,7 +268,7 @@ fn decode_undo(b: &[u8]) -> Result<Undo, StoreError> {
         ops.push(match tag {
             0 => UndoOp::Created(decode_outpoint(r.take(68)?)?),
             1 => UndoOp::Spent(decode_outpoint(r.take(68)?)?, get_utxo(&mut r)?),
-            2 => UndoOp::Claimed(Hash512(r.array()?)),
+            2 => UndoOp::Nullified(Hash512(r.array()?)),
             _ => return Err(StoreError("bad undo op".into())),
         });
     }
@@ -343,8 +344,9 @@ const INDEX: TableDefinition<&[u8], &[u8]> = TableDefinition::new("index");
 const ACTIVE: TableDefinition<u32, &[u8]> = TableDefinition::new("active");
 const UTXOS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("utxos");
 const UNDO: TableDefinition<&[u8], &[u8]> = TableDefinition::new("undo");
-/// Nullifiers of claimed snapshot entries (empty values).
-const CLAIMED: TableDefinition<&[u8], &[u8]> = TableDefinition::new("claimed");
+/// One-time nullifiers (empty values): claimed snapshot entries and used
+/// LMS leaves, domain-separated so they never collide.
+const NULLIFIERS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("nullifiers");
 
 /// redb-backed store. Every commit is durable (fsync) before it returns.
 pub struct DiskStore {
@@ -367,7 +369,7 @@ impl DiskStore {
         tx.open_table(ACTIVE).map_err(se)?;
         tx.open_table(UTXOS).map_err(se)?;
         tx.open_table(UNDO).map_err(se)?;
-        tx.open_table(CLAIMED).map_err(se)?;
+        tx.open_table(NULLIFIERS).map_err(se)?;
         tx.commit().map_err(se)?;
         Ok(DiskStore { db })
     }
@@ -422,16 +424,16 @@ impl Store for DiskStore {
             let (k, v) = row.map_err(se)?;
             utxos.push((decode_outpoint(k.value())?, decode_utxo(v.value())?));
         }
-        let mut claimed = vec![];
-        for row in tx.open_table(CLAIMED).map_err(se)?.iter().map_err(se)? {
+        let mut nullifiers = vec![];
+        for row in tx.open_table(NULLIFIERS).map_err(se)?.iter().map_err(se)? {
             let (k, _) = row.map_err(se)?;
-            claimed.push(hash_key(k.value())?);
+            nullifiers.push(hash_key(k.value())?);
         }
         Ok(Some(Snapshot {
             entries,
             active,
             utxos,
-            claimed,
+            nullifiers,
             consensus,
         }))
     }
@@ -481,9 +483,9 @@ impl Store for DiskStore {
                     None => t.remove(&k[..]).map_err(se)?,
                 };
             }
-            let mut t = tx.open_table(CLAIMED).map_err(se)?;
-            for (n, claimed) in &batch.claimed {
-                if *claimed {
+            let mut t = tx.open_table(NULLIFIERS).map_err(se)?;
+            for (n, record) in &batch.nullifiers {
+                if *record {
                     t.insert(&n.as_bytes()[..], &[][..]).map_err(se)?;
                 } else {
                     t.remove(&n.as_bytes()[..]).map_err(se)?;

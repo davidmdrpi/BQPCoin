@@ -15,6 +15,7 @@ pub mod claims;
 pub mod crypto;
 pub mod encoding;
 pub mod hash;
+pub mod lms;
 pub mod mempool;
 pub mod miner;
 pub mod net;
