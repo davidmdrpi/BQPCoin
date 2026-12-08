@@ -86,12 +86,12 @@ tampered. Its transcripts give the exact work, in Keccak-f permutations,
 for a 64-byte sighash under the transaction context. The chain steps
 depend on the message's digits; everything else is fixed:
 
-| Parameter set | Permutations, 8 signatures (min / median / max) | Of which WOTS+ chain steps |
+| Parameter set | Permutations, 8 signatures (min / median / max; the median is the mean of the middle two) | Of which WOTS+ chain steps |
 |---|---|---|
 | SLH-DSA-SHAKE-128s | 2,129 / 2,189 / 2,279 | ~87% |
-| SLH-DSA-SHAKE-192s | 3,004 / 3,064 / 3,154 | ~87% |
-| SLH-DSA-SHAKE-256s | 4,318 / 4,513 / 4,783 | ~89% |
-| SLH-DSA-SHAKE-128f | 6,083 / 6,263 / 6,398 | ~94% |
+| SLH-DSA-SHAKE-192s | 3,004 / 3,049 / 3,154 | ~87% |
+| SLH-DSA-SHAKE-256s | 4,318 / 4,483 / 4,783 | ~89% |
+| SLH-DSA-SHAKE-128f | 6,083 / 6,240.5 / 6,398 | ~94% |
 
 Every F and H call is one permutation. The compressions (T_len, T_k)
 absorb several blocks, and so does the message digest for n > 16: its
@@ -155,8 +155,8 @@ about 1.6 MB of them:
 | Scheme | Signature | Signatures to break even | Permutations (median) | Trace (2,633 columns × 8 B) |
 |---|---|---|---|---|
 | 128s | 7,856 B | ~205 | ~450,000 | 2^24 rows: ~353 GB, ×4 extended |
-| 192s | 16,224 B | ~100 | ~306,000 | 2^23 rows: ~177 GB, ×4 extended |
-| 256s | 29,792 B | ~55 | ~248,000 | 2^23 rows: ~177 GB, ×4 extended |
+| 192s | 16,224 B | ~100 | ~305,000 | 2^23 rows: ~177 GB, ×4 extended |
+| 256s | 29,792 B | ~55 | ~247,000 | 2^23 rows: ~177 GB, ×4 extended |
 
 Each proven permutation costs about 0.5 MB of trace (24 rows × 2,633
 columns) before the blowup. **Merely breaking even needs hundreds of GB of

@@ -378,12 +378,11 @@ fn the_whole_statement_is_bound_before_any_challenge() {
     fewer.pop();
     let fewer = WotsChainAir::new(16, &seed, fewer);
     assert_ne!(fewer.first_challenge(&AGG_R4), first, "one chain fewer");
-    // A step count: one chain starting a step later (every real chain runs
-    // to step 14), which keeps the height.
+    // A step count alone (PR #12 review): one chain a step shorter, its
+    // address unchanged, which keeps the height.
     let a = some.iter().position(|c| c.steps >= 2).unwrap();
     let mut shorter = some.clone();
     shorter[a].steps -= 1;
-    shorter[a].adrs[31] += 1;
     let shorter = WotsChainAir::new(16, &seed, shorter);
     assert_eq!(shorter.height(), base.height());
     assert_ne!(shorter.first_challenge(&AGG_R4), first, "a step count");
@@ -477,11 +476,12 @@ fn permutation_counts_across_signatures() {
             .collect();
         totals.sort();
         println!(
-            "{}: {} signatures: min {}, median {}, max {} permutations",
+            "{}: {} signatures: min {}, median {:.1}, max {} permutations",
             scheme.name(),
             SAMPLES,
             totals[0],
-            totals[totals.len() / 2],
+            // An even count: the mean of the two middle values.
+            (totals[totals.len() / 2 - 1] + totals[totals.len() / 2]) as f64 / 2.0,
             totals[totals.len() - 1]
         );
     }
