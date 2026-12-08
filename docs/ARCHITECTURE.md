@@ -82,52 +82,81 @@ trade-offs:
 SLH-DSA-SHAKE verifier written from the FIPS 205 algorithms (pure mode
 with a context string) that records every hash call. Tests check that it
 agrees with the `slh-dsa` crate on every parameter set, valid and
-tampered. Its transcripts give the exact work, in Keccak-f permutations
-(every F and H call is one; the compressions and the message digest
-absorb several blocks):
+tampered. Its transcripts give the exact work, in Keccak-f permutations,
+for a 64-byte sighash under the transaction context. The chain steps
+depend on the message's digits; everything else is fixed:
 
-| Parameter set | Permutations per verification | WOTS+ chain steps |
+| Parameter set | Permutations, 8 signatures (min / median / max) | Of which WOTS+ chain steps |
 |---|---|---|
-| SLH-DSA-SHAKE-128s | 2,085 | 1,800 (86%) |
-| SLH-DSA-SHAKE-192s | 3,139 | 2,745 (87%) |
-| SLH-DSA-SHAKE-256s | 4,678 | 4,140 (88%) |
-| SLH-DSA-SHAKE-128f | 6,174 | 5,760 (93%) |
+| SLH-DSA-SHAKE-128s | 2,129 / 2,189 / 2,279 | ~87% |
+| SLH-DSA-SHAKE-192s | 3,004 / 3,064 / 3,154 | ~87% |
+| SLH-DSA-SHAKE-256s | 4,318 / 4,513 / 4,783 | ~89% |
+| SLH-DSA-SHAKE-128f | 6,083 / 6,263 / 6,398 | ~94% |
+
+Every F and H call is one permutation. The compressions (T_len, T_k)
+absorb several blocks, and so does the message digest for n > 16: its
+input is `3n + 87` bytes, which crosses SHAKE256's 136-byte rate.
 
 **The chains as an AIR.** `sigagg::wots_chain` proves a list of WOTS+
 chains on Plonky3's Keccak-f AIR (`p3-keccak-air`, 2,633 columns, 24 rows
-per permutation). For n ∈ {16, 24, 32} a step's input `PK.seed ‖ ADRS ‖ x`
-fits one SHAKE256 block in whole lanes. So the seed, the padding, the
-start and end values, the step-to-step link and the hash-address
-increment are all **linear constraints on the AIR's own limbs**, with no
-extra columns. They are selected by periodic columns the verifier derives
-from the public chain list. Tests isolate each constraint group by
-rebuilding a fully consistent Keccak trace from edited inputs, and each
-test fails without its group. The proof configuration
-(`sigagg::config`) uses the claims' commitments and transcript, without
-zero knowledge: signatures are public.
+per permutation).
+* For n ∈ {16, 24, 32} a step's input `PK.seed ‖ ADRS ‖ x` fits one
+  SHAKE256 block in whole lanes. So the seed, the padding, the start and
+  end values, the step-to-step link and the hash-address increment are
+  all **linear constraints on the AIR's own limbs**, with no extra
+  columns, selected by periodic columns the verifier derives from the
+  public chain list.
+* **The whole statement is in the transcript** (PR #12 review). The seed
+  and the chain list reach the constraints only as AIR constants and
+  periodic columns, which the verifier evaluates *after* sampling the
+  out-of-domain point. Without binding them first, whoever chose the
+  statement after seeing a proof could make coordinated edits whose
+  contributions cancel at that point. The transcript therefore starts
+  from a tagged digest of a canonical encoding of n, the seed, the chain
+  count and every ordered (address, start, steps, end). A test checks
+  this on the transcript itself (the first challenge), apart from any
+  constraint, for every field and for coordinated edits that keep the
+  trace height, and fails if the digest is left out.
+* Tests isolate each constraint group by rebuilding a fully consistent
+  Keccak trace from edited inputs, and each fails without its group.
+* The proof configuration (`sigagg::config`) uses the claims' commitments
+  and transcript, without zero knowledge: signatures are public. Its
+  profiles' query counts are the fewest that reach 128 bits by Plonky3's
+  full conjectured estimate for this AIR (with the random-words
+  correction): 114 at rate 1/2, 57 at 1/4, 29 at 1/16. A test checks
+  each, and that one query fewer falls short.
 
-**Measurements** (4-core container, `--features parallel`, all 1,800
+**Measurements** (4-core container, `--features parallel`, all 1,845
 chain steps of one 128s signature, 2^16 rows):
 
-| Profile | Prove | Verify | Proof |
-|---|---|---|---|
-| rate 1/2, 112 queries | 7.0 s (257 permutations/s) | 59 ms | 2.93 MB |
-| rate 1/4, 56 queries | 11.1 s (163 permutations/s) | 43 ms | 1.60 MB |
-| rate 1/16, 28 queries | needs a ~22 GB extension: not run | | |
-
-The chain wiring costs almost nothing over the bare Keccak AIR; padding
-to a power of two accounts for most of the gap. At rate 1/4 the proof is
-**1.52 MB for 131 steps, 1.56 MB for 487 and 1.60 MB for 1,800**: nearly
-flat, as STARK proofs are.
-
-**Break-even.** One proof replaces signatures only once it covers about
-1.6 MB of them:
-
-| Scheme | Signature | Signatures to break even | Permutations | Trace (2,633 columns × 8 B) |
+| Profile | Prove | Verify | Proof | Statement (public data) |
 |---|---|---|---|---|
-| 128s | 7,856 B | ~205 | ~425,000 | 2^24 rows: ~350 GB, ×4 extended |
-| 192s | 16,224 B | ~100 | ~310,000 | 2^23 rows: ~177 GB, ×4 extended |
-| 256s | 29,792 B | ~55 | ~255,000 | 2^23 rows: ~177 GB, ×4 extended |
+| rate 1/2, 114 queries | 6.9 s (268 permutations/s) | 56 ms | 2.98 MB | 16.0 KB |
+| rate 1/4, 57 queries | 10.8 s (170 permutations/s) | 56 ms | 1.63 MB | 16.0 KB |
+| rate 1/16, 29 queries | needs a ~22 GB extension: not run | | | |
+
+* The chain wiring costs almost nothing over the bare Keccak AIR; padding
+  to a power of two accounts for most of the gap.
+* At rate 1/4 the proof is **1.55 MB for 120 steps, 1.58 MB for 478 and
+  1.63 MB for 1,845**: nearly flat, as STARK proofs are.
+* **The prototype replaces no signature bytes.** Its statement holds
+  every chain's start value, and those *are* the signature's WOTS+
+  elements: 16 KB of public data for one 128s signature's chains, twice
+  the 7.9 KB signature. Dropping signatures needs a **complete circuit**:
+  FORS, the hypertree and the digest proven too, with only the public
+  key and the sighash public (which the block holds anyway).
+
+**Break-even, an optimistic projection for such a complete circuit.** If
+its proof stays at the measured ~1.6 MB (the complete circuit is wider
+and taller, so this is a lower bound) and its public data is only what
+the block already holds, one proof replaces signatures once it covers
+about 1.6 MB of them:
+
+| Scheme | Signature | Signatures to break even | Permutations (median) | Trace (2,633 columns × 8 B) |
+|---|---|---|---|---|
+| 128s | 7,856 B | ~205 | ~450,000 | 2^24 rows: ~353 GB, ×4 extended |
+| 192s | 16,224 B | ~100 | ~306,000 | 2^23 rows: ~177 GB, ×4 extended |
+| 256s | 29,792 B | ~55 | ~248,000 | 2^23 rows: ~177 GB, ×4 extended |
 
 Each proven permutation costs about 0.5 MB of trace (24 rows × 2,633
 columns) before the blowup. **Merely breaking even needs hundreds of GB of

@@ -3,7 +3,7 @@
 //!
 //! A chain step is `x ← F(PK.seed, ADRS, x) = SHAKE256(PK.seed ‖ ADRS ‖ x)`
 //! truncated to n bytes, with ADRS's hash address counting up. Chain steps
-//! are 86–93% of an SLH-DSA verification's permutations ([`super::slh`]).
+//! are about 87–94% of an SLH-DSA verification's permutations ([`super::slh`]).
 //!
 //! # Layout
 //!
@@ -31,6 +31,17 @@
 //! verifier's work grows with the batch. A production design would
 //! connect chains to the rest of the verification with a lookup argument
 //! instead.
+//!
+//! The seed and the chain list are AIR constants and periodic columns,
+//! which the verifier evaluates only after drawing its challenges. So the
+//! transcript starts from a digest of the whole statement
+//! ([`WotsChainAir::statement_digest`]); otherwise the statement could be
+//! chosen after the proof, with coordinated edits that cancel at the
+//! out-of-domain point.
+//!
+//! The statement holds every chain's start value, and those are the
+//! signature's own WOTS+ elements: this proof replaces no signature
+//! bytes. Only a complete verification circuit could.
 
 use std::borrow::Cow;
 
@@ -45,7 +56,8 @@ use shake::{ExtendableOutput, Shake256, Update, XofReader};
 
 use super::config::{AggConfig, AggProfile, config};
 use super::slh::{RATE, Role, Transcript};
-use crate::stark::config::Val;
+use crate::hash::{Hash512, tagged_hash};
+use crate::stark::config::{Challenge, Val};
 
 /// Limbs of the permutation state (25 lanes of four 16-bit limbs).
 const STATE_LIMBS: usize = 100;
@@ -242,15 +254,67 @@ impl WotsChainAir {
         format!("wots-chains/n={}", self.n)
     }
 
+    /// A canonical encoding of the whole public statement: n, the seed, the
+    /// number of chains, then each chain in order as its address, start
+    /// value, step count and end value. Every field has a fixed size given
+    /// n, so the encoding is injective.
+    pub fn statement_encoding(&self) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&(self.n as u32).to_le_bytes());
+        v.extend_from_slice(&self.seed);
+        v.extend_from_slice(&(self.chains.len() as u64).to_le_bytes());
+        for c in &self.chains {
+            v.extend_from_slice(&c.adrs);
+            v.extend_from_slice(&c.x_start);
+            v.extend_from_slice(&(c.steps as u32).to_le_bytes());
+            v.extend_from_slice(&c.x_end);
+        }
+        v
+    }
+
+    /// The digest of [`Self::statement_encoding`] the transcript starts
+    /// from. The seed and the chain list reach the constraints only as AIR
+    /// constants and periodic columns, which the verifier evaluates after
+    /// sampling the out-of-domain point; without this, whoever chose the
+    /// statement after seeing a proof could make coordinated edits that
+    /// cancel at that point.
+    pub fn statement_digest(&self) -> Hash512 {
+        tagged_hash(
+            "BQPCOIN/sigagg/wots-chains/v1",
+            &[&self.statement_encoding()],
+        )
+    }
+
+    fn config(&self, profile: &AggProfile) -> AggConfig {
+        config(
+            profile,
+            &self.statement(),
+            self.statement_digest().as_bytes(),
+        )
+    }
+
     /// Prove the chains (`None` if one doesn't end where it claims).
     pub fn prove(&self, profile: &AggProfile) -> Option<Proof<AggConfig>> {
         let trace = self.generate_trace()?;
-        p3_uni_stark::prove(&config(profile, &self.statement()), self, trace, &[]).ok()
+        p3_uni_stark::prove(&self.config(profile), self, trace, &[]).ok()
     }
 
     pub fn verify(&self, profile: &AggProfile, proof: &Proof<AggConfig>) -> bool {
         proof.degree_bits == self.height().trailing_zeros() as usize
-            && p3_uni_stark::verify(&config(profile, &self.statement()), self, proof, &[]).is_ok()
+            && p3_uni_stark::verify(&self.config(profile), self, proof, &[]).is_ok()
+    }
+
+    /// For tests: the first challenge this statement's transcript gives,
+    /// before anything is observed. It depends on the statement only
+    /// through the transcript, so a test of it checks the binding apart
+    /// from any constraint.
+    #[doc(hidden)]
+    pub fn first_challenge(&self, profile: &AggProfile) -> Challenge {
+        use p3_challenger::FieldChallenger;
+        use p3_uni_stark::StarkGenericConfig;
+        self.config(profile)
+            .initialise_challenger()
+            .sample_algebra_element()
     }
 
     fn periodic<F: PrimeCharacteristicRing>(&self) -> Vec<Vec<F>> {
