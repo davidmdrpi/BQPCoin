@@ -174,18 +174,44 @@ pub fn outputs_of_key(public_key: &[u8]) -> Option<Vec<SnapshotOutput>> {
     ])
 }
 
+/// Every output a key revealed on chain **exposes**: the outputs of both
+/// points with its x-coordinate, `P` and `−P`. The key may be
+/// * a 33- or 65-byte SEC1 key (a P2PKH, P2WPKH or P2SH-P2WPKH spend,
+///   P2PK, a bare multisig);
+/// * a 32-byte **x-only** key (BIP 340): a Taproot output key, or an
+///   internal key revealed by a script-path spend, or a Tapscript key.
+///
+/// Both parities, whatever the encoding: an x-only key fixes the point
+/// only up to sign, and in any case whoever recovers `k` for `P` (the
+/// adversary of §6, with a quantum computer) knows `n − k` for `−P`, whose
+/// outputs have different hashes. `None` if the bytes aren't a key.
+pub fn outputs_exposed_by(revealed_key: &[u8]) -> Option<Vec<SnapshotOutput>> {
+    let pt = match revealed_key.len() {
+        32 => secp256k1::parse_public_key(&[&[0x02], revealed_key].concat())?,
+        _ => secp256k1::parse_public_key(revealed_key)?,
+    };
+    let neg = secp256k1::Affine {
+        y: (secp256k1::field_modulus() - &pt.y) % secp256k1::field_modulus(),
+        x: pt.x.clone(),
+    };
+    let mut out = outputs_of_key(&secp256k1::compress(&pt))?;
+    out.extend(outputs_of_key(&secp256k1::compress(&neg))?);
+    Some(out)
+}
+
 /// HASH160 of a message of any length.
 fn hash160_any(msg: &[u8]) -> [u8; 20] {
     use crate::stark::{ripemd160, sha256};
     ripemd160::ripemd160_short(&sha256::sha256(msg))
 }
 
-/// Classify outputs given every public key revealed on chain. Keys that
-/// don't parse are ignored: they reveal nothing usable.
+/// Classify outputs given every public key revealed on chain, in any
+/// encoding [`outputs_exposed_by`] takes (SEC1 or x-only). Keys that don't
+/// parse are ignored: they reveal nothing usable.
 pub fn classify(outputs: &[SnapshotOutput], revealed_keys: &[&[u8]]) -> Vec<Exposure> {
     let exposed: std::collections::HashSet<SnapshotOutput> = revealed_keys
         .iter()
-        .filter_map(|k| outputs_of_key(k))
+        .filter_map(|k| outputs_exposed_by(k))
         .flatten()
         .collect();
     outputs
@@ -293,7 +319,7 @@ pub enum SnapshotError {
 }
 
 /// Build the snapshot from BTC outputs (outpoint, output, value) and every
-/// public key revealed on chain. Duplicate outpoints are an error. Exposed
+/// public key revealed on chain (SEC1 or x-only). Duplicate outpoints are an error. Exposed
 /// outputs are left out (see [`classify`]). The rest are ordered by
 /// outpoint, so the root depends only on the set of outputs.
 pub fn build_snapshot(

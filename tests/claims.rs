@@ -569,6 +569,50 @@ fn an_undecodable_claim_proof_fails_before_any_verification() {
     assert!(txs.iter().all(|t| !chain.is_claimed(&nullifier(t))));
 }
 
+/// Valid claims connect first (new outputs, claimed entries), then a
+/// claim whose proof decodes but doesn't verify fails the block: every
+/// change is rolled back, in memory and on disk, and the valid claims can
+/// be mined afterwards.
+#[test]
+fn a_failed_claim_proof_rolls_back_the_claims_before_it() {
+    let mut rnd = [0u8; 8];
+    getrandom::fill(&mut rnd).unwrap();
+    let dir = std::env::temp_dir().join(format!("bqpcoin-rollback-{}", u64::from_le_bytes(rnd)));
+    let path = dir.join("chain.redb");
+    let valid = claims()[..3].to_vec();
+    let mut forged = claims()[3].clone();
+    forged.claim.as_mut().unwrap().proof = valid[0].claim.as_ref().unwrap().proof.clone();
+    let mut chain = Chain::open(params(), &path).unwrap();
+    let (tip, utxos) = (chain.tip(), chain.utxo_count());
+    let mut txs = valid.clone();
+    txs.push(forged.clone());
+    let blk = block_on(&chain, tip, txs, 0);
+    let r = chain.submit_block(blk, None);
+    assert_eq!(r, Err(ChainError::BadClaimProof { tx: forged.txid() }));
+    // The failure came from verification, not from decoding.
+    assert!(chain.claim_verification_stats().proofs_verified > 0);
+    let unchanged = |chain: &Chain| {
+        assert_eq!((chain.tip(), chain.utxo_count()), (tip, utxos));
+        for t in valid.iter().chain([&forged]) {
+            assert!(!chain.is_claimed(&nullifier(t)));
+            let out = OutPoint {
+                txid: t.txid(),
+                index: 0,
+            };
+            assert!(chain.utxo(&out).is_none());
+        }
+    };
+    unchanged(&chain);
+    drop(chain);
+    let mut chain = Chain::open(params(), &path).unwrap();
+    unchanged(&chain);
+    let blk = block_on(&chain, tip, valid.clone(), 1);
+    chain.submit_block(blk, None).unwrap();
+    assert!(valid.iter().all(|t| chain.is_claimed(&nullifier(t))));
+    drop(chain);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A block of many claims whose proofs decode but don't verify (a real
 /// proof, for another statement) is checked by at most one worker per
 /// core, never one thread per claim.

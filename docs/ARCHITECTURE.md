@@ -683,17 +683,29 @@ used. So an output is unexposed only if its key was never revealed
 anywhere on chain, in any format.
 
 `src/snapshot.rs` applies this rule ahead of the consensus side. Given
-every public key revealed on chain, in either SEC1 encoding (parsed and
-checked to be on the curve), `snapshot::classify` derives the output hash
-each key determines in all four formats, and flags matching snapshot
-outputs as exposed. Those fall under the exposed-key policy rather than
-the unexposed-output claims.
+every public key revealed on chain, `snapshot::classify` derives the
+output hash each key determines in all four formats, and flags matching
+snapshot outputs as exposed. Those fall under the exposed-key policy
+rather than the unexposed-output claims.
+* Keys come in either SEC1 encoding, or **x-only** (BIP 340, 32 bytes):
+  Taproot output keys, internal keys revealed by script-path spends, and
+  Tapscript keys. Each is parsed and checked to be on the curve.
+* **Both parities are exposed**, `P` and `−P`, whatever the encoding. An
+  x-only key fixes the point only up to sign. And whoever recovers `k`
+  for `P` knows `n − k` for `−P`, whose encodings, and so whose output
+  hashes, differ (`snapshot::outputs_exposed_by`).
+* Producing the list of revealed keys from the BTC chain (every input
+  and witness that shows one, every P2PK, bare-multisig and P2TR output)
+  is the snapshot builder's job, outside this crate **[decision]**.
 
 A regression test covers one key with three outputs. Its legacy P2PKH
 output was spent, revealing the key; its native P2WPKH and P2SH-P2WPKH
 outputs were never touched. All three are flagged, while another key's
 outputs are not. Revealing the *uncompressed* encoding exposes the
-compressed-key formats too.
+compressed-key formats too. A second test reveals one key as x-only, as
+compressed, as uncompressed, and as its negation's compressed encoding:
+each exposes all eight outputs of `k` and `n − k` (`n − k` computed with
+`k256`), and leaves another key's outputs alone.
 
 Refinements to the proposal:
 
@@ -1183,7 +1195,7 @@ handshake, neither can be an honest race, and each costs a verification.
 
 *Tests* (`tests/claims.rs`, `tests/snapshot.rs`, plus P2P tests):
 * outputs parse from raw scripts; the builder leaves out a revealed key's
-  output, rejects a repeated outpoint, and gives an order-independent
+  outputs (both parities, SEC1 or x-only), rejects a repeated outpoint, and gives an order-independent
   root;
 * claim transactions round-trip, and the txid excludes proof and path but
   includes the variant;
@@ -1203,6 +1215,9 @@ handshake, neither can be an honest race, and each costs a verification.
   counts the work), and leaves tip, UTXOs and claimed set unchanged;
 * a block of 64 claims with real proofs for other statements is verified
   by at most one worker per core, each stopping at its first failure;
+* valid claims followed by one whose proof decodes but doesn't verify:
+  the block fails and everything is rolled back (outputs, claimed set),
+  in memory and on disk, and the valid claims are mined afterwards;
 * a `MAX_MONEY` claim mined through the mempool and the template;
 * a reorg un-claims, and the claim is mined again on the new branch;
 * the claimed set survives a restart (`DiskStore`);

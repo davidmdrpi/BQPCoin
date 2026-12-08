@@ -5,7 +5,7 @@
 use bqpcoin::COIN;
 use bqpcoin::snapshot::{
     BtcOutPoint, Exposure, OutputKind, SnapshotError, SnapshotOutput, build_snapshot, classify,
-    outputs_of_key, snapshot_root,
+    outputs_exposed_by, outputs_of_key, snapshot_root,
 };
 use bqpcoin::stark::{secp256k1, sha256};
 use sha2::Digest;
@@ -218,4 +218,98 @@ fn snapshot_entries_are_keyed_by_outpoint() {
     other.hash = [5; 20];
     assert_eq!(other.nullifier(), entries[0].nullifier());
     assert_ne!(other.leaf(), entries[0].leaf());
+}
+
+/// n − k, from k256 (independent of this crate).
+fn negated(k: &[u8; 32]) -> [u8; 32] {
+    use k256::elliptic_curve::PrimeField;
+    let s = k256::Scalar::from_repr((*k).into()).unwrap();
+    (-s).to_repr().into()
+}
+
+/// The script of each format for the key k·G, from k256, sha2 and ripemd.
+fn scripts_of(k: &[u8; 32]) -> Vec<Vec<u8>> {
+    let (c, u) = encodings(k);
+    let redeem = [&[0x00, 0x14][..], &h160(&c)].concat();
+    vec![
+        [&[0x76, 0xa9, 0x14][..], &h160(&c), &[0x88, 0xac]].concat(),
+        [&[0x76, 0xa9, 0x14][..], &h160(&u), &[0x88, 0xac]].concat(),
+        [&[0x00, 0x14][..], &h160(&c)].concat(),
+        [&[0xa9, 0x14][..], &h160(&redeem), &[0x87]].concat(),
+    ]
+}
+
+/// A key revealed x-only (a Taproot output key, or an internal key from a
+/// script-path spend) exposes the outputs of both points with that x:
+/// k·G and (n − k)·G, whose encodings, and so whose hashes, differ. So
+/// does a key revealed in SEC1 form, since recovering k gives n − k.
+#[test]
+fn a_revealed_key_exposes_both_parities_in_every_encoding() {
+    let k = key(21);
+    let neg = negated(&k);
+    let (c, u) = encodings(&k);
+    let (nc, _) = encodings(&neg);
+    let x_only: [u8; 32] = c[1..].try_into().unwrap();
+    assert_eq!(&nc[1..], &x_only[..], "same x");
+    assert_ne!(c[0], nc[0], "opposite parity");
+    // Eight outputs (four formats, two points). Compressed-key P2PKH and
+    // P2WPKH share a hash, so each point has three hashes, and the two
+    // points' hashes are disjoint: the negation is a different key.
+    let outputs: Vec<SnapshotOutput> = scripts_of(&k)
+        .into_iter()
+        .chain(scripts_of(&neg))
+        .map(|s| output(&s))
+        .collect();
+    let hashes = |os: &[SnapshotOutput]| -> std::collections::HashSet<[u8; 20]> {
+        os.iter().map(|o| o.hash).collect()
+    };
+    assert_eq!(hashes(&outputs[..4]).len(), 3);
+    assert!(hashes(&outputs[..4]).is_disjoint(&hashes(&outputs[4..])));
+    // Another key's outputs stay unexposed throughout.
+    let bystander: Vec<SnapshotOutput> = scripts_of(&key(22)).iter().map(|s| output(s)).collect();
+    let all: Vec<SnapshotOutput> = outputs.iter().chain(&bystander).copied().collect();
+    for revealed in [&x_only[..], &c, &u, &nc] {
+        let got = classify(&all, &[revealed]);
+        assert!(
+            got[..8].iter().all(|e| *e == Exposure::Exposed),
+            "{} bytes",
+            revealed.len()
+        );
+        assert!(got[8..].iter().all(|e| *e == Exposure::Unexposed));
+        assert_eq!(
+            outputs_exposed_by(revealed)
+                .unwrap()
+                .into_iter()
+                .collect::<std::collections::HashSet<_>>(),
+            outputs.iter().copied().collect()
+        );
+    }
+    // The snapshot builder leaves all eight out.
+    let triples: Vec<_> = all
+        .iter()
+        .enumerate()
+        .map(|(i, o)| {
+            (
+                BtcOutPoint {
+                    txid: [3; 32],
+                    vout: i as u32,
+                },
+                *o,
+                COIN,
+            )
+        })
+        .collect();
+    let entries = build_snapshot(&triples, &[&x_only]).unwrap();
+    assert_eq!(entries.len(), bystander.len());
+    assert!(entries.iter().all(|e| e.outpoint.vout >= 8));
+    // An x-only value that isn't a curve x-coordinate reveals nothing.
+    let mut off = [0u8; 32];
+    off[31] = 5; // 5³ + 7 = 132 is not a square mod p
+    assert!(secp256k1::parse_public_key(&[&[0x02], &off[..]].concat()).is_none());
+    assert_eq!(outputs_exposed_by(&off), None);
+    assert!(
+        classify(&all, &[&off])
+            .iter()
+            .all(|e| *e == Exposure::Unexposed)
+    );
 }

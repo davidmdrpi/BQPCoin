@@ -131,7 +131,7 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `src/stark/ripemd160.rs` | RIPEMD-160 AIR gadget (one block, both lines) |
 | `src/stark/secp256k1.rs` | secp256k1 fixed-base k·G gadget: non-native mod-p arithmetic (base-4 digit range checks, limb identities with carries), doubling-free additions, canonical compressed encoding |
 | `src/stark/claim.rs` | The compressed-key P2PKH / P2WPKH claim: HASH160 composed with k·G |
-| `src/snapshot.rs` | BTC snapshot: outputs parsed from raw scripts, eligibility (a revealed public key exposes its outputs in every format), entries keyed by BTC outpoint, the snapshot tree and its nullifiers |
+| `src/snapshot.rs` | BTC snapshot: outputs parsed from raw scripts, eligibility (a revealed public key, SEC1 or x-only, exposes its outputs in every format and both parities), entries keyed by BTC outpoint, the snapshot tree and its nullifiers |
 | `src/claims.rs` | Claim transactions: proof dispatch by claim variant, verification, and building a claim transaction |
 | `src/stark/p2pkh_uncompressed.rs` | The uncompressed-key P2PKH claim: two chained SHA-256 blocks, RIPEMD-160 and k·G |
 | `src/stark/p2sh_p2wpkh.rs` | The P2SH-P2WPKH claim: the key-hash claim, a constant link, and HASH160 of the redeem script |
@@ -142,8 +142,8 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `tests/hash160.rs` | RIPEMD-160 and HASH160: references against `ripemd`/`sha2`, tampering, the SHA-256 to RIPEMD-160 link, statement binding, security estimates |
 | `tests/p2pkh_uncompressed.rs` | Uncompressed-key P2PKH: the key-1 vector, references, chaining value and message link isolated, booleanity, statement binding, security estimates |
 | `tests/p2sh_p2wpkh.rs` | P2SH-P2WPKH: the BIP143 vector, references, the key-hash link isolated at both ends, booleanity isolated, tampering, statement binding, security estimates |
-| `tests/claims.rs` | Claims in consensus: accept, mine, double claims, twin outputs, front-running (outputs, fee, network, snapshot), malformed and ineligible claims, the wrong P2PKH encoding, early rejection of undecodable proofs, bounded verification workers, a `MAX_MONEY` claim through the miner, reorg un-claim, restart, all four output shapes |
-| `tests/snapshot.rs` | Snapshot: outputs parsed from raw scripts, per-format output hashes, one spent output exposing the key's untouched outputs, entries keyed by outpoint (duplicates rejected, twins kept, order-independent root) |
+| `tests/claims.rs` | Claims in consensus: accept, mine, double claims, twin outputs, front-running (outputs, fee, network, snapshot), malformed and ineligible claims, the wrong P2PKH encoding, early rejection of undecodable proofs, bounded verification workers, rollback after a failed proof, a `MAX_MONEY` claim through the miner, reorg un-claim, restart, all four output shapes |
+| `tests/snapshot.rs` | Snapshot: outputs parsed from raw scripts, per-format output hashes, one spent output exposing the key's untouched outputs, x-only keys and both parities, entries keyed by outpoint (duplicates rejected, twins kept, order-independent root) |
 | `tests/claim.rs` | secp256k1 and the claim: references against `k256`, tampering, a correct-but-forbidden doubling, encoding link, statement binding, security estimates |
 | `tests/p2p.rs` | Networking tests over localhost: sync, batched headers, tx/block relay, multi-hop, cross-node reorg, identity pinning, banning, discovery, seeds, anchors, address flooding, block-relay-only links, feelers, inbound eviction, false-claim correction, invalid-claim bans, snapshot mismatch at the handshake, byte-bounded relay |
 
