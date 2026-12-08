@@ -503,23 +503,17 @@ fn a_p2pkh_claim_must_use_the_encoding_the_output_pays() {
     assert_eq!(chain.check_transaction(&claims()[3]), Ok(1000));
 }
 
-/// A block of many claims whose proofs don't decode (e.g. empty) fails
-/// before any verification work is queued, and leaves the chain exactly as
-/// it was: tip, UTXOs and claimed set.
-#[test]
-fn a_block_of_invalid_claims_leaves_the_chain_unchanged() {
-    let entries: Vec<SnapshotEntry> = (0..64u8)
+/// A claim of each of `n` synthetic P2WPKH entries, all carrying `proof`.
+fn synthetic_claims(n: u32, proof: &[u8]) -> (Hash512, Vec<Transaction>) {
+    let entries: Vec<SnapshotEntry> = (0..n)
         .map(|i| SnapshotEntry {
-            outpoint: op(i, 0),
+            outpoint: op(0xee, i),
             kind: OutputKind::P2wpkh,
-            hash: [i; 20],
+            hash: [i as u8; 20],
             value: COIN,
         })
         .collect();
-    let root = snapshot_root(&entries);
-    let mut chain = Chain::new(params_with(root));
-    let (tip, utxos) = (chain.tip(), chain.utxo_count());
-    let txs: Vec<Transaction> = entries
+    let txs = entries
         .iter()
         .enumerate()
         .map(|(i, e)| Transaction {
@@ -534,19 +528,72 @@ fn a_block_of_invalid_claims_leaves_the_chain_unchanged() {
                 entry: *e,
                 variant: ClaimVariant::CompressedKey,
                 path: snapshot_proof(&entries, i),
-                proof: vec![],
+                proof: proof.to_vec(),
             }),
         })
         .collect();
-    let blk = block_on(&chain, tip, txs, 0);
+    (snapshot_root(&entries), txs)
+}
+
+/// A claim whose proof doesn't decode fails the whole block before any
+/// verification work is queued, even the work for valid claims before it,
+/// and leaves the chain exactly as it was.
+#[test]
+fn an_undecodable_claim_proof_fails_before_any_verification() {
+    let mut chain = Chain::new(params());
+    let (tip, utxos) = (chain.tip(), chain.utxo_count());
+    let valid = claims()[0].clone();
+    let mut undecodable = claims()[1].clone();
+    undecodable.claim.as_mut().unwrap().proof = vec![];
+    let blk = block_on(&chain, tip, vec![valid.clone(), undecodable.clone()], 0);
+    assert!(matches!(
+        chain.submit_block(blk, None),
+        Err(ChainError::BadClaimProof { .. })
+    ));
+    assert_eq!(chain.claim_verification_stats().proofs_verified, 0);
+    assert_eq!((chain.tip(), chain.utxo_count()), (tip, utxos));
+    assert!(!chain.is_claimed(&nullifier(&valid)) && !chain.is_claimed(&nullifier(&undecodable)));
+
+    // Many of them: rejected quickly, still nothing verified or changed.
+    let (root, txs) = synthetic_claims(64, &[]);
+    let mut chain = Chain::new(params_with(root));
+    let blk = block_on(&chain, chain.tip(), txs.clone(), 0);
     let start = std::time::Instant::now();
     assert!(matches!(
         chain.submit_block(blk, None),
         Err(ChainError::BadClaimProof { .. })
     ));
     assert!(start.elapsed() < std::time::Duration::from_secs(5));
-    assert_eq!((chain.tip(), chain.utxo_count()), (tip, utxos));
-    assert!(entries.iter().all(|e| !chain.is_claimed(&e.nullifier())));
+    assert_eq!(chain.claim_verification_stats().proofs_verified, 0);
+    assert_eq!(chain.height(), 0);
+    assert!(txs.iter().all(|t| !chain.is_claimed(&nullifier(t))));
+}
+
+/// A block of many claims whose proofs decode but don't verify (a real
+/// proof, for another statement) is checked by at most one worker per
+/// core, never one thread per claim.
+#[test]
+fn claim_verification_uses_a_bounded_set_of_workers() {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let n = (2 * cores).max(64) as u32;
+    let proof = &claims()[0].claim.as_ref().unwrap().proof;
+    let (root, txs) = synthetic_claims(n, proof);
+    // Room for that many ~1.3 MB proofs in one block.
+    let mut p = params_with(root);
+    p.max_block_bytes = n as usize * 2 * 1024 * 1024;
+    let mut chain = Chain::new(p);
+    let blk = block_on(&chain, chain.tip(), txs, 0);
+    let r = chain.submit_block(blk, None);
+    assert!(matches!(r, Err(ChainError::BadClaimProof { .. })), "{r:?}");
+    let stats = chain.claim_verification_stats();
+    assert!(
+        (1..=cores).contains(&stats.max_workers),
+        "{} workers for {n} claims on {cores} cores",
+        stats.max_workers
+    );
+    // Each worker stops at its first failure.
+    assert_eq!(stats.proofs_verified, stats.max_workers as u64);
+    assert_eq!(chain.height(), 0);
 }
 
 /// A claim worth `MAX_MONEY` paying one base unit gives a fee that, with

@@ -157,6 +157,16 @@ pub(crate) struct SigJob<'a> {
     input: usize,
 }
 
+/// Claim-proof verification work done by a [`Chain`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClaimVerificationStats {
+    /// STARK verifications run (cache hits and claims rejected before
+    /// verification don't count).
+    pub proofs_verified: u64,
+    /// The most worker threads one batch of claims has used.
+    pub max_workers: usize,
+}
+
 /// A claim proof to verify.
 pub(crate) struct ClaimJob<'a> {
     entry: crate::snapshot::SnapshotEntry,
@@ -202,6 +212,7 @@ pub struct Chain {
     sig_cache: HashSet<Hash512>,
     /// Verified claim proofs (by context and proof), likewise.
     claim_cache: HashSet<Hash512>,
+    claim_stats: ClaimVerificationStats,
     /// Error from the most recent failed connection during fork choice.
     last_error: Option<ChainError>,
     /// Header hashes whose PoW was already verified (e.g. in parallel
@@ -258,6 +269,7 @@ impl Chain {
             failed: None,
             sig_cache: HashSet::new(),
             claim_cache: HashSet::new(),
+            claim_stats: ClaimVerificationStats::default(),
             last_error: None,
             pow_verified: HashSet::new(),
             headers_prechecked: std::sync::atomic::AtomicU64::new(0),
@@ -487,10 +499,15 @@ impl Chain {
     pub fn utxo(&self, op: &OutPoint) -> Option<&UtxoEntry> {
         self.utxos.get(op)
     }
-    /// Whether the snapshot entry with this nullifier (leaf hash) was
-    /// claimed on the active chain.
+    /// Whether the snapshot entry with this nullifier (the hash of its BTC
+    /// outpoint) was claimed on the active chain.
     pub fn is_claimed(&self, nullifier: &Hash512) -> bool {
         self.claimed.contains(nullifier)
+    }
+
+    /// Claim-proof verification work done so far (for monitoring and tests).
+    pub fn claim_verification_stats(&self) -> ClaimVerificationStats {
+        self.claim_stats
     }
 
     pub fn utxo_count(&self) -> usize {
@@ -1030,7 +1047,7 @@ impl Chain {
         }
         self.add_outputs(coinbase, coinbase.txid(), height, undo);
         verify_signatures(jobs, &mut self.sig_cache)?;
-        verify_claims(claim_jobs, &mut self.claim_cache)
+        verify_claims(claim_jobs, &mut self.claim_cache, &mut self.claim_stats)
     }
 
     fn add_outputs(&mut self, tx: &Transaction, txid: Hash512, height: u32, undo: &mut Undo) {
@@ -1071,7 +1088,11 @@ impl Chain {
             |n| self.claimed.contains(n),
         )?;
         verify_signatures(checks.sigs, &mut self.sig_cache)?;
-        verify_claims(checks.claim.into_iter().collect(), &mut self.claim_cache)?;
+        verify_claims(
+            checks.claim.into_iter().collect(),
+            &mut self.claim_cache,
+            &mut self.claim_stats,
+        )?;
         Ok(checks.fee)
     }
 }
@@ -1181,7 +1202,11 @@ pub(crate) fn check_tx_inputs<'a>(
 /// Verify claim proofs (each takes tens of milliseconds) on a bounded set
 /// of workers, one per available core, like signatures. Verified ones are
 /// cached by context and proof.
-fn verify_claims(jobs: Vec<ClaimJob>, cache: &mut HashSet<Hash512>) -> Result<(), ChainError> {
+fn verify_claims(
+    jobs: Vec<ClaimJob>,
+    cache: &mut HashSet<Hash512>,
+    stats: &mut ClaimVerificationStats,
+) -> Result<(), ChainError> {
     let keyed: Vec<(Hash512, ClaimJob)> = jobs
         .into_iter()
         .map(|j| {
@@ -1197,13 +1222,16 @@ fn verify_claims(jobs: Vec<ClaimJob>, cache: &mut HashSet<Hash512>) -> Result<()
         .map(|n| n.get())
         .unwrap_or(1);
     let chunk = keyed.len().div_ceil(threads);
+    let verified = std::sync::atomic::AtomicU64::new(0);
     let failure = std::thread::scope(|s| {
         let handles: Vec<_> = keyed
             .chunks(chunk)
             .map(|c| {
+                let verified = &verified;
                 s.spawn(move || {
                     c.iter()
                         .find(|(_, j)| {
+                            verified.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             !crate::claims::verify_claim_proof(
                                 j.variant,
                                 &j.entry.hash,
@@ -1215,8 +1243,10 @@ fn verify_claims(jobs: Vec<ClaimJob>, cache: &mut HashSet<Hash512>) -> Result<()
                 })
             })
             .collect();
+        stats.max_workers = stats.max_workers.max(handles.len());
         handles.into_iter().filter_map(|h| h.join().unwrap()).next()
     });
+    stats.proofs_verified += verified.into_inner();
     if let Some(e) = failure {
         return Err(e);
     }

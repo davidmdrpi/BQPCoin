@@ -1198,8 +1198,11 @@ handshake, neither can be an honest race, and each costs a verification.
   fit the kind, the wrong P2PKH encoding, another entry's proof, garbage,
   overpaying, wrong shapes, the size cap and claims-disabled are each
   rejected;
-* a block of 64 claims with undecodable proofs is rejected quickly and
-  leaves tip, UTXOs and claimed set unchanged;
+* a claim with an undecodable proof fails its block before any proof is
+  verified, even a valid claim ahead of it (`Chain::claim_verification_stats`
+  counts the work), and leaves tip, UTXOs and claimed set unchanged;
+* a block of 64 claims with real proofs for other statements is verified
+  by at most one worker per core, each stopping at its first failure;
 * a `MAX_MONEY` claim mined through the mempool and the template;
 * a reorg un-claims, and the claim is mined again on the new branch;
 * the claimed set survives a restart (`DiskStore`);
