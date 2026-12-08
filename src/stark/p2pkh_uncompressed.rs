@@ -41,7 +41,7 @@ use p3_matrix::dense::RowMajorMatrix;
 use super::config::{DEFAULT_PROFILE, FriProfile, Val};
 use super::secp256k1::ScalarError;
 use super::sha256::Padding;
-use super::util::{put_bits, word};
+use super::util::{byte_swapped, digit_range, from_digits, put_digits};
 use super::{
     StarkError, StarkProof, TRACE_HEIGHT, hash160, prove_air, ripemd160, secp256k1, sha256,
     verify_air,
@@ -55,12 +55,13 @@ pub mod cols {
     use super::{ripemd160, secp256k1, sha256};
     pub const SHA1: usize = 0;
     pub const SHA2: usize = SHA1 + sha256::WIDTH;
-    /// Block 1's output: bit `i` of word `j` at `H1 + 32·j + i`.
+    /// Block 1's output: word `j` as the base-16 digits at
+    /// `H1 + 8·j .. H1 + 8·j + 8`, least significant first.
     pub const H1: usize = SHA2 + sha256::WIDTH;
-    pub const RMD: usize = H1 + 256;
-    /// Bits of RIPEMD-160's message words 0-7.
+    pub const RMD: usize = H1 + 8 * 8;
+    /// Digits of RIPEMD-160's message words 0-7 (8 each, base 16).
     pub const LINK: usize = RMD + ripemd160::WIDTH;
-    pub const EC: usize = LINK + 256;
+    pub const EC: usize = LINK + 8 * 8;
     pub const WIDTH: usize = EC + secp256k1::WIDTH;
 }
 pub use cols::WIDTH;
@@ -114,12 +115,6 @@ impl<F: PrimeCharacteristicRing + Sync> BaseAir<F> for UncompressedKeyHashAir {
 }
 
 /// Eight words from bits at `at` (32 per word, least significant first).
-fn words<E: PrimeCharacteristicRing>(cur: &[E], at: usize) -> Vec<E> {
-    (0..8)
-        .map(|j| word(&cur[at + 32 * j..at + 32 * (j + 1)]))
-        .collect()
-}
-
 impl<AB: AirBuilder> Air<AB> for UncompressedKeyHashAir {
     fn eval(&self, builder: &mut AB) {
         let main = builder.main();
@@ -135,9 +130,12 @@ impl<AB: AirBuilder> Air<AB> for UncompressedKeyHashAir {
         let (p2, rest) = rest.split_at(sha256::NUM_PERIODIC);
         let (pr, pe) = rest.split_at(ripemd160::NUM_PERIODIC);
 
-        // Block 1's output: boolean bits, the same on every row.
-        for bit in &cur[H1..RMD] {
-            builder.assert_bool(bit.dup());
+        // Block 1's output: eight words as range-checked digits, the same
+        // on every row. The digits range-check each word to 32 bits: block
+        // 1's digest check alone wouldn't, since a wrong carry in its
+        // feed-forward could hand block 2 a word that isn't 32-bit.
+        for d in &cur[H1..RMD] {
+            builder.assert_zero(digit_range(d));
         }
         {
             let mut tr = builder.when_transition();
@@ -145,27 +143,21 @@ impl<AB: AirBuilder> Air<AB> for UncompressedKeyHashAir {
                 tr.assert_eq(nxt[col].dup(), cur[col].dup());
             }
         }
-        let h1 = words(&cur, H1);
+        let h1: Vec<AB::Expr> = (0..8)
+            .map(|j| from_digits(&cur[H1 + 8 * j..H1 + 8 * (j + 1)]))
+            .collect();
 
-        // The link into RIPEMD-160 (as in HASH160): bits of its message
+        // The link into RIPEMD-160 (as in HASH160): digits of its message
         // words 0-7, whose byte-swapped words are block 2's digest.
         let m = |i: usize| cur[RMD + ripemd160::cols::M + i].dup();
-        for bit in &cur[LINK..EC] {
-            builder.assert_bool(bit.dup());
+        for d in &cur[LINK..EC] {
+            builder.assert_zero(digit_range(d));
         }
+        let link = |i: usize| &cur[LINK + 8 * i..LINK + 8 * (i + 1)];
         for i in 0..8 {
-            let at = LINK + 32 * i;
-            builder.assert_eq(word(&cur[at..at + 32]), m(i));
+            builder.assert_eq(from_digits(link(i)), m(i));
         }
-        let digest: Vec<AB::Expr> = (0..8)
-            .map(|i| {
-                let bits = &cur[LINK + 32 * i..LINK + 32 * (i + 1)];
-                (0..32).fold(AB::Expr::ZERO, |acc, k| {
-                    let to = 8 * (3 - k / 8) + k % 8;
-                    acc + bits[k].dup() * AB::Expr::from_u64(1 << to)
-                })
-            })
-            .collect();
+        let digest: Vec<AB::Expr> = (0..8).map(|i| byte_swapped(link(i))).collect();
 
         sha256::eval(
             builder,
@@ -233,10 +225,10 @@ fn trace(
     for t in 0..TRACE_HEIGHT {
         let row = &mut v[t * WIDTH..(t + 1) * WIDTH];
         for (j, &w) in h1.iter().enumerate() {
-            put_bits(row, H1 + 32 * j, w as u64, 32);
+            put_digits(row, H1 + 8 * j, w as u64, 8);
         }
         for (i, &w) in m.iter().take(8).enumerate() {
-            put_bits(row, LINK + 32 * i, w as u64, 32);
+            put_digits(row, LINK + 8 * i, w as u64, 8);
         }
     }
     Ok((

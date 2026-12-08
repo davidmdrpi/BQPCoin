@@ -133,7 +133,7 @@ fn tampered_claim_traces_violate_constraints() {
         }
         t
     };
-    let bump = |row: usize, col: usize| (row, col, (get(row, col) + 1) % 4);
+    let bump = |row: usize, col: usize| (row, col, (get(row, col) + 1) % secp256k1::DIGIT_BASE);
     // The one-hot on row 17, moved to another table point.
     let chosen = (0..16).find(|&i| get(17, EC + c::OH + i) == 1).unwrap();
     let moved = edit(&[
@@ -141,17 +141,38 @@ fn tampered_claim_traces_violate_constraints() {
         (17, EC + c::OH + (chosen + 1) % 16, 1),
     ]);
     let mm = |m: usize| EC + c::MM + m * c::MM_WIDTH;
+    let last = TRACE_HEIGHT - 1;
     let cases: Vec<(&str, RowMajorMatrix<Val>)> = vec![
         ("a slope digit", edit(&[bump(10, EC + c::LAM + 37)])),
-        ("an accumulator x digit", edit(&[bump(30, EC + c::X + 100)])),
+        ("an accumulator x digit", edit(&[bump(30, EC + c::X + 50)])),
         ("an accumulator y digit", edit(&[bump(31, EC + c::Y + 3)])),
-        ("an inverse digit", edit(&[bump(5, EC + c::INV + 64)])),
+        ("an inverse digit", edit(&[bump(5, EC + c::INV + 40)])),
         ("a quotient digit", edit(&[bump(20, mm(2) + 9)])),
-        ("a carry digit", edit(&[bump(40, mm(3) + 136 + 12 * 7 + 2)])),
+        (
+            "a carry digit",
+            edit(&[bump(
+                40,
+                mm(3) + secp256k1::Q_DIGITS + secp256k1::CARRY_DIGITS * 7 + 2,
+            )]),
+        ),
         ("the table point chosen", moved),
-        ("a non-digit", edit(&[(50, EC + c::LAM + 3, 4)])),
+        (
+            "a non-digit",
+            edit(&[(50, EC + c::LAM + 3, secp256k1::DIGIT_BASE)]),
+        ),
         ("the starting accumulator", edit(&[bump(65, EC + c::X + 5)])),
-        ("a canonical gap digit", edit(&[bump(0, EC + c::GX + 11)])),
+        (
+            "a canonical gap digit (last row)",
+            edit(&[bump(last, EC + c::last_row::GX + 11)]),
+        ),
+        (
+            "a canonical gap carry (last row)",
+            edit(&[bump(last, EC + c::last_row::GYC + 3)]),
+        ),
+        (
+            "the rest of y's lowest digit (last row)",
+            edit(&[bump(last, EC + c::last_row::PARH)]),
+        ),
         (
             "the parity of y",
             edit(&[(0, EC + c::PAR, 1 - get(0, EC + c::PAR))]),

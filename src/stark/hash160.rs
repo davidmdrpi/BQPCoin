@@ -24,12 +24,14 @@
 //! |---|---|
 //! | the SHA-256 gadget | SHA-256 of the 33-byte input, its padding fixed for that length |
 //! | the RIPEMD-160 gadget | RIPEMD-160 of the 32-byte SHA-256 digest |
-//! | `link` | the bits of RIPEMD-160's message words 0-7 |
+//! | `link` | the base-16 digits of RIPEMD-160's message words 0-7 |
 //!
 //! SHA-256 produces big-endian words and RIPEMD-160 reads little-endian
-//! ones, so the digest crosses over byte-swapped. The link bits decompose
-//! RIPEMD-160's message words 0-7 on every row. Their byte-swapped words are
-//! what the SHA-256 gadget's row-64 feed-forward must equal. Message words
+//! ones, so the digest crosses over byte-swapped. The link digits (8 per
+//! word, range-checked) decompose RIPEMD-160's message words 0-7 on every
+//! row. A byte is two whole digits, so the byte-swapped words are linear in
+//! them; they are what the SHA-256 gadget's row-64 feed-forward must
+//! equal. Message words
 //! 8-15 are the fixed padding of a 32-byte message. The public values are
 //! the five little-endian words of the HASH160.
 
@@ -40,7 +42,7 @@ use p3_field::{Dup, PrimeCharacteristicRing};
 use p3_matrix::dense::RowMajorMatrix;
 
 use super::config::{DEFAULT_PROFILE, FriProfile, Val};
-use super::util::{put_bits, word};
+use super::util::{byte_swapped, digit_range, from_digits, put_digits};
 use super::{StarkError, StarkProof, TRACE_HEIGHT, prove_air, ripemd160, sha256, verify_air};
 
 /// The input length the relation fixes.
@@ -54,9 +56,9 @@ pub mod cols {
     use super::{ripemd160, sha256};
     pub const SHA: usize = 0;
     pub const RMD: usize = SHA + sha256::WIDTH;
-    /// Bits of RIPEMD-160's message words 0-7 (32 each).
+    /// Digits of RIPEMD-160's message words 0-7 (8 each, base 16).
     pub const LINK: usize = RMD + ripemd160::WIDTH;
-    pub const WIDTH: usize = LINK + 8 * 32;
+    pub const WIDTH: usize = LINK + 8 * 8;
 }
 pub use cols::WIDTH;
 use cols::*;
@@ -134,25 +136,16 @@ pub(crate) fn eval<AB: AirBuilder>(
     {
         let m = |i: usize| cur[RMD + ripemd160::cols::M + i].dup();
 
-        // The link: boolean bits decomposing RIPEMD-160's message words 0-7.
-        for bit in &cur[LINK..WIDTH] {
-            builder.assert_bool(bit.dup());
+        // The link: digits decomposing RIPEMD-160's message words 0-7...
+        for d in &cur[LINK..WIDTH] {
+            builder.assert_zero(digit_range(d));
         }
+        let link = |i: usize| &cur[LINK + 8 * i..LINK + 8 * (i + 1)];
         for i in 0..8 {
-            let at = LINK + 32 * i;
-            builder.assert_eq(word(&cur[at..at + 32]), m(i));
+            builder.assert_eq(from_digits(link(i)), m(i));
         }
         // ...whose byte-swapped words are the SHA-256 digest words.
-        let digest: Vec<AB::Expr> = (0..8)
-            .map(|i| {
-                let bits = &cur[LINK + 32 * i..LINK + 32 * (i + 1)];
-                (0..32).fold(AB::Expr::ZERO, |acc, k| {
-                    let (byte, bit) = (k / 8, k % 8);
-                    let to = 8 * (3 - byte) + bit;
-                    acc + bits[k].dup() * AB::Expr::from_u64(1 << to)
-                })
-            })
-            .collect();
+        let digest: Vec<AB::Expr> = (0..8).map(|i| byte_swapped(link(i))).collect();
         // RIPEMD-160's padding for a 32-byte message (the words are
         // constant across rows, which the gadget checks).
         {
@@ -219,7 +212,7 @@ fn fill_with_ripemd_input(
     for t in 0..TRACE_HEIGHT {
         let row = &mut values[t * stride + offset..t * stride + offset + WIDTH];
         for (i, &w) in m.iter().take(8).enumerate() {
-            put_bits(row, LINK + 32 * i, w as u64, 32);
+            put_digits(row, LINK + 8 * i, w as u64, 8);
         }
     }
 }

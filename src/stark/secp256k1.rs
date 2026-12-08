@@ -31,8 +31,10 @@
 //! # Non-native arithmetic
 //!
 //! Field elements mod p (2^256 − 2^32 − 977) are 16 limbs of 16 bits, each
-//! held as 8 base-4 digits. Every digit is range-checked by
-//! `d(d−1)(d−2)(d−3) = 0`. A congruence `A·B ≡ C (mod p)` is proven as the
+//! held as 4 base-16 digits. Every digit is range-checked by
+//! `d(d−1)⋯(d−15) = 0`, the AIR's highest-degree constraint (16): wider
+//! digits mean fewer columns, and the proof's size is nearly proportional
+//! to its width. A congruence `A·B ≡ C (mod p)` is proven as the
 //! integer identity `A·B + K·p − C = q·p`. `K` is a public multiple of p
 //! that keeps the left side non-negative; `q` is a range-checked witness.
 //! The identity is checked limb by limb, with signed carries that are
@@ -83,6 +85,7 @@ use p3_field::{Dup, PrimeCharacteristicRing};
 
 use super::TRACE_HEIGHT;
 use super::config::Val;
+use super::util::{digit_range, from_digits};
 
 // ---------------------------------------------------------------------------
 // Reference arithmetic (prover side, constants, tests)
@@ -330,18 +333,28 @@ pub fn offset_scalar() -> BigUint {
 
 const LIMB_BITS: usize = 16;
 const LIMBS: usize = 16;
-const DIGITS_PER_LIMB: usize = 8;
-/// A value below 2^256, as base-4 digits.
-const VALUE_DIGITS: usize = LIMBS * DIGITS_PER_LIMB;
+/// Bits per digit column. A digit is range-checked by the degree-16
+/// polynomial `d(d−1)⋯(d−15)`, the AIR's highest-degree constraint.
+pub const DIGIT_BITS: usize = super::util::DIGIT_BITS;
+/// Values a digit takes: 0 to `DIGIT_BASE − 1`.
+pub const DIGIT_BASE: u64 = super::util::DIGIT_BASE;
+const DIGIT_MASK: u64 = DIGIT_BASE - 1;
+const DIGITS_PER_LIMB: usize = LIMB_BITS / DIGIT_BITS;
+/// A value below 2^256, as digits.
+pub const VALUE_DIGITS: usize = LIMBS * DIGITS_PER_LIMB;
 /// A quotient below 2^272 (17 limbs).
 const Q_LIMBS: usize = 17;
-const Q_DIGITS: usize = Q_LIMBS * DIGITS_PER_LIMB;
+pub const Q_DIGITS: usize = Q_LIMBS * DIGITS_PER_LIMB;
 /// Coefficients of a mulmod's identity polynomial, and its carries.
 const COEFFS: usize = 32;
 const CARRIES: usize = COEFFS - 1;
 /// A carry `c` is held as `c + CARRY_OFFSET`, in [0, 2^24).
-const CARRY_DIGITS: usize = 12;
-const CARRY_OFFSET: i128 = 1 << 23;
+const CARRY_BITS: usize = 24;
+pub const CARRY_DIGITS: usize = CARRY_BITS / DIGIT_BITS;
+const CARRY_OFFSET: i128 = 1 << (CARRY_BITS - 1);
+const _: () =
+    assert!(LIMB_BITS.is_multiple_of(DIGIT_BITS) && CARRY_BITS.is_multiple_of(DIGIT_BITS));
+const _: () = assert!(8usize.is_multiple_of(DIGIT_BITS), "a byte is whole digits");
 
 fn limbs(v: &BigUint, n: usize) -> Vec<i128> {
     let mut out = vec![0i128; n];
@@ -435,7 +448,7 @@ fn mulmod_witness(a: &[i128], b: &[i128], c: &[i128], k: u32) -> (Vec<i128>, Vec
 /// Column offsets of the gadget.
 pub mod cols {
     use super::{CARRIES, CARRY_DIGITS, Q_DIGITS, VALUE_DIGITS};
-    /// The accumulator after this row's addition (base-4 digits).
+    /// The accumulator after this row's addition (digits).
     pub const X: usize = 0;
     pub const Y: usize = X + VALUE_DIGITS;
     /// The addition's slope, and the inverse of its x-difference.
@@ -446,29 +459,36 @@ pub mod cols {
     /// The four mulmods: quotient digits, then carry digits.
     pub const MM: usize = OH + 16;
     pub const MM_WIDTH: usize = Q_DIGITS + CARRIES * CARRY_DIGITS;
-    /// Row 0: `p − 1 − x` and `p − 1 − y` (digits), the carries of those
-    /// sums (bits), and the parity of y (bit 0 and bit 1 of its lowest
-    /// digit).
-    pub const GX: usize = MM + 4 * MM_WIDTH;
-    pub const GY: usize = GX + VALUE_DIGITS;
-    pub const GXC: usize = GY + VALUE_DIGITS;
-    pub const GYC: usize = GXC + 15;
-    pub const PAR: usize = GYC + 15;
-    pub const PARH: usize = PAR + 1;
+    /// Row 0: the parity of y (a bit).
+    pub const PAR: usize = MM + 4 * MM_WIDTH;
     /// Gadget width.
-    pub const WIDTH: usize = PARH + 1;
+    pub const WIDTH: usize = PAR + 1;
+
+    /// The last row checks row 0's result (its next row, cyclically) in
+    /// mulmod columns, which are idle there: `p − 1 − x` and `p − 1 − y`
+    /// (digits), the carries of those sums (digits), and the rest of y's
+    /// lowest digit after the parity bit (a digit).
+    pub mod last_row {
+        use super::{MM, MM_WIDTH, VALUE_DIGITS};
+        pub const GX: usize = MM;
+        pub const GY: usize = GX + VALUE_DIGITS;
+        pub const GXC: usize = GY + VALUE_DIGITS;
+        pub const GYC: usize = GXC + 15;
+        pub const PARH: usize = GYC + 15;
+        const _: () = assert!(PARH < MM + 4 * MM_WIDTH);
+    }
 }
 pub use cols::WIDTH;
 use cols::*;
 
-/// Base-4 digit columns.
+/// Digit columns.
 fn digit_columns() -> impl Iterator<Item = usize> {
-    (X..OH).chain(MM..GXC)
+    (X..OH).chain(MM..PAR)
 }
 
 /// Boolean columns.
 fn bool_columns() -> impl Iterator<Item = usize> {
-    (OH..MM).chain(GXC..WIDTH)
+    (OH..MM).chain(PAR..WIDTH)
 }
 
 // ---------------------------------------------------------------------------
@@ -476,8 +496,9 @@ fn bool_columns() -> impl Iterator<Item = usize> {
 // ---------------------------------------------------------------------------
 
 fn put_digits(row: &mut [Val], at: usize, v: &BigUint, n: usize) {
+    debug_assert!(v.bits() as usize <= n * DIGIT_BITS);
     for i in 0..n {
-        let d = (v >> (2 * i)) & BigUint::from(3u32);
+        let d = (v >> (DIGIT_BITS * i)) & BigUint::from(DIGIT_MASK);
         row[at + i] = Val::from_u32(d.to_u32_digits().first().copied().unwrap_or(0));
     }
 }
@@ -485,7 +506,8 @@ fn put_digits(row: &mut [Val], at: usize, v: &BigUint, n: usize) {
 fn put_limb_digits(row: &mut [Val], at: usize, limbs: &[i128]) {
     for (j, &l) in limbs.iter().enumerate() {
         for m in 0..DIGITS_PER_LIMB {
-            row[at + DIGITS_PER_LIMB * j + m] = Val::from_u64(((l >> (2 * m)) & 3) as u64);
+            row[at + DIGITS_PER_LIMB * j + m] =
+                Val::from_u64(((l >> (DIGIT_BITS * m)) as u64) & DIGIT_MASK);
         }
     }
 }
@@ -595,19 +617,25 @@ pub(crate) fn fill(
             for (i, &c) in carries.iter().enumerate() {
                 let at = base + Q_DIGITS + i * CARRY_DIGITS;
                 let v = (c + CARRY_OFFSET) as u64;
-                debug_assert!(v < 1 << (2 * CARRY_DIGITS));
+                debug_assert!(v < 1 << CARRY_BITS);
                 for d in 0..CARRY_DIGITS {
-                    row[at + d] = Val::from_u64((v >> (2 * d)) & 3);
+                    row[at + d] = Val::from_u64((v >> (DIGIT_BITS * d)) & DIGIT_MASK);
                 }
             }
         }
         acc = next;
     }
-    // Row 0: canonical gaps and the parity of y.
-    let r = row_of(0);
-    let row = &mut values[r];
+    // Row 0's result: the parity of y there, and its canonical gaps on the
+    // last row.
+    let low = acc.y.iter_u64_digits().next().unwrap_or(0) & DIGIT_MASK;
+    values[row_of(0)][PAR] = Val::from_u64(low & 1);
+    let row = &mut values[row_of(TRACE_HEIGHT - 1)];
+    row[last_row::PARH] = Val::from_u64(low >> 1);
     let pm1 = p - 1u32;
-    for (v, gap, carry) in [(&acc.x, GX, GXC), (&acc.y, GY, GYC)] {
+    for (v, gap, carry) in [
+        (&acc.x, last_row::GX, last_row::GXC),
+        (&acc.y, last_row::GY, last_row::GYC),
+    ] {
         let g = &pm1 - v;
         put_digits(row, gap, &g, VALUE_DIGITS);
         let (vl, gl) = (limbs(v, LIMBS), limbs(&g, LIMBS));
@@ -617,8 +645,6 @@ pub(crate) fn fill(
             row[carry + j] = Val::from_u64(c as u64);
         }
     }
-    row[PAR] = Val::from_bool(acc.y.bit(0));
-    row[PARH] = Val::from_bool(acc.y.bit(1));
     Ok(acc)
 }
 
@@ -663,16 +689,9 @@ fn constant<E: PrimeCharacteristicRing>(limbs: &[i128]) -> Vec<E> {
     limbs.iter().map(|&l| E::from_u64(l as u64)).collect()
 }
 
-/// Limbs of a value held as base-4 digits.
+/// Limbs of a value held as digits.
 fn limb_exprs<E: PrimeCharacteristicRing>(digits: &[E]) -> Vec<E> {
-    digits
-        .chunks(DIGITS_PER_LIMB)
-        .map(|d| {
-            d.iter().enumerate().fold(E::ZERO, |acc, (m, x)| {
-                acc + x.dup() * E::from_u64(1 << (2 * m))
-            })
-        })
-        .collect()
+    digits.chunks(DIGITS_PER_LIMB).map(from_digits).collect()
 }
 
 fn sum_exprs<E: PrimeCharacteristicRing>(a: &[E], b: &[E], sub: &[E]) -> Vec<E> {
@@ -741,13 +760,7 @@ fn eval_mulmod<AB: AirBuilder>(
     }
     let carry = |i: usize| {
         let at = mm + Q_DIGITS + i * CARRY_DIGITS;
-        let raw = cur[at..at + CARRY_DIGITS]
-            .iter()
-            .enumerate()
-            .fold(AB::Expr::ZERO, |acc, (d, x)| {
-                acc + x.dup() * AB::Expr::from_u64(1 << (2 * d))
-            });
-        raw - AB::Expr::from_u64(CARRY_OFFSET as u64)
+        from_digits(&cur[at..at + CARRY_DIGITS]) - AB::Expr::from_u64(CARRY_OFFSET as u64)
     };
     let radix = AB::Expr::from_u64(1 << LIMB_BITS);
     let mut gated = builder.when(gate.dup());
@@ -771,13 +784,7 @@ pub(crate) fn eval<AB: AirBuilder>(
     periodic: &[AB::Expr],
 ) {
     for col in digit_columns() {
-        let d = cur[col].dup();
-        builder.assert_zero(
-            d.dup()
-                * (d.dup() - AB::Expr::ONE)
-                * (d.dup() - AB::Expr::TWO)
-                * (d - AB::Expr::from_u64(3)),
-        );
+        builder.assert_zero(digit_range(&cur[col]));
     }
     for col in bool_columns() {
         builder.assert_bool(cur[col].dup());
@@ -855,11 +862,19 @@ pub(crate) fn eval<AB: AirBuilder>(
         eval_mulmod(builder, &gate, cur, mm(m), congruence);
     }
 
-    // Row 0: the result is canonical (x, y ≤ p − 1), and the parity of y.
+    // Row 0's result, checked on the last row (whose next row is row 0):
+    // it is canonical (x, y ≤ p − 1), and PAR is the parity of y. The
+    // per-limb carries cancel when the limb equations are summed, so they
+    // prove x + gap = p − 1 as integers whatever (small) values they take,
+    // and the gap is non-negative: digits suffice, no bits needed.
     let pm1 = constant::<AB::Expr>(&limbs(&(field_modulus() - 1u32), LIMBS));
     let radix = AB::Expr::from_u64(1 << LIMB_BITS);
-    let mut first = builder.when_first_row();
-    for (v, gap, carry) in [(&x3, GX, GXC), (&y3, GY, GYC)] {
+    let (x0, y0) = (value(nxt, X), value(nxt, Y));
+    let mut last = builder.when_last_row();
+    for (v, gap, carry) in [
+        (&x0, last_row::GX, last_row::GXC),
+        (&y0, last_row::GY, last_row::GYC),
+    ] {
         let g = limb_exprs(&cur[gap..gap + VALUE_DIGITS]);
         for j in 0..LIMBS {
             let incoming = if j == 0 {
@@ -872,12 +887,14 @@ pub(crate) fn eval<AB: AirBuilder>(
             } else {
                 AB::Expr::ZERO
             };
-            first.assert_eq(v[j].dup() + g[j].dup() + incoming, pm1[j].dup() + outgoing);
+            last.assert_eq(v[j].dup() + g[j].dup() + incoming, pm1[j].dup() + outgoing);
         }
     }
-    first.assert_eq(
-        cur[Y].dup(),
-        cur[PAR].dup() + cur[PARH].dup() * AB::Expr::TWO,
+    // y's lowest digit is parity + 2·rest, with the rest a digit too: if
+    // the digit minus the parity bit were odd, no digit would fit.
+    last.assert_eq(
+        nxt[Y].dup(),
+        nxt[PAR].dup() + cur[last_row::PARH].dup() * AB::Expr::TWO,
     );
 }
 
@@ -898,16 +915,11 @@ pub(crate) fn uncompressed_encoding<AB: AirBuilder>(cur: &[AB::Expr]) -> Vec<AB:
     out
 }
 
-/// A coordinate's 32 bytes, big-endian, from its base-4 digits at `at`.
+/// A coordinate's 32 bytes, big-endian, from its digits at `at`.
 fn coordinate_bytes<AB: AirBuilder>(cur: &[AB::Expr], at: usize) -> Vec<AB::Expr> {
+    const PER_BYTE: usize = 8 / DIGIT_BITS;
     (0..32)
         .rev()
-        .map(|byte| {
-            // Little-endian byte `byte` is digits 4·byte .. 4·byte + 4.
-            let d = &cur[at + 4 * byte..at + 4 * byte + 4];
-            d.iter().enumerate().fold(AB::Expr::ZERO, |acc, (m, x)| {
-                acc + x.dup() * AB::Expr::from_u64(1 << (2 * m))
-            })
-        })
+        .map(|byte| from_digits(&cur[at + PER_BYTE * byte..at + PER_BYTE * (byte + 1)]))
         .collect()
 }

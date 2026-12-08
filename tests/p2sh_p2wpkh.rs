@@ -131,8 +131,8 @@ fn tampering_violates_constraints() {
     let cases = [
         // One row's copy of the link differs from its neighbours'.
         (
-            "a link bit on one row",
-            edit(&[(30, LINK + 5, 1 - get(30, LINK + 5))]),
+            "a link digit on one row",
+            edit(&[(30, LINK + 5, (get(30, LINK + 5) + 1) % 16)]),
         ),
         // The script's first word must be 0x00 0x14 ‖ key-hash bytes 0-1.
         // (This also breaks SHA-256's own decompositions; the isolated test
@@ -179,23 +179,23 @@ fn the_link_binds_the_script_message() {
     assert!(v.iter().all(|f| f.row == 0), "{v:?}");
 }
 
-/// Booleanity on its own. On every row, two adjacent bits of one link byte
-/// become b₀' = b₀ + 2 and b₁' = b₁ − 1 (field arithmetic). The byte's value
-/// b₀ + 2b₁ is unchanged, so both hash links and the row-to-row constancy
-/// still hold. Only the boolean constraints can reject it: b₀ + 2 on every
-/// row, plus b₁ − 1 where b₁ was 0 (where it was 1, b₁ − 1 = 0 is still a
-/// bit).
+/// The digit range check on its own. On every row, the two digits of one
+/// link byte become d₀' = d₀ + 16 and d₁' = d₁ − 1 (field arithmetic). The
+/// byte's value d₀ + 16·d₁ is unchanged, so both hash links and the
+/// row-to-row constancy still hold. Only the range checks can reject it:
+/// d₀ + 16 on every row, plus d₁ − 1 where d₁ was 0 (otherwise it is still
+/// a digit).
 #[test]
-fn link_bits_must_be_boolean() {
+fn link_digits_must_be_digits() {
     use p2sh_p2wpkh::cols::LINK;
     let k = key(11);
     let hash = p2sh_p2wpkh::script_hash(&k).unwrap();
     let mut trace = generate_trace(&k).unwrap();
     let w = p2sh_p2wpkh::WIDTH;
-    let at = LINK + 8 * 7; // byte 7, bits 0 and 1
-    let b1_was_zero = trace.values[at + 1] == Val::ZERO;
+    let at = LINK + 2 * 7; // byte 7: its low and high digits
+    let d1_was_zero = trace.values[at + 1] == Val::ZERO;
     for row in 0..TRACE_HEIGHT {
-        trace.values[row * w + at] += Val::TWO;
+        trace.values[row * w + at] += Val::from_u64(16);
         trace.values[row * w + at + 1] -= Val::ONE;
     }
     let failures = check_all_constraints(
@@ -205,7 +205,7 @@ fn link_bits_must_be_boolean() {
         None,
     )
     .failures;
-    let per_row = 1 + b1_was_zero as usize;
+    let per_row = 1 + d1_was_zero as usize;
     assert_eq!(
         failures.len(),
         per_row * TRACE_HEIGHT,
