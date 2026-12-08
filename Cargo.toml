@@ -6,6 +6,12 @@ description = "A post-quantum blockchain built on hash-based cryptography only, 
 repository = "https://github.com/davidmdrpi/BQPCoin"
 rust-version = "1.90"
 
+[features]
+# Multi-threaded STARK proving (Plonky3's rayon backend). Off by default:
+# proofs are identical either way, only the prover's wall-clock time
+# changes.
+parallel = ["p3-maybe-rayon/parallel"]
+
 [dependencies]
 shake = "0.1"
 slh-dsa = "0.2"
@@ -26,6 +32,8 @@ p3-field = "=0.9.0-rc.2"
 p3-fri = "=0.9.0-rc.2"
 p3-goldilocks = "=0.9.0-rc.2"
 p3-keccak = "=0.9.0-rc.2"
+p3-keccak-air = "=0.9.0-rc.2"
+p3-maybe-rayon = "=0.9.0-rc.2"
 p3-matrix = "=0.9.0-rc.2"
 p3-merkle-tree = "=0.9.0-rc.2"
 p3-symmetric = "=0.9.0-rc.2"
