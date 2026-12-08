@@ -11,6 +11,7 @@
 
 pub mod block;
 pub mod chain;
+pub mod claims;
 pub mod crypto;
 pub mod encoding;
 pub mod hash;

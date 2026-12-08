@@ -291,7 +291,7 @@ under chosen-ciphertext attack as long as *either* KEM is secure.
 **Handshake** (`src/net/handshake.rs`):
 
 ```text
-I → R  M1: magic, version, chain_id, nonce_i, ephemeral hybrid public key
+I → R  M1: magic, version, network_id, nonce_i, ephemeral hybrid public key
 R → I  M2: nonce_r, hybrid ciphertext                     R: encapsulate (ms)
 I → R  M3: AEAD_hs{ id_I, SLH-DSA_I(H(M1‖M2)) }           I: pays for a signature first
 R → I  M4: AEAD_hs{ id_R, SLH-DSA_R(H(M1‖M2‖M3)) }        R: verifies (ms), then signs
@@ -303,7 +303,12 @@ Its properties:
 * Forward secrecy: the ephemeral KEM keys are dropped after the handshake.
 * Mutual authentication over the whole transcript.
 * Identities are hidden from passive observers.
-* Network separation: the chain ID is part of M1 and the transcript.
+* Network separation: the **network ID** is part of M1 and the
+  transcript. It is `Params::network_id` = `H(chain ID ‖ consensus
+  digest)`, so two nodes with the same network name and genesis but any
+  other consensus parameter different (a different claim snapshot root,
+  for one) refuse each other during negotiation. Neither can then relay
+  the other a block or claim it would reject, and get banned for it.
 * Signatures use a P2P-only FIPS 205 context string, so they can never be
   confused with transaction signatures.
 * No downgrade: only the network's identity scheme is accepted.
@@ -331,7 +336,14 @@ signatures. That is acceptable for long-lived peer connections.
 
   Benign failures are tolerated: clock skew, orphans, double-spend races.
 * **Limits:**
-  * bounded per-peer send queues (a slow peer is dropped);
+  * per-peer send queues bounded in messages and in **bytes**
+    (`NodeConfig::send_budget`, 64 MiB). Messages are encoded once and
+    shared: a broadcast block, or a pooled transaction served to many
+    peers, is one buffer. Gossip that doesn't fit drops the peer. Answers
+    to the peer's own requests wait for room instead, for up to
+    `send_stall_timeout` (60 s), and then drop it: a peer that asks for
+    more than it reads stalls only its own link. A request that repeats
+    a block or transaction ID gets it once;
   * a maximum of 32 inbound peers; a newcomer beyond that evicts one by
     peer diversity (§5b), or is refused if every peer is protected;
   * at most 8 concurrent inbound handshakes;
@@ -616,7 +628,7 @@ does not blame the peer that sent the block.
 `utxos` (outpoint → entry) and `undo`. The database file is locked to one
 opener at a time.
 
-* **`meta`** holds the chain ID, the format version (currently 2), and a
+* **`meta`** holds the chain ID, the format version (currently 3), and a
   versioned digest of **every consensus parameter**
   (`Params::consensus_digest`). Reopening refuses any database created
   under different rules, even with the same network name and genesis.
@@ -671,17 +683,29 @@ used. So an output is unexposed only if its key was never revealed
 anywhere on chain, in any format.
 
 `src/snapshot.rs` applies this rule ahead of the consensus side. Given
-every public key revealed on chain, in either SEC1 encoding (parsed and
-checked to be on the curve), `snapshot::classify` derives the output hash
-each key determines in all four formats, and flags matching snapshot
-outputs as exposed. Those fall under the exposed-key policy rather than
-the unexposed-output claims.
+every public key revealed on chain, `snapshot::classify` derives the
+output hash each key determines in all four formats, and flags matching
+snapshot outputs as exposed. Those fall under the exposed-key policy
+rather than the unexposed-output claims.
+* Keys come in either SEC1 encoding, or **x-only** (BIP 340, 32 bytes):
+  Taproot output keys, internal keys revealed by script-path spends, and
+  Tapscript keys. Each is parsed and checked to be on the curve.
+* **Both parities are exposed**, `P` and `−P`, whatever the encoding. An
+  x-only key fixes the point only up to sign. And whoever recovers `k`
+  for `P` knows `n − k` for `−P`, whose encodings, and so whose output
+  hashes, differ (`snapshot::outputs_exposed_by`).
+* Producing the list of revealed keys from the BTC chain (every input
+  and witness that shows one, every P2PK, bare-multisig and P2TR output)
+  is the snapshot builder's job, outside this crate **[decision]**.
 
 A regression test covers one key with three outputs. Its legacy P2PKH
 output was spent, revealing the key; its native P2WPKH and P2SH-P2WPKH
 outputs were never touched. All three are flagged, while another key's
 outputs are not. Revealing the *uncompressed* encoding exposes the
-compressed-key formats too.
+compressed-key formats too. A second test reveals one key as x-only, as
+compressed, as uncompressed, and as its negation's compressed encoding:
+each exposes all eight outputs of `k` and `n − k` (`n − k` computed with
+`k256`), and leaves another key's outputs alone.
 
 Refinements to the proposal:
 
@@ -1090,19 +1114,136 @@ compressed-key P2PKH, native P2WPKH, P2SH-P2WPKH and uncompressed-key
 P2PKH. `snapshot::classify` decides which of a key's outputs are still
 unexposed.
 
-**Next,** in order:
-1. Consensus: a snapshot commitment, claim transactions and a set of
-   claimed outputs, with eligibility from `snapshot::classify`.
-2. Smaller proofs: lookup-based range checks and per-gadget tables. They
-   live in `src/stark/`, but they are **consensus-visible**. The verifier
-   checks a proof's openings against the AIR's shape (its width, columns
-   and constraints), so a narrower trace makes older proofs fail even when
-   both fit the size ceiling. Any change to a claim AIR, the proof
-   configuration or a profile must therefore be a versioned consensus
-   rule:
-   * a new statement or proof version (the transcript already carries the
-     statement tag and `BQPCoin/stark/v1`), activated at a height;
-   * the old verifier kept for claims in historical blocks.
+### Claims in consensus **[built]**
+
+Consensus rules version 3; database format 3.
+
+**The snapshot.** `Params::snapshot_root` commits to a Merkle tree (the
+block Merkle construction, with domain-separated leaves) of
+`SnapshotEntry { outpoint, kind, hash, value }`.
+* The kind is the **script template**: P2PKH (`76 a9 14 <20> 88 ac`),
+  P2WPKH (`00 14 <20>`) or P2SH (`a9 14 <20> 87`), parsed from the raw
+  `scriptPubKey` by `SnapshotOutput::from_script`. A P2PKH script doesn't
+  show whether its hash is of a compressed or an uncompressed key, so the
+  snapshot doesn't claim to know.
+* `snapshot::build_snapshot` builds it from `(BTC outpoint, script,
+  value)` triples and every revealed public key. It keeps only
+  *unexposed* outputs (`classify`), so membership is eligibility. It
+  rejects a repeated outpoint, and sorts by outpoint, so the root
+  doesn't depend on input order.
+* An entry's **nullifier** is a tagged hash of its BTC outpoint alone. Two
+  outputs with the same script and value (a reused address paid the same
+  amount twice) are two entries, each claimable once.
+* `None` (mainnet, until a snapshot is fixed) disables claims.
+* `Params::max_claim_proof_bytes` (2 MiB) caps a proof.
+* Both parameters are part of the consensus digest, and so of the network
+  ID the handshake checks (§5).
+
+**Claim transactions** (`tx.rs`, version 2) have no inputs and one
+`Claim { entry, variant, path, proof }`.
+* The **variant** is the statement the claimer proves:
+  `CompressedKey` (P2PKH or P2WPKH), `UncompressedKey` (P2PKH) or
+  `NestedP2wpkh` (P2SH). The claimer picks the P2PKH encoding; a proof
+  for the wrong one proves a different hash and fails.
+* The entry and variant are part of the txid. The inclusion path and the
+  STARK proof are witness data, like signatures.
+* The proof's context is `claim_context` = `H(chain_id ‖ snapshot_root ‖
+  txid)`. So it commits to the snapshot, the entry, **every output and
+  the lock time**: a relay or miner can't redirect the outputs or raise
+  the fee without invalidating the proof, nor carry it to another network
+  or to another snapshot that happens to contain the same entry.
+* The fee is the entry's value minus the outputs, so a claimer needs no
+  BQP up front.
+* `claims::build_claim_tx` builds one. `claims::verify_claim_proof`
+  dispatches by variant: `CompressedKey` to `stark::claim`,
+  `NestedP2wpkh` to `stark::p2sh_p2wpkh`, and `UncompressedKey` to
+  `stark::p2pkh_uncompressed`.
+
+**Validation** (`chain.rs`). A claim must meet all of these, cheapest
+first:
+* claims are enabled;
+* version 2, with a claim, no inputs, and a variant that fits the entry's
+  kind (`MalformedClaim` otherwise);
+* the proof is under the size cap;
+* the entry's inclusion path checks against the root
+  (`BadSnapshotProof`);
+* the entry is not already claimed (`AlreadyClaimed`), nor claimed twice
+  in one block (`DuplicateClaim`);
+* the proof **decodes** (canonically), else `BadClaimProof` before any
+  verification work is queued;
+* the proof verifies for the variant, the entry's hash and the context
+  (`BadClaimProof`).
+
+Proofs are verified by a bounded pool of workers (one per available core,
+each taking a slice of the block's claims), never one thread per claim.
+They are cached by context and proof, like signatures, so a mempool claim
+isn't re-verified when mined.
+
+**The claimed set** is held in memory and persisted in a `claimed` redb
+table. Connecting a block records each nullifier with an undo op
+(`UndoOp::Claimed`), so a **reorg un-claims** the entry and the claim can
+be mined again.
+
+**Mempool, miner and network.** Two pooled claims of one entry conflict
+(first-seen), and a pooled claim is dropped once its entry is claimed on
+chain. The miner counts claim values in fees, and caps its coinbase at
+`MAX_MONEY`, so even a claim of a `MAX_MONEY` entry paying one base unit
+gives a valid template. A peer that relays a claim whose proof fails, or
+whose entry isn't in the snapshot, is **banned** like one relaying a
+forged signature. Since peers on another snapshot can't complete the
+handshake, neither can be an honest race, and each costs a verification.
+
+*Tests* (`tests/claims.rs`, `tests/snapshot.rs`, plus P2P tests):
+* outputs parse from raw scripts; the builder leaves out a revealed key's
+  outputs (both parities, SEC1 or x-only), rejects a repeated outpoint, and gives an order-independent
+  root;
+* claim transactions round-trip, and the txid excludes proof and path but
+  includes the variant;
+* a claim is accepted, conflicts in the pool, is mined (the coinbase
+  collects its fee), produces spendable outputs, and can't be repeated in
+  the pool, in a later block, or twice in one block;
+* twin outputs (same script and value) are claimed separately;
+* **front-running:** redirecting an output, raising the fee, adding an
+  output, replaying on another network, or moving the claim to another
+  snapshot containing the same entry all fail the proof;
+* an inflated value, a changed kind, a broken path, a variant that doesn't
+  fit the kind, the wrong P2PKH encoding, another entry's proof, garbage,
+  overpaying, wrong shapes, the size cap and claims-disabled are each
+  rejected;
+* a claim with an undecodable proof fails its block before any proof is
+  verified, even a valid claim ahead of it (`Chain::claim_verification_stats`
+  counts the work), and leaves tip, UTXOs and claimed set unchanged;
+* a block of 64 claims with real proofs for other statements is verified
+  by at most one worker per core, each stopping at its first failure;
+* valid claims followed by one whose proof decodes but doesn't verify:
+  the block fails and everything is rolled back (outputs, claimed set),
+  in memory and on disk, and the valid claims are mined afterwards;
+* a `MAX_MONEY` claim mined through the mempool and the template;
+* a reorg un-claims, and the claim is mined again on the new branch;
+* the claimed set survives a restart (`DiskStore`);
+* **all four output shapes are claimed in one block**;
+* relaying an invalid claim gets the peer banned (and the test fails
+  without that rule); nodes with different snapshot roots don't connect;
+* a repeated `GetTxs` ID is answered once, a peer that never reads holds
+  at most its byte budget and is dropped, and a peer that reads is served
+  beyond its budget.
+
+**Open, for a real snapshot [decision]:**
+* fixing mainnet's `snapshot_root` (from a chosen BTC block, through
+  `build_snapshot`);
+* the BTC→BQP value mapping and how snapshot value relates to the mined
+  supply (`MAX_MONEY` only bounds each claim);
+* the exposed-key policy below.
+
+**Next:** smaller proofs: lookup-based range checks and per-gadget
+tables. They live in `src/stark/`, but they are **consensus-visible**. The
+verifier checks a proof's openings against the AIR's shape (its width,
+columns and constraints), so a narrower trace makes older proofs fail
+even when both fit the size ceiling. Any change to a claim AIR, the proof
+configuration or a profile must therefore be a versioned consensus rule:
+* a new statement or proof version (the transcript already carries the
+  statement tag and `BQPCoin/stark/v1`), activated at a height;
+* the old verifier kept for claims in historical blocks.
 
 **Deferred: the exposed-HD claim.** Direct key-possession proofs cover only
 keys that were never revealed. For a revealed key, adversary A knows `k`,
@@ -1124,7 +1265,7 @@ path. That is a policy outcome for the snapshot **[decision]**.
 | L1 signatures | SLH-DSA-SHAKE-256s / 192s (128s pending decision) | 64 / 48 B pk | 29,792 / 16,224 B | Hash only | built |
 | Hashes and commitments | SHAKE256-512, domain-separated | — | 64 B | Hash only | built |
 | PoW | SeqMem-SHAKE, M = R = 2^17 | 8 MiB scratchpad | 64 B digest | Hash only | built |
-| BTC claims | ZK FRI-STARK (Plonky3, hiding FRI), Keccak-f / SHAKE256 | BIP-39 seed or *k* | ~1.26 MB (compressed-key P2PKH / P2WPKH), ~1.58 MB (P2SH-P2WPKH), ~1.44 MB (uncompressed-key P2PKH) | Hash only | claims for every never-exposed format built; consensus next |
+| BTC claims | ZK FRI-STARK (Plonky3, hiding FRI), Keccak-f / SHAKE256 | BIP-39 seed or *k* | ~1.26 MB (compressed-key P2PKH / P2WPKH), ~1.58 MB (P2SH-P2WPKH), ~1.44 MB (uncompressed-key P2PKH) | Hash only | claims for every never-exposed format built and enforced by consensus (claim transactions, snapshot root, claimed set); smaller proofs next |
 | P2P ephemeral KEM | FrodoKEM-976-SHAKE ⊕ HQC-192 | 20.1 KB | 24.8 KB | Plain LWE ∨ QC syndrome decoding | built |
 | P2P identity | SLH-DSA-SHAKE-192s | 48 B | 16,224 B per handshake | Hash only | built |
 | P2P records | ChaCha20-Poly1305 | 2 × 32 B keys | +16 B per record | Symmetric | built |

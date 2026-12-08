@@ -21,7 +21,7 @@ use crate::store::{
     Batch, ClosedStore, DiskStore, FORMAT_VERSION, IndexEntry, META_CHAIN_ID, META_CONSENSUS,
     META_FORMAT, MemStore, Status, Store, StoreError, Undo, UndoOp,
 };
-use crate::tx::{Amount, MAX_MONEY, OutPoint, Transaction, TxOut};
+use crate::tx::{Amount, CLAIM_TX_VERSION, MAX_MONEY, OutPoint, TX_VERSION, Transaction, TxOut};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
@@ -67,6 +67,23 @@ pub enum ChainError {
     },
     InsufficientInputs,
     UnknownVersion,
+    /// A claim on a network with no snapshot (`Params::snapshot_root`).
+    ClaimsDisabled,
+    /// A claim transaction with inputs, or a version that doesn't match
+    /// whether it carries a claim.
+    MalformedClaim,
+    /// The claimed entry isn't in the snapshot.
+    BadSnapshotProof,
+    /// The snapshot entry was already claimed.
+    AlreadyClaimed,
+    /// Two transactions in one block claim the same entry.
+    DuplicateClaim,
+    /// The claim's proof is larger than `Params::max_claim_proof_bytes`.
+    ClaimProofTooLarge,
+    /// The claim's proof doesn't verify (for this entry, chain and txid).
+    BadClaimProof {
+        tx: Hash512,
+    },
     /// A run of headers where one does not build on the previous one.
     DisconnectedHeaders,
     /// The block store failed. The chain refuses further work until the
@@ -140,6 +157,35 @@ pub(crate) struct SigJob<'a> {
     input: usize,
 }
 
+/// Claim-proof verification work done by a [`Chain`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClaimVerificationStats {
+    /// STARK verifications run (cache hits and claims rejected before
+    /// verification don't count).
+    pub proofs_verified: u64,
+    /// The most worker threads one batch of claims has used.
+    pub max_workers: usize,
+}
+
+/// A claim proof to verify.
+pub(crate) struct ClaimJob<'a> {
+    entry: crate::snapshot::SnapshotEntry,
+    variant: crate::snapshot::ClaimVariant,
+    context: Hash512,
+    /// The proof's bytes (for the cache key) and the decoded proof.
+    bytes: &'a [u8],
+    proof: crate::stark::StarkProof,
+    tx: Hash512,
+}
+
+/// What checking a transaction's inputs leaves to do: its fee, and the
+/// expensive verifications.
+pub(crate) struct InputChecks<'a> {
+    fee: Amount,
+    sigs: Vec<SigJob<'a>>,
+    claim: Option<ClaimJob<'a>>,
+}
+
 pub struct Chain {
     params: Params,
     chain_id: Hash512,
@@ -148,12 +194,15 @@ pub struct Chain {
     /// Active chain: `active[h]` is the hash of the block at height `h`.
     active: Vec<Hash512>,
     utxos: HashMap<OutPoint, UtxoEntry>,
+    /// Nullifiers (leaf hashes) of claimed snapshot entries.
+    claimed: HashSet<Hash512>,
     store: Box<dyn Store>,
     // Changes not yet committed to the store.
     pending_blocks: HashMap<Hash512, Block>,
     pending_undo: HashMap<Hash512, Option<Undo>>,
     dirty_entries: HashSet<Hash512>,
     dirty_utxos: HashSet<OutPoint>,
+    dirty_claimed: HashSet<Hash512>,
     active_dirty_from: Option<usize>,
     pending_meta: Vec<(&'static str, Vec<u8>)>,
     /// Set on the first storage failure.
@@ -161,6 +210,9 @@ pub struct Chain {
     /// Verified (pk, msg, sig) digests, so reorgs and mempool->block
     /// promotion don't repeat expensive SLH-DSA verifications.
     sig_cache: HashSet<Hash512>,
+    /// Verified claim proofs (by context and proof), likewise.
+    claim_cache: HashSet<Hash512>,
+    claim_stats: ClaimVerificationStats,
     /// Error from the most recent failed connection during fork choice.
     last_error: Option<ChainError>,
     /// Header hashes whose PoW was already verified (e.g. in parallel
@@ -205,15 +257,19 @@ impl Chain {
             entries: HashMap::new(),
             active: vec![],
             utxos: HashMap::new(),
+            claimed: HashSet::new(),
             store,
             pending_blocks: HashMap::new(),
             pending_undo: HashMap::new(),
             dirty_entries: HashSet::new(),
             dirty_utxos: HashSet::new(),
+            dirty_claimed: HashSet::new(),
             active_dirty_from: None,
             pending_meta: vec![],
             failed: None,
             sig_cache: HashSet::new(),
+            claim_cache: HashSet::new(),
+            claim_stats: ClaimVerificationStats::default(),
             last_error: None,
             pow_verified: HashSet::new(),
             headers_prechecked: std::sync::atomic::AtomicU64::new(0),
@@ -225,6 +281,7 @@ impl Chain {
                 chain.entries = snap.entries.into_iter().collect();
                 chain.active = snap.active;
                 chain.utxos = snap.utxos.into_iter().collect();
+                chain.claimed = snap.claimed.into_iter().collect();
                 if snap.consensus != chain.params.consensus_digest() {
                     return Err(StoreError(
                         "database was created under different consensus parameters".into(),
@@ -314,6 +371,16 @@ impl Chain {
         self.utxos.remove(op)
     }
 
+    fn claim_insert(&mut self, nullifier: Hash512) {
+        self.claimed.insert(nullifier);
+        self.dirty_claimed.insert(nullifier);
+    }
+
+    fn claim_remove(&mut self, nullifier: &Hash512) {
+        self.claimed.remove(nullifier);
+        self.dirty_claimed.insert(*nullifier);
+    }
+
     fn active_push(&mut self, hash: Hash512) {
         let at = self.active.len();
         self.active_dirty_from = Some(self.active_dirty_from.map_or(at, |f| f.min(at)));
@@ -376,6 +443,11 @@ impl Chain {
             .drain()
             .map(|op| (op, self.utxos.get(&op).cloned()))
             .collect();
+        batch.claimed = self
+            .dirty_claimed
+            .drain()
+            .map(|n| (n, self.claimed.contains(&n)))
+            .collect();
         if let Some(from) = self.active_dirty_from.take() {
             batch.active_from = Some(from as u32);
             batch.active_tail = self.active[from..].to_vec();
@@ -427,6 +499,17 @@ impl Chain {
     pub fn utxo(&self, op: &OutPoint) -> Option<&UtxoEntry> {
         self.utxos.get(op)
     }
+    /// Whether the snapshot entry with this nullifier (the hash of its BTC
+    /// outpoint) was claimed on the active chain.
+    pub fn is_claimed(&self, nullifier: &Hash512) -> bool {
+        self.claimed.contains(nullifier)
+    }
+
+    /// Claim-proof verification work done so far (for monitoring and tests).
+    pub fn claim_verification_stats(&self) -> ClaimVerificationStats {
+        self.claim_stats
+    }
+
     pub fn utxo_count(&self) -> usize {
         self.utxos.len()
     }
@@ -685,6 +768,7 @@ impl Chain {
         }
         let mut txids = HashSet::new();
         let mut spends = HashSet::new();
+        let mut claims = HashSet::new();
         for tx in &block.txs {
             check_tx_sanity(tx)?;
             if !txids.insert(tx.txid()) {
@@ -694,6 +778,11 @@ impl Chain {
                 if !spends.insert(i.prev) {
                     return Err(ChainError::DuplicateInput);
                 }
+            }
+            if let Some(c) = &tx.claim
+                && !claims.insert(c.entry.nullifier())
+            {
+                return Err(ChainError::DuplicateClaim);
             }
         }
         let leaves: Vec<_> = block.txs.iter().map(|t| t.wtxid()).collect();
@@ -907,6 +996,7 @@ impl Chain {
                     self.utxo_remove(&o);
                 }
                 UndoOp::Spent(o, entry) => self.utxo_insert(o, entry),
+                UndoOp::Claimed(n) => self.claim_remove(&n),
             }
         }
     }
@@ -923,17 +1013,30 @@ impl Chain {
         }
         let mut fees: Amount = 0;
         let mut jobs = vec![];
+        let mut claim_jobs = vec![];
         for tx in &block.txs[1..] {
-            let (fee, mut tx_jobs) =
-                check_tx_inputs(tx, height, &self.params, &self.chain_id, |op| {
-                    self.utxos.get(op).cloned()
-                })?;
-            fees = fees.checked_add(fee).ok_or(ChainError::ValueOutOfRange)?;
-            jobs.append(&mut tx_jobs);
+            let checks = check_tx_inputs(
+                tx,
+                height,
+                &self.params,
+                &self.chain_id,
+                |op| self.utxos.get(op).cloned(),
+                |n| self.claimed.contains(n),
+            )?;
+            fees = fees
+                .checked_add(checks.fee)
+                .ok_or(ChainError::ValueOutOfRange)?;
+            jobs.extend(checks.sigs);
+            claim_jobs.extend(checks.claim);
             let txid = tx.txid();
             for i in &tx.inputs {
                 let spent = self.utxo_remove(&i.prev).expect("checked above");
                 undo.ops.push(UndoOp::Spent(i.prev, spent));
+            }
+            if let Some(c) = &tx.claim {
+                let nullifier = c.entry.nullifier();
+                self.claim_insert(nullifier);
+                undo.ops.push(UndoOp::Claimed(nullifier));
             }
             self.add_outputs(tx, txid, height, undo);
         }
@@ -943,7 +1046,8 @@ impl Chain {
             return Err(ChainError::CoinbaseOverpays { allowed, claimed });
         }
         self.add_outputs(coinbase, coinbase.txid(), height, undo);
-        verify_signatures(jobs, &mut self.sig_cache)
+        verify_signatures(jobs, &mut self.sig_cache)?;
+        verify_claims(claim_jobs, &mut self.claim_cache, &mut self.claim_stats)
     }
 
     fn add_outputs(&mut self, tx: &Transaction, txid: Hash512, height: u32, undo: &mut Undo) {
@@ -975,19 +1079,31 @@ impl Chain {
         if !tx.inputs.iter().all(|i| seen.insert(i.prev)) {
             return Err(ChainError::DuplicateInput);
         }
-        let (fee, jobs) =
-            check_tx_inputs(tx, self.height() + 1, &self.params, &self.chain_id, |op| {
-                self.utxos.get(op).cloned()
-            })?;
-        verify_signatures(jobs, &mut self.sig_cache)?;
-        Ok(fee)
+        let checks = check_tx_inputs(
+            tx,
+            self.height() + 1,
+            &self.params,
+            &self.chain_id,
+            |op| self.utxos.get(op).cloned(),
+            |n| self.claimed.contains(n),
+        )?;
+        verify_signatures(checks.sigs, &mut self.sig_cache)?;
+        verify_claims(
+            checks.claim.into_iter().collect(),
+            &mut self.claim_cache,
+            &mut self.claim_stats,
+        )?;
+        Ok(checks.fee)
     }
 }
 
 /// Context-free transaction checks.
 pub fn check_tx_sanity(tx: &Transaction) -> Result<(), ChainError> {
-    if tx.version != 1 {
-        return Err(ChainError::UnknownVersion);
+    match (tx.version, &tx.claim) {
+        (TX_VERSION, None) => {}
+        (CLAIM_TX_VERSION, Some(c)) if tx.inputs.is_empty() && c.variant.fits(c.entry.kind) => {}
+        (TX_VERSION | CLAIM_TX_VERSION, _) => return Err(ChainError::MalformedClaim),
+        _ => return Err(ChainError::UnknownVersion),
     }
     if tx.outputs.is_empty() {
         return Err(ChainError::EmptyOutputs);
@@ -1007,17 +1123,48 @@ pub fn check_tx_sanity(tx: &Transaction) -> Result<(), ChainError> {
     Ok(())
 }
 
-/// Check a transaction's inputs against a UTXO view. Does not verify
-/// signatures; returns the fee and the signature checks still to be done.
+/// Check a transaction's inputs (and claim) against a UTXO view and the
+/// claimed set. Does not verify signatures or claim proofs; returns the fee
+/// and the verifications still to be done.
 pub(crate) fn check_tx_inputs<'a>(
     tx: &'a Transaction,
     spend_height: u32,
     params: &Params,
     chain_id: &Hash512,
     view: impl Fn(&OutPoint) -> Option<UtxoEntry>,
-) -> Result<(Amount, Vec<SigJob<'a>>), ChainError> {
+    claimed: impl Fn(&Hash512) -> bool,
+) -> Result<InputChecks<'a>, ChainError> {
     let mut total_in: Amount = 0;
     let mut jobs = vec![];
+    let mut claim_job = None;
+    if let Some(c) = &tx.claim {
+        let root = params.snapshot_root.ok_or(ChainError::ClaimsDisabled)?;
+        if c.proof.len() > params.max_claim_proof_bytes {
+            return Err(ChainError::ClaimProofTooLarge);
+        }
+        if !crate::snapshot::verify_snapshot_proof(&c.entry, &c.path, &root) {
+            return Err(ChainError::BadSnapshotProof);
+        }
+        if claimed(&c.entry.nullifier()) {
+            return Err(ChainError::AlreadyClaimed);
+        }
+        if c.entry.value > MAX_MONEY {
+            return Err(ChainError::ValueOutOfRange);
+        }
+        // Decode now, so a malformed envelope fails before any verification
+        // work is queued.
+        let proof = crate::stark::StarkProof::from_bytes(&c.proof)
+            .map_err(|_| ChainError::BadClaimProof { tx: tx.txid() })?;
+        total_in = c.entry.value;
+        claim_job = Some(ClaimJob {
+            entry: c.entry,
+            variant: c.variant,
+            context: tx.claim_context(chain_id, &root),
+            bytes: &c.proof,
+            proof,
+            tx: tx.txid(),
+        });
+    }
     for (idx, input) in tx.inputs.iter().enumerate() {
         let utxo = view(&input.prev).ok_or(ChainError::MissingInput(input.prev))?;
         if utxo.coinbase && spend_height - utxo.height < params.coinbase_maturity {
@@ -1045,7 +1192,66 @@ pub(crate) fn check_tx_inputs<'a>(
     if total_in > MAX_MONEY || total_out > total_in {
         return Err(ChainError::InsufficientInputs);
     }
-    Ok((total_in - total_out, jobs))
+    Ok(InputChecks {
+        fee: total_in - total_out,
+        sigs: jobs,
+        claim: claim_job,
+    })
+}
+
+/// Verify claim proofs (each takes tens of milliseconds) on a bounded set
+/// of workers, one per available core, like signatures. Verified ones are
+/// cached by context and proof.
+fn verify_claims(
+    jobs: Vec<ClaimJob>,
+    cache: &mut HashSet<Hash512>,
+    stats: &mut ClaimVerificationStats,
+) -> Result<(), ChainError> {
+    let keyed: Vec<(Hash512, ClaimJob)> = jobs
+        .into_iter()
+        .map(|j| {
+            let k = tagged_hash("BQPCOIN/claimcache/v1", &[j.context.as_bytes(), j.bytes]);
+            (k, j)
+        })
+        .filter(|(k, _)| !cache.contains(k))
+        .collect();
+    if keyed.is_empty() {
+        return Ok(());
+    }
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let chunk = keyed.len().div_ceil(threads);
+    let verified = std::sync::atomic::AtomicU64::new(0);
+    let failure = std::thread::scope(|s| {
+        let handles: Vec<_> = keyed
+            .chunks(chunk)
+            .map(|c| {
+                let verified = &verified;
+                s.spawn(move || {
+                    c.iter()
+                        .find(|(_, j)| {
+                            verified.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            !crate::claims::verify_claim_proof(
+                                j.variant,
+                                &j.entry.hash,
+                                &j.context,
+                                &j.proof,
+                            )
+                        })
+                        .map(|(_, j)| ChainError::BadClaimProof { tx: j.tx })
+                })
+            })
+            .collect();
+        stats.max_workers = stats.max_workers.max(handles.len());
+        handles.into_iter().filter_map(|h| h.join().unwrap()).next()
+    });
+    stats.proofs_verified += verified.into_inner();
+    if let Some(e) = failure {
+        return Err(e);
+    }
+    cache.extend(keyed.into_iter().map(|(k, _)| k));
+    Ok(())
 }
 
 /// Verify signature jobs in parallel across available cores.

@@ -124,6 +124,7 @@ impl Wallet {
         };
         let mut tx = Transaction {
             version: 1,
+            claim: None,
             inputs: selected
                 .iter()
                 .map(|(op, o)| TxIn {
