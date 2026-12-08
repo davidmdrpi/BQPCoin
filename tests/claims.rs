@@ -1,7 +1,8 @@
-//! Claim transactions in consensus: the snapshot tree, the claim format,
-//! validation (front-running, double claims, malformed claims), the
-//! claimed set across reorgs and restarts, and all four output kinds end to
-//! end.
+//! Claim transactions in consensus: a snapshot built from raw scripts (no
+//! key-encoding labels), the claim format, validation (front-running,
+//! snapshot binding, double claims, malformed claims, a block of invalid
+//! claims), the claimed set across reorgs and restarts, and every claim
+//! variant end to end.
 
 use std::sync::OnceLock;
 
@@ -9,12 +10,15 @@ use bqpcoin::block::merkle_root;
 use bqpcoin::claims::build_claim_tx;
 use bqpcoin::mempool::{Mempool, MempoolError};
 use bqpcoin::snapshot::{
-    OutputKind, SnapshotEntry, SnapshotOutput, build_snapshot, snapshot_proof, snapshot_root,
+    BtcOutPoint, ClaimVariant, OutputKind, SnapshotEntry, SnapshotOutput, build_snapshot,
+    snapshot_proof, snapshot_root,
 };
 use bqpcoin::stark::{claim, p2pkh_uncompressed, p2sh_p2wpkh, secp256k1};
+use bqpcoin::tx::{CLAIM_TX_VERSION, Claim, MAX_MONEY};
 use bqpcoin::*;
 
 const T0: u64 = 1_764_892_800;
+const VALUE: Amount = 5 * COIN;
 
 fn key(seed: u8) -> [u8; 32] {
     let mut k = [0u8; 32];
@@ -27,62 +31,125 @@ fn addr(tag: u8) -> Address {
     Wallet::from_seed([tag; 64], SigScheme::SlhDsaShake128f).primary_address()
 }
 
-/// The test snapshot: one output of each kind (keys 1-4), and one output
-/// of a key revealed on chain (key 5), which the builder leaves out.
+fn op(b: u8, vout: u32) -> BtcOutPoint {
+    BtcOutPoint {
+        txid: [b; 32],
+        vout,
+    }
+}
+
+fn p2pkh(h: [u8; 20]) -> Vec<u8> {
+    [&[0x76, 0xa9, 0x14][..], &h, &[0x88, 0xac]].concat()
+}
+fn p2wpkh(h: [u8; 20]) -> Vec<u8> {
+    [&[0x00, 0x14][..], &h].concat()
+}
+fn p2sh(h: [u8; 20]) -> Vec<u8> {
+    [&[0xa9, 0x14][..], &h, &[0x87]].concat()
+}
+
+/// A named claim the fixture supports: (outpoint, key, variant).
+#[derive(Clone, Copy)]
+struct Case {
+    outpoint: BtcOutPoint,
+    key: [u8; 32],
+    variant: ClaimVariant,
+}
+
+/// The snapshot, built from raw `scriptPubKey`s with no key-encoding
+/// labels:
+/// * P2WPKH, compressed key 1;
+/// * P2PKH paying key 2's compressed hash;
+/// * P2SH paying key 3's nested-P2WPKH script hash;
+/// * P2PKH paying key 4's *uncompressed* hash;
+/// * key 6's twin outputs (same script and value, different outpoints);
+/// * key 8's output worth `MAX_MONEY`;
+/// * key 5's output, whose key was revealed, so the builder leaves it out.
 struct Fixture {
     entries: Vec<SnapshotEntry>,
     root: Hash512,
-    /// (key, entry index) for each kind.
-    keys: Vec<([u8; 32], usize)>,
+    p2wpkh: Case,
+    p2pkh_compressed: Case,
+    p2sh: Case,
+    p2pkh_uncompressed: Case,
+    twin_a: Case,
+    twin_b: Case,
+    max: Case,
 }
-
-const VALUE: Amount = 5 * COIN;
 
 fn fixture() -> &'static Fixture {
     static F: OnceLock<Fixture> = OnceLock::new();
     F.get_or_init(|| {
-        let out = |kind, hash| (SnapshotOutput { kind, hash }, VALUE);
+        let raw = |b, script: Vec<u8>, value| {
+            (
+                op(b, 0),
+                SnapshotOutput::from_script(&script).unwrap(),
+                value,
+            )
+        };
         let revealed = secp256k1::public_key(&key(5)).unwrap();
-        let outputs = vec![
-            out(OutputKind::P2wpkh, claim::key_hash(&key(1)).unwrap()),
-            out(
-                OutputKind::P2pkhCompressed,
-                claim::key_hash(&key(2)).unwrap(),
+        let mut outputs = vec![
+            raw(10, p2wpkh(claim::key_hash(&key(1)).unwrap()), VALUE),
+            raw(11, p2pkh(claim::key_hash(&key(2)).unwrap()), VALUE),
+            raw(12, p2sh(p2sh_p2wpkh::script_hash(&key(3)).unwrap()), VALUE),
+            raw(
+                13,
+                p2pkh(p2pkh_uncompressed::key_hash(&key(4)).unwrap()),
+                VALUE,
             ),
-            out(
-                OutputKind::P2shP2wpkh,
-                p2sh_p2wpkh::script_hash(&key(3)).unwrap(),
-            ),
-            out(
-                OutputKind::P2pkhUncompressed,
-                p2pkh_uncompressed::key_hash(&key(4)).unwrap(),
-            ),
-            out(OutputKind::P2wpkh, claim::key_hash(&key(5)).unwrap()),
+            raw(15, p2wpkh(claim::key_hash(&key(5)).unwrap()), VALUE),
+            raw(16, p2wpkh(claim::key_hash(&key(6)).unwrap()), VALUE),
+            raw(18, p2wpkh(claim::key_hash(&key(8)).unwrap()), MAX_MONEY),
         ];
-        let entries = build_snapshot(&outputs, &[&revealed]);
+        // Key 6's twin: the same script and value at another outpoint.
+        let mut twin = outputs[5];
+        twin.0 = op(16, 1);
+        outputs.push(twin);
+        let entries = build_snapshot(&outputs, &[&revealed]).unwrap();
+        let case = |b, vout, seed, variant| Case {
+            outpoint: op(b, vout),
+            key: key(seed),
+            variant,
+        };
         Fixture {
             root: snapshot_root(&entries),
-            keys: (1..=4).map(|s| (key(s), (s - 1) as usize)).collect(),
             entries,
+            p2wpkh: case(10, 0, 1, ClaimVariant::CompressedKey),
+            p2pkh_compressed: case(11, 0, 2, ClaimVariant::CompressedKey),
+            p2sh: case(12, 0, 3, ClaimVariant::NestedP2wpkh),
+            p2pkh_uncompressed: case(13, 0, 4, ClaimVariant::UncompressedKey),
+            twin_a: case(16, 0, 6, ClaimVariant::CompressedKey),
+            twin_b: case(16, 1, 6, ClaimVariant::CompressedKey),
+            max: case(18, 0, 8, ClaimVariant::CompressedKey),
         }
     })
 }
 
-fn params() -> Params {
+fn params_with(root: Hash512) -> Params {
     let mut p = Params::regtest();
-    p.snapshot_root = Some(fixture().root);
+    p.snapshot_root = Some(root);
     p
 }
 
-/// A claim of entry `i` paying `pay` to address 9 (fee: the rest).
-fn claim_tx(i: usize, pay: Amount) -> Transaction {
+fn params() -> Params {
+    params_with(fixture().root)
+}
+
+/// A claim of `case` (with an explicit variant) paying `pay` to address 9.
+fn claim_as(case: Case, variant: ClaimVariant, pay: Amount) -> Transaction {
     let f = fixture();
-    let (k, idx) = f.keys[i];
+    let i = f
+        .entries
+        .iter()
+        .position(|e| e.outpoint == case.outpoint)
+        .expect("in the snapshot");
     build_claim_tx(
         &params().chain_id(),
-        f.entries[idx],
-        snapshot_proof(&f.entries, idx),
-        &k,
+        &f.root,
+        f.entries[i],
+        variant,
+        snapshot_proof(&f.entries, i),
+        &case.key,
         vec![TxOut {
             value: pay,
             address: addr(9),
@@ -92,10 +159,25 @@ fn claim_tx(i: usize, pay: Amount) -> Transaction {
     .unwrap()
 }
 
-/// Claim transactions for each of the four entries, proven once.
+fn claim_tx(case: Case, pay: Amount) -> Transaction {
+    claim_as(case, case.variant, pay)
+}
+
+/// Claims of each variant, proven once: P2WPKH, compressed P2PKH, P2SH,
+/// uncompressed P2PKH.
 fn claims() -> &'static Vec<Transaction> {
     static C: OnceLock<Vec<Transaction>> = OnceLock::new();
-    C.get_or_init(|| (0..4).map(|i| claim_tx(i, VALUE - 1000)).collect())
+    C.get_or_init(|| {
+        let f = fixture();
+        [f.p2wpkh, f.p2pkh_compressed, f.p2sh, f.p2pkh_uncompressed]
+            .into_iter()
+            .map(|c| claim_tx(c, VALUE - 1000))
+            .collect()
+    })
+}
+
+fn nullifier(tx: &Transaction) -> Hash512 {
+    tx.claim.as_ref().unwrap().entry.nullifier()
 }
 
 /// Mine the mempool's transactions into a block on the tip.
@@ -112,12 +194,17 @@ fn block_on(chain: &Chain, prev: Hash512, txs: Vec<Transaction>, tag: u64) -> Bl
     let height = chain.height_of(&prev).unwrap() + 1;
     let fees: u64 = txs
         .iter()
-        .map(|t| t.claim.as_ref().map_or(0, |c| c.entry.value) - t.total_output().unwrap())
+        .map(|t| {
+            t.claim
+                .as_ref()
+                .map_or(0, |c| c.entry.value)
+                .saturating_sub(t.total_output().unwrap())
+        })
         .sum();
     let mut all = vec![Transaction::coinbase(
         height,
         vec![TxOut {
-            value: chain.params().subsidy(height) + fees,
+            value: (chain.params().subsidy(height) + fees).min(MAX_MONEY),
             address: addr(7),
         }],
     )];
@@ -142,17 +229,19 @@ fn block_on(chain: &Chain, prev: Hash512, txs: Vec<Transaction>, tag: u64) -> Bl
 // ---------------------------------------------------------------------------
 
 #[test]
-fn the_snapshot_leaves_out_exposed_outputs() {
+fn the_snapshot_is_keyed_by_outpoint_and_leaves_out_exposed_outputs() {
     let f = fixture();
     assert_eq!(
         f.entries.len(),
-        4,
+        7,
         "key 5 was revealed, so its output is out"
     );
-    let exposed_hash = claim::key_hash(&key(5)).unwrap();
-    assert!(f.entries.iter().all(|e| e.hash != exposed_hash));
+    assert!(f.entries.iter().all(|e| e.outpoint != op(15, 0)));
+    assert!(f.entries.windows(2).all(|w| w[0].outpoint < w[1].outpoint));
+    // Both P2PKH entries are plain P2PKH: the snapshot can't know encodings.
+    let kinds: Vec<OutputKind> = f.entries.iter().map(|e| e.kind).collect();
+    assert_eq!(kinds.iter().filter(|k| **k == OutputKind::P2pkh).count(), 2);
     for (i, e) in f.entries.iter().enumerate() {
-        assert_eq!(e.index, i as u64);
         assert!(bqpcoin::snapshot::verify_snapshot_proof(
             e,
             &snapshot_proof(&f.entries, i),
@@ -175,6 +264,10 @@ fn a_claim_transaction_round_trips_and_its_txid_excludes_the_proof() {
         "proof and path are witness data"
     );
     assert_ne!(no_proof.wtxid(), tx.wtxid());
+    // The variant is part of the txid.
+    let mut other_variant = tx.clone();
+    other_variant.claim.as_mut().unwrap().variant = ClaimVariant::UncompressedKey;
+    assert_ne!(other_variant.txid(), tx.txid());
     assert!(!tx.is_coinbase());
 }
 
@@ -187,7 +280,6 @@ fn a_claim_is_accepted_mined_and_cannot_be_repeated() {
     let mut chain = Chain::new(params());
     let mut pool = Mempool::new();
     let tx = claims()[0].clone();
-    let nullifier = tx.claim.as_ref().unwrap().entry.leaf();
     assert_eq!(
         chain.check_transaction(&tx),
         Ok(1000),
@@ -195,18 +287,19 @@ fn a_claim_is_accepted_mined_and_cannot_be_repeated() {
     );
     pool.add(tx.clone(), &mut chain).unwrap();
     // A second claim of the same entry conflicts in the pool.
-    let again = claim_tx(0, VALUE - 2000);
+    let again = claim_tx(fixture().p2wpkh, VALUE - 2000);
     assert_eq!(
         pool.add(again.clone(), &mut chain),
         Err(MempoolError::ConflictingClaim)
     );
     let b = mine_pool(&mut chain, &pool);
     assert!(b.txs.contains(&tx));
-    assert!(chain.is_claimed(&nullifier));
-    // The coinbase collected the claim's fee.
-    let coinbase_value = b.txs[0].total_output().unwrap();
-    assert_eq!(coinbase_value, chain.params().subsidy(1) + 1000);
-    // The claimed coins are spendable outputs.
+    assert!(chain.is_claimed(&nullifier(&tx)));
+    assert_eq!(
+        b.txs[0].total_output().unwrap(),
+        chain.params().subsidy(1) + 1000,
+        "the coinbase collected the claim's fee"
+    );
     let out = OutPoint {
         txid: tx.txid(),
         index: 0,
@@ -214,7 +307,6 @@ fn a_claim_is_accepted_mined_and_cannot_be_repeated() {
     assert_eq!(chain.utxo(&out).unwrap().output.value, VALUE - 1000);
     pool.sync_with_chain(&chain);
     assert!(pool.is_empty());
-    // Claiming again, in the pool or in a block, fails.
     assert_eq!(
         chain.check_transaction(&again),
         Err(ChainError::AlreadyClaimed)
@@ -230,7 +322,7 @@ fn a_claim_is_accepted_mined_and_cannot_be_repeated() {
 fn two_claims_of_one_entry_in_a_block_are_rejected() {
     let mut chain = Chain::new(params());
     let a = claims()[0].clone();
-    let b = claim_tx(0, VALUE - 5000);
+    let b = claim_tx(fixture().p2wpkh, VALUE - 5000);
     let blk = block_on(&chain, chain.tip(), vec![a, b], 0);
     assert_eq!(
         chain.submit_block(blk, None),
@@ -238,35 +330,48 @@ fn two_claims_of_one_entry_in_a_block_are_rejected() {
     );
 }
 
-/// The proof is bound to the txid, so a relay or miner can't take a claim
-/// from the mempool and redirect its outputs or raise its fee.
+/// Two BTC outputs with the same script and value at different outpoints
+/// are separate entries, each claimable once.
 #[test]
-fn a_claim_cannot_be_front_run() {
+fn twin_outputs_are_claimed_separately() {
+    let mut chain = Chain::new(params());
+    let f = fixture();
+    let a = claim_tx(f.twin_a, VALUE - 1000);
+    let b = claim_tx(f.twin_b, VALUE - 1000);
+    assert_ne!(nullifier(&a), nullifier(&b));
+    let blk = block_on(&chain, chain.tip(), vec![a.clone(), b.clone()], 0);
+    chain.submit_block(blk, None).unwrap();
+    assert!(chain.is_claimed(&nullifier(&a)) && chain.is_claimed(&nullifier(&b)));
+}
+
+/// The proof is bound to the snapshot and the txid, so a relay or miner
+/// can't take a claim from the mempool and redirect its outputs, raise its
+/// fee, or carry it to another network or another snapshot.
+#[test]
+fn a_claim_cannot_be_front_run_or_replayed() {
     let mut chain = Chain::new(params());
     let honest = &claims()[0];
-    let redirected = {
+    let edit = |f: &dyn Fn(&mut Transaction)| {
         let mut t = honest.clone();
-        t.outputs[0].address = addr(66);
-        t
-    };
-    let bigger_fee = {
-        let mut t = honest.clone();
-        t.outputs[0].value -= 100_000;
-        t
-    };
-    let extra_output = {
-        let mut t = honest.clone();
-        t.outputs.push(TxOut {
-            value: 1,
-            address: addr(66),
-        });
-        t.outputs[0].value -= 1;
+        f(&mut t);
         t
     };
     for (what, t) in [
-        ("redirected output", redirected),
-        ("raised fee", bigger_fee),
-        ("added output", extra_output),
+        (
+            "redirected output",
+            edit(&|t| t.outputs[0].address = addr(66)),
+        ),
+        ("raised fee", edit(&|t| t.outputs[0].value -= 100_000)),
+        (
+            "added output",
+            edit(&|t| {
+                t.outputs.push(TxOut {
+                    value: 1,
+                    address: addr(66),
+                });
+                t.outputs[0].value -= 1;
+            }),
+        ),
     ] {
         assert!(
             matches!(
@@ -276,12 +381,29 @@ fn a_claim_cannot_be_front_run() {
             "{what}"
         );
     }
-    // Nor replayed on another network.
+    // Another network name.
     let mut other = params();
     other.network = "bqpcoin-other";
-    let mut other_chain = Chain::new(other);
     assert!(matches!(
-        other_chain.check_transaction(honest),
+        Chain::new(other).check_transaction(honest),
+        Err(ChainError::BadClaimProof { .. })
+    ));
+    // Same network name, another snapshot that also contains this entry:
+    // the inclusion path is valid there, but the proof's context isn't.
+    let f = fixture();
+    let entry = honest.claim.as_ref().unwrap().entry;
+    let other_entries = vec![
+        entry,
+        SnapshotEntry {
+            outpoint: op(99, 0),
+            ..entry
+        },
+    ];
+    let other_root = snapshot_root(&other_entries);
+    assert_ne!(other_root, f.root);
+    let moved = edit(&|t| t.claim.as_mut().unwrap().path = snapshot_proof(&other_entries, 0));
+    assert!(matches!(
+        Chain::new(params_with(other_root)).check_transaction(&moved),
         Err(ChainError::BadClaimProof { .. })
     ));
 }
@@ -295,9 +417,9 @@ fn malformed_and_ineligible_claims_are_rejected() {
         f(&mut t);
         t
     };
-    // The entry's value or kind changed: not a leaf of the snapshot.
+    // The entry's value, kind or path changed: not a leaf of the snapshot.
     let inflated = with(&|t| t.claim.as_mut().unwrap().entry.value += 1);
-    let other_kind = with(&|t| t.claim.as_mut().unwrap().entry.kind = OutputKind::P2shP2wpkh);
+    let other_kind = with(&|t| t.claim.as_mut().unwrap().entry.kind = OutputKind::P2pkh);
     let bad_path = with(&|t| t.claim.as_mut().unwrap().path[0].0 ^= true);
     for t in [inflated, other_kind, bad_path] {
         assert_eq!(
@@ -305,21 +427,23 @@ fn malformed_and_ineligible_claims_are_rejected() {
             Err(ChainError::BadSnapshotProof)
         );
     }
-    // A different entry's proof (key 2) under this entry.
+    // A variant that can't prove this kind (uncompressed-key P2WPKH).
+    let misfit = with(&|t| t.claim.as_mut().unwrap().variant = ClaimVariant::UncompressedKey);
+    assert_eq!(
+        chain.check_transaction(&misfit),
+        Err(ChainError::MalformedClaim)
+    );
+    // Another entry's proof, and garbage that doesn't even decode.
     let swapped = with(&|t| {
         t.claim.as_mut().unwrap().proof = claims()[1].claim.as_ref().unwrap().proof.clone()
     });
-    assert!(matches!(
-        chain.check_transaction(&swapped),
-        Err(ChainError::BadClaimProof { .. })
-    ));
-    // Garbage proof bytes.
     let garbage = with(&|t| t.claim.as_mut().unwrap().proof = vec![1, 2, 3]);
-    assert!(matches!(
-        chain.check_transaction(&garbage),
-        Err(ChainError::BadClaimProof { .. })
-    ));
-    // Overpaying.
+    for t in [swapped, garbage] {
+        assert!(matches!(
+            chain.check_transaction(&t),
+            Err(ChainError::BadClaimProof { .. })
+        ));
+    }
     let overpay = with(&|t| t.outputs[0].value = VALUE + 1);
     assert_eq!(
         chain.check_transaction(&overpay),
@@ -344,37 +468,109 @@ fn malformed_and_ineligible_claims_are_rejected() {
     for t in [v1, with_input] {
         assert_eq!(chain.check_transaction(&t), Err(ChainError::MalformedClaim));
     }
-    // Version 2 without a claim or inputs is coinbase-shaped, and refused
-    // outside a block's first position.
     let no_claim = with(&|t| t.claim = None);
     assert_eq!(
         chain.check_transaction(&no_claim),
         Err(ChainError::MultipleCoinbase)
     );
-    // Over the size ceiling.
     let mut small = params();
     small.max_claim_proof_bytes = 1000;
     assert_eq!(
         Chain::new(small).check_transaction(honest),
         Err(ChainError::ClaimProofTooLarge)
     );
-    // A network with no snapshot.
     assert_eq!(
         Chain::new(Params::regtest()).check_transaction(honest),
         Err(ChainError::ClaimsDisabled)
     );
 }
 
+/// A P2PKH output shows no key encoding, and the claimant picks one. The
+/// owner of the uncompressed-key output can't claim it with a
+/// compressed-key proof (that proves a different hash).
+#[test]
+fn a_p2pkh_claim_must_use_the_encoding_the_output_pays() {
+    let mut chain = Chain::new(params());
+    let wrong = claim_as(
+        fixture().p2pkh_uncompressed,
+        ClaimVariant::CompressedKey,
+        VALUE - 1000,
+    );
+    assert!(matches!(
+        chain.check_transaction(&wrong),
+        Err(ChainError::BadClaimProof { .. })
+    ));
+    assert_eq!(chain.check_transaction(&claims()[3]), Ok(1000));
+}
+
+/// A block of many claims whose proofs don't decode (e.g. empty) fails
+/// before any verification work is queued, and leaves the chain exactly as
+/// it was: tip, UTXOs and claimed set.
+#[test]
+fn a_block_of_invalid_claims_leaves_the_chain_unchanged() {
+    let entries: Vec<SnapshotEntry> = (0..64u8)
+        .map(|i| SnapshotEntry {
+            outpoint: op(i, 0),
+            kind: OutputKind::P2wpkh,
+            hash: [i; 20],
+            value: COIN,
+        })
+        .collect();
+    let root = snapshot_root(&entries);
+    let mut chain = Chain::new(params_with(root));
+    let (tip, utxos) = (chain.tip(), chain.utxo_count());
+    let txs: Vec<Transaction> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| Transaction {
+            version: CLAIM_TX_VERSION,
+            inputs: vec![],
+            outputs: vec![TxOut {
+                value: COIN,
+                address: addr(9),
+            }],
+            lock_time: 0,
+            claim: Some(Claim {
+                entry: *e,
+                variant: ClaimVariant::CompressedKey,
+                path: snapshot_proof(&entries, i),
+                proof: vec![],
+            }),
+        })
+        .collect();
+    let blk = block_on(&chain, tip, txs, 0);
+    let start = std::time::Instant::now();
+    assert!(matches!(
+        chain.submit_block(blk, None),
+        Err(ChainError::BadClaimProof { .. })
+    ));
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    assert_eq!((chain.tip(), chain.utxo_count()), (tip, utxos));
+    assert!(entries.iter().all(|e| !chain.is_claimed(&e.nullifier())));
+}
+
+/// A claim worth `MAX_MONEY` paying one base unit gives a fee that, with
+/// the subsidy, would exceed the transaction value limit. The miner caps
+/// its reward, and the template is a valid block.
+#[test]
+fn a_maximal_claim_still_gives_a_valid_template() {
+    let mut chain = Chain::new(params());
+    let mut pool = Mempool::new();
+    let tx = claim_tx(fixture().max, 1);
+    pool.add(tx.clone(), &mut chain).unwrap();
+    let b = mine_pool(&mut chain, &pool);
+    assert!(b.txs.contains(&tx));
+    assert_eq!(b.txs[0].total_output().unwrap(), MAX_MONEY);
+}
+
 #[test]
 fn a_reorg_unclaims_and_the_claim_can_be_mined_again() {
     let mut chain = Chain::new(params());
     let tx = claims()[0].clone();
-    let nullifier = tx.claim.as_ref().unwrap().entry.leaf();
     let fork = chain.tip();
     let b1 = block_on(&chain, fork, vec![tx.clone()], 0);
     chain.submit_block(b1, None).unwrap();
-    assert!(chain.is_claimed(&nullifier));
-    // A heavier branch without the claim.
+    assert!(chain.is_claimed(&nullifier(&tx)));
     let c1 = block_on(&chain, fork, vec![], 1);
     chain.submit_block(c1.clone(), None).unwrap();
     let c2 = block_on(&chain, c1.hash(), vec![], 1);
@@ -383,17 +579,19 @@ fn a_reorg_unclaims_and_the_claim_can_be_mined_again() {
         matches!(r, Accepted::NewTip { reorg_depth: 1, .. }),
         "{r:?}"
     );
-    assert!(!chain.is_claimed(&nullifier), "the reorg un-claimed it");
+    assert!(
+        !chain.is_claimed(&nullifier(&tx)),
+        "the reorg un-claimed it"
+    );
     let out = OutPoint {
         txid: tx.txid(),
         index: 0,
     };
     assert!(chain.utxo(&out).is_none());
-    // The claim is valid again, and can be mined on the new branch.
     assert_eq!(chain.check_transaction(&tx), Ok(1000));
-    let b = block_on(&chain, chain.tip(), vec![tx], 0);
+    let b = block_on(&chain, chain.tip(), vec![tx.clone()], 0);
     chain.submit_block(b, None).unwrap();
-    assert!(chain.is_claimed(&nullifier));
+    assert!(chain.is_claimed(&nullifier(&tx)));
 }
 
 #[test]
@@ -403,46 +601,49 @@ fn the_claimed_set_survives_a_restart() {
     let dir = std::env::temp_dir().join(format!("bqpcoin-claims-{}", u64::from_le_bytes(rnd)));
     let path = dir.join("chain.redb");
     let tx = claims()[0].clone();
-    let nullifier = tx.claim.as_ref().unwrap().entry.leaf();
     {
         let mut chain = Chain::open(params(), &path).unwrap();
         let b = block_on(&chain, chain.tip(), vec![tx.clone()], 0);
         chain.submit_block(b, None).unwrap();
-        assert!(chain.is_claimed(&nullifier));
+        assert!(chain.is_claimed(&nullifier(&tx)));
     }
     let mut chain = Chain::open(params(), &path).unwrap();
-    assert!(chain.is_claimed(&nullifier));
+    assert!(chain.is_claimed(&nullifier(&tx)));
     assert_eq!(
-        chain.check_transaction(&claim_tx(0, VALUE - 3000)),
+        chain.check_transaction(&tx),
         Err(ChainError::AlreadyClaimed)
     );
     drop(chain);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Every kind is claimable: compressed-key P2PKH, P2WPKH, P2SH-P2WPKH and
-/// uncompressed-key P2PKH, in one block.
+/// Every variant is claimable, from outputs given as raw scripts:
+/// P2WPKH, compressed-key P2PKH, P2SH-P2WPKH and uncompressed-key P2PKH,
+/// in one block.
 #[test]
-fn all_four_kinds_are_claimed_in_one_block() {
+fn every_variant_is_claimed_in_one_block() {
     let mut chain = Chain::new(params());
     let txs = claims().clone();
-    let kinds: Vec<OutputKind> = txs
+    let shapes: Vec<(OutputKind, ClaimVariant)> = txs
         .iter()
-        .map(|t| t.claim.as_ref().unwrap().entry.kind)
+        .map(|t| {
+            let c = t.claim.as_ref().unwrap();
+            (c.entry.kind, c.variant)
+        })
         .collect();
     assert_eq!(
-        kinds,
+        shapes,
         [
-            OutputKind::P2wpkh,
-            OutputKind::P2pkhCompressed,
-            OutputKind::P2shP2wpkh,
-            OutputKind::P2pkhUncompressed
+            (OutputKind::P2wpkh, ClaimVariant::CompressedKey),
+            (OutputKind::P2pkh, ClaimVariant::CompressedKey),
+            (OutputKind::P2sh, ClaimVariant::NestedP2wpkh),
+            (OutputKind::P2pkh, ClaimVariant::UncompressedKey),
         ]
     );
     let b = block_on(&chain, chain.tip(), txs.clone(), 0);
     let r = chain.submit_block(b, None).unwrap();
     assert!(matches!(r, Accepted::NewTip { .. }), "{r:?}");
     for t in &txs {
-        assert!(chain.is_claimed(&t.claim.as_ref().unwrap().entry.leaf()));
+        assert!(chain.is_claimed(&nullifier(t)));
     }
 }

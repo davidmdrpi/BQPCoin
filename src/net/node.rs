@@ -45,7 +45,6 @@ use std::io;
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -100,8 +99,13 @@ const EVICT_PROTECT_TX_RELAYERS: usize = 4;
 /// into the window as bodies arrive (requests go out 16 at a time).
 pub const DOWNLOAD_WINDOW: usize = 1024;
 
-/// Outbound queue depth per peer. A peer that can't keep up is dropped.
+/// Outbound queue depth per peer, in messages; the byte budget is
+/// [`NodeConfig::send_budget`]. A peer that can't keep up is dropped.
 const SEND_QUEUE: usize = 1024;
+/// Default for [`NodeConfig::send_budget`].
+pub const DEFAULT_SEND_BUDGET: usize = 64 * 1024 * 1024;
+/// Default for [`NodeConfig::send_stall_timeout`].
+pub const DEFAULT_SEND_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 const BAN_DURATION: Duration = Duration::from_secs(24 * 60 * 60);
 const PING_INTERVAL: Duration = Duration::from_secs(60);
 /// A peer silent for this long (no reply to several pings) is dropped.
@@ -155,6 +159,14 @@ pub struct NodeConfig {
     /// How often to make a feeler connection, which tests a random
     /// unverified address and then disconnects. `None` disables feelers.
     pub feeler_interval: Option<Duration>,
+    /// Encoded bytes queued for one peer at most. Gossip that would exceed
+    /// it drops the peer; an answer to the peer's own request (blocks,
+    /// transactions) waits for room, up to `send_stall_timeout`. A single
+    /// message larger than the budget is still sent, alone.
+    pub send_budget: usize,
+    /// How long an answer to a request may wait for room in the peer's
+    /// queue before the peer is dropped as stalled.
+    pub send_stall_timeout: Duration,
 }
 
 impl NodeConfig {
@@ -181,6 +193,8 @@ impl NodeConfig {
             download_window: DOWNLOAD_WINDOW,
             target_block_relay: DEFAULT_BLOCK_RELAY,
             feeler_interval: Some(FEELER_INTERVAL),
+            send_budget: DEFAULT_SEND_BUDGET,
+            send_stall_timeout: DEFAULT_SEND_STALL_TIMEOUT,
         }
     }
 
@@ -246,9 +260,130 @@ pub struct PeerInfo {
     pub block_relay_only: bool,
 }
 
+/// An encoded message, shared by every peer it goes to.
+type Encoded = Arc<[u8]>;
+
+fn encode(msg: &Message) -> Encoded {
+    msg.encode().into()
+}
+
+/// A peer's outbound queue, bounded in messages and in bytes. Its writer
+/// thread takes messages off the front; a message's bytes count against the
+/// budget until it has been written.
+struct SendQueue {
+    state: Mutex<QueueState>,
+    cv: Condvar,
+    budget: usize,
+}
+
+#[derive(Default)]
+struct QueueState {
+    msgs: VecDeque<Encoded>,
+    /// Bytes queued or being written.
+    bytes: usize,
+    closed: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum QueueError {
+    Full,
+    Closed,
+}
+
+impl SendQueue {
+    fn new(budget: usize) -> Arc<Self> {
+        Arc::new(SendQueue {
+            state: Mutex::new(QueueState::default()),
+            cv: Condvar::new(),
+            budget,
+        })
+    }
+
+    /// Whether `len` more bytes fit. An empty queue takes any one message,
+    /// so a block larger than the budget can still be served.
+    fn fits(&self, st: &QueueState, len: usize) -> bool {
+        st.bytes == 0 || (st.bytes + len <= self.budget && st.msgs.len() < SEND_QUEUE)
+    }
+
+    fn push_locked(&self, st: &mut QueueState, msg: Encoded) {
+        st.bytes += msg.len();
+        st.msgs.push_back(msg);
+        self.cv.notify_all();
+    }
+
+    /// Queue `msg` if it fits now.
+    fn push(&self, msg: Encoded) -> Result<(), QueueError> {
+        let mut st = self.state.lock().unwrap();
+        if st.closed {
+            return Err(QueueError::Closed);
+        }
+        if !self.fits(&st, msg.len()) {
+            return Err(QueueError::Full);
+        }
+        self.push_locked(&mut st, msg);
+        Ok(())
+    }
+
+    /// Queue `msg`, waiting up to `timeout` for room.
+    fn push_wait(&self, msg: Encoded, timeout: Duration) -> Result<(), QueueError> {
+        let deadline = Instant::now() + timeout;
+        let mut st = self.state.lock().unwrap();
+        loop {
+            if st.closed {
+                return Err(QueueError::Closed);
+            }
+            if self.fits(&st, msg.len()) {
+                self.push_locked(&mut st, msg);
+                return Ok(());
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(QueueError::Full);
+            }
+            st = self.cv.wait_timeout(st, left).unwrap().0;
+        }
+    }
+
+    /// The next message to write; `None` once the queue is closed.
+    fn pop(&self) -> Option<Encoded> {
+        let mut st = self.state.lock().unwrap();
+        loop {
+            if st.closed {
+                return None;
+            }
+            if let Some(m) = st.msgs.pop_front() {
+                return Some(m);
+            }
+            st = self.cv.wait(st).unwrap();
+        }
+    }
+
+    /// `len` bytes taken by [`pop`](Self::pop) have been written.
+    fn written(&self, len: usize) {
+        let mut st = self.state.lock().unwrap();
+        st.bytes -= len;
+        self.cv.notify_all();
+    }
+
+    fn close(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.closed = true;
+        st.msgs.clear();
+        self.cv.notify_all();
+    }
+
+    fn bytes(&self) -> usize {
+        self.state.lock().unwrap().bytes
+    }
+
+    fn len(&self) -> usize {
+        self.state.lock().unwrap().msgs.len()
+    }
+}
+
 struct PeerHandle {
     info: PeerInfo,
-    tx: SyncSender<Message>,
+    queue: Arc<SendQueue>,
     stream: TcpStream,
     /// For inbound eviction: when the peer connected, and when it last
     /// gave us a new tip block or a new mempool transaction.
@@ -261,6 +396,13 @@ struct PeerHandle {
     /// unknown). Separate from `info.block_relay_only`, so a peer's
     /// preference never changes our slot accounting.
     relay_gossip: bool,
+}
+
+impl Drop for PeerHandle {
+    /// However a peer leaves the table, its writer thread stops.
+    fn drop(&mut self) {
+        self.queue.close();
+    }
 }
 
 /// What inbound eviction knows about each inbound peer.
@@ -375,6 +517,10 @@ struct Shared {
     /// Handshake challenges and admitted first messages (anti-DoS).
     admission: handshake::Admission,
     local_addr: Option<SocketAddr>,
+    /// Encoded `Tx` messages for pool transactions that peers asked for,
+    /// shared by every reply that carries one.
+    /// Keyed by txid, with the pool entry's sequence number.
+    tx_encodings: Mutex<HashMap<Hash512, (u64, Encoded)>>,
 }
 
 macro_rules! log {
@@ -419,10 +565,29 @@ impl Shared {
         self.state.lock().unwrap()
     }
 
+    /// The `Tx` message for pool transaction `id`, encoded once and shared.
+    fn encoded_tx(&self, id: &Hash512) -> Option<Encoded> {
+        let st = self.lock();
+        let (tx, seq) = st.mempool.get_entry(id)?;
+        let mut cache = self.tx_encodings.lock().unwrap();
+        if let Some((s, m)) = cache.get(id)
+            && *s == seq
+        {
+            return Some(m.clone());
+        }
+        // Forget transactions that have left the pool, now and then.
+        if cache.len() >= 2 * st.mempool.len() + 64 {
+            cache.retain(|k, (s, _)| st.mempool.get_entry(k).is_some_and(|e| e.1 == *s));
+        }
+        let m = encode(&Message::Tx(tx.clone()));
+        cache.insert(*id, (seq, m.clone()));
+        Some(m)
+    }
+
     fn handshake_config(&self) -> HandshakeConfig<'_> {
         HandshakeConfig {
             identity: &self.config.identity,
-            chain_id: self.config.params.chain_id(),
+            chain_id: self.config.params.network_id(),
             identity_scheme: self.config.params.p2p_identity_scheme,
             puzzle_bits: self.config.params.p2p_puzzle_bits,
             admission: Some(&self.admission),
@@ -462,11 +627,13 @@ impl Shared {
         }
     }
 
-    fn send(&self, id: u64, msg: Message) {
+    /// Queue an encoded message for `id`, dropping the peer if its queue
+    /// is over budget (it isn't keeping up).
+    fn send_encoded(&self, id: u64, msg: Encoded) {
         let full = {
             let peers = self.peers.lock().unwrap();
             match peers.get(&id) {
-                Some(p) => matches!(p.tx.try_send(msg), Err(TrySendError::Full(_))),
+                Some(p) => p.queue.push(msg) == Err(QueueError::Full),
                 None => false,
             }
         };
@@ -485,8 +652,9 @@ impl Shared {
             .copied()
             .filter(|id| Some(*id) != except)
             .collect();
+        let msg = encode(msg);
         for id in ids {
-            self.send(id, msg.clone());
+            self.send_encoded(id, msg.clone());
         }
     }
 
@@ -512,8 +680,9 @@ impl Shared {
             .filter(|p| p.relay_gossip && Some(p.info.id) != except)
             .map(|p| p.info.id)
             .collect();
+        let msg = encode(msg);
         for id in ids {
-            self.send(id, msg.clone());
+            self.send_encoded(id, msg.clone());
         }
     }
 
@@ -533,10 +702,11 @@ impl Shared {
             .filter(|p| p.relay_gossip && p.info.id != except)
             .map(|p| p.info.id)
             .collect();
+        let msg = encode(msg);
         for i in 0..ids.len().min(n) {
             let j = i + (random_u64() % (ids.len() - i) as u64) as usize;
             ids.swap(i, j);
-            self.send(ids[i], msg.clone());
+            self.send_encoded(ids[i], msg.clone());
         }
     }
 
@@ -637,11 +807,34 @@ struct PeerCtx {
     getaddr_answered: bool,
     /// The peer's `Version` has been processed (it must come first, once).
     got_version: bool,
+    /// This peer's outbound queue.
+    queue: Arc<SendQueue>,
 }
 
 impl PeerCtx {
+    /// Everything this (the peer's reader) thread sends answers the peer's
+    /// own traffic, so it waits for room in the peer's queue: a peer that
+    /// asks for more than it reads stalls only its own link (and is
+    /// dropped if it stays stalled), never the node. Never called with the
+    /// state lock held.
     fn send(&self, m: Message) {
-        self.shared.send(self.info.id, m);
+        let _ = self.reply(encode(&m));
+    }
+
+    /// [`send`](Self::send) an encoded message; `Err` once the peer is
+    /// gone.
+    fn reply(&self, m: Encoded) -> Result<(), ()> {
+        let timeout = self.shared.config.send_stall_timeout;
+        match self.queue.push_wait(m, timeout) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if e == QueueError::Full {
+                    log!(self.shared, "peer {} stalled; disconnecting", self.info.id);
+                    self.shared.disconnect(self.info.id);
+                }
+                Err(())
+            }
+        }
     }
 
     /// Request the next batch of queued blocks, or the next round of
@@ -758,10 +951,18 @@ impl PeerCtx {
             Message::Headers(hs) => return self.on_headers(hs),
             Message::GetBlocks(hashes) => {
                 let mut missing = vec![];
+                let mut seen = HashSet::new();
                 for h in hashes {
+                    if !seen.insert(h) {
+                        continue;
+                    }
                     let b = sh.lock().chain.block(&h);
                     match b {
-                        Some(b) => self.send(Message::Block(b)),
+                        Some(b) => {
+                            if self.reply(encode(&Message::Block(b))).is_err() {
+                                return Verdict::Ok;
+                            }
+                        }
                         None => missing.push(h),
                     }
                 }
@@ -790,11 +991,21 @@ impl PeerCtx {
                 }
             }
             Message::GetTxs(ids) => {
+                // Each transaction is sent at most once per request, from
+                // the pool's shared encoding, and waits for queue room.
                 let mut missing = vec![];
+                let mut seen = HashSet::new();
                 for id in ids {
-                    let tx = sh.lock().mempool.get(&id).cloned();
+                    if !seen.insert(id) {
+                        continue;
+                    }
+                    let tx = sh.encoded_tx(&id);
                     match tx {
-                        Some(tx) => self.send(Message::Tx(tx)),
+                        Some(m) => {
+                            if self.reply(m).is_err() {
+                                return Verdict::Ok;
+                            }
+                        }
                         None => missing.push(id),
                     }
                 }
@@ -1177,10 +1388,12 @@ fn writer_loop(
     id: u64,
     mut stream: TcpStream,
     mut cs: CipherState,
-    rx: Receiver<Message>,
+    queue: Arc<SendQueue>,
 ) {
-    while let Ok(msg) = rx.recv() {
-        if cs.write_record(&mut stream, &msg.encode()).is_err() {
+    while let Some(msg) = queue.pop() {
+        let ok = cs.write_record(&mut stream, &msg).is_ok();
+        queue.written(msg.len());
+        if !ok {
             break;
         }
     }
@@ -1212,10 +1425,12 @@ fn run_peer(
         listen_addr: None,
         block_relay_only,
     };
-    let (tx, rx) = sync_channel(SEND_QUEUE);
+    let queue = SendQueue::new(shared.config.send_budget);
     // Our Version is queued before the peer is visible to any broadcast, so
     // it is always the first message on the link.
-    let _ = tx.try_send(shared.version_message(block_relay_only && !inbound));
+    let _ = queue.push(encode(
+        &shared.version_message(block_relay_only && !inbound),
+    ));
     {
         let mut peers = shared.peers.lock().unwrap();
         if shared.shutdown.load(Ordering::Relaxed) {
@@ -1260,7 +1475,7 @@ fn run_peer(
             id,
             PeerHandle {
                 info: info.clone(),
-                tx,
+                queue: queue.clone(),
                 stream: stream.try_clone()?,
                 connected_at: Instant::now(),
                 last_block: None,
@@ -1281,7 +1496,9 @@ fn run_peer(
     let Established { send, mut recv, .. } = est;
     let wstream = stream.try_clone()?;
     let sh = shared.clone();
-    thread::spawn(move || writer_loop(sh, id, wstream, send, rx));
+    let wqueue = queue.clone();
+    thread::spawn(move || writer_loop(sh, id, wstream, send, wqueue));
+    let rqueue = queue;
 
     let sh = shared.clone();
     let info2 = info.clone();
@@ -1296,6 +1513,7 @@ fn run_peer(
             addr_refill: Instant::now(),
             getaddr_answered: false,
             got_version: false,
+            queue: rqueue,
         };
         let mut first = version;
         loop {
@@ -1793,6 +2011,7 @@ impl Node {
             pins,
             admission: handshake::Admission::new(),
             local_addr,
+            tx_encodings: Mutex::new(HashMap::new()),
         });
         let mut threads = vec![];
         if let Some(listener) = listener {
@@ -1886,6 +2105,12 @@ impl Node {
             .collect();
         v.sort_by_key(|p| p.id);
         v
+    }
+
+    /// Bytes queued (or being written) for peer `id`, and messages waiting.
+    pub fn send_queue(&self, id: u64) -> Option<(usize, usize)> {
+        let peers = self.shared.peers.lock().unwrap();
+        peers.get(&id).map(|p| (p.queue.bytes(), p.queue.len()))
     }
 
     pub fn disconnect(&self, id: u64) {

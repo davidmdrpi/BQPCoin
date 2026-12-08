@@ -3,7 +3,7 @@
 use crate::crypto::{Address, PublicKey, decode_pubkey, encode_pubkey};
 use crate::encoding::{DecodeError, Reader, Writer};
 use crate::hash::{Hash512, tagged_hash};
-use crate::snapshot::SnapshotEntry;
+use crate::snapshot::{ClaimVariant, SnapshotEntry};
 
 /// Smallest unit: 1 BQP = 10^8 base units.
 pub type Amount = u64;
@@ -42,15 +42,19 @@ pub const TX_VERSION: u32 = 1;
 /// Claim transactions: no inputs, one [`Claim`].
 pub const CLAIM_TX_VERSION: u32 = 2;
 
-/// A claim of a BTC snapshot output (ARCHITECTURE.md §6). The entry is part
-/// of the txid, and the inclusion proof and the STARK proof are witness
-/// data, like signatures. The proof's context is
-/// [`Transaction::claim_context`], which commits to the txid: the entry,
-/// every output and the lock time. So a relay or miner can't redirect the
-/// outputs or change the fee without invalidating the proof.
+/// A claim of a BTC snapshot output (ARCHITECTURE.md §6). The entry and the
+/// variant are part of the txid, and the inclusion proof and the STARK proof
+/// are witness data, like signatures. The proof's context is
+/// [`Transaction::claim_context`], which commits to the snapshot and the
+/// txid: the entry, the variant, every output and the lock time. So a relay
+/// or miner can't redirect the outputs or change the fee without
+/// invalidating the proof.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Claim {
     pub entry: SnapshotEntry,
+    /// What the proof shows the entry's hash commits to (it must fit the
+    /// entry's kind).
+    pub variant: ClaimVariant,
     /// The entry's inclusion proof in the snapshot tree:
     /// (sibling is on the left, sibling).
     pub path: Vec<(bool, Hash512)>,
@@ -87,11 +91,17 @@ impl Transaction {
         }
     }
 
-    /// The context a claim's proof is bound to: the chain and the txid.
-    pub fn claim_context(&self, chain_id: &Hash512) -> Hash512 {
+    /// The context a claim's proof is bound to: the chain, the snapshot
+    /// (its root), and the txid. A proof made under one snapshot is useless
+    /// under another, even for an entry both contain.
+    pub fn claim_context(&self, chain_id: &Hash512, snapshot_root: &Hash512) -> Hash512 {
         tagged_hash(
             "BQPCOIN/claim-context/v1",
-            &[chain_id.as_bytes(), self.txid().as_bytes()],
+            &[
+                chain_id.as_bytes(),
+                snapshot_root.as_bytes(),
+                self.txid().as_bytes(),
+            ],
         )
     }
 
@@ -99,6 +109,7 @@ impl Transaction {
         w.u32(self.version);
         if let Some(c) = &self.claim {
             c.entry.encode(w);
+            w.u8(c.variant.to_u8());
         }
         w.varint(self.inputs.len() as u64);
         for i in &self.inputs {
@@ -168,7 +179,10 @@ impl Transaction {
     pub fn decode(r: &mut Reader) -> Result<Self, DecodeError> {
         let version = r.u32()?;
         let entry = if version == CLAIM_TX_VERSION {
-            Some(SnapshotEntry::decode(r)?)
+            let entry = SnapshotEntry::decode(r)?;
+            let variant =
+                ClaimVariant::from_u8(r.u8()?).ok_or(DecodeError::Invalid("claim variant"))?;
+            Some((entry, variant))
         } else {
             None
         };
@@ -201,7 +215,7 @@ impl Transaction {
         }
         let claim = match entry {
             None => None,
-            Some(entry) => {
+            Some((entry, variant)) => {
                 let n = r.count(1 + 64)?;
                 let mut path = Vec::with_capacity(n);
                 for _ in 0..n {
@@ -214,6 +228,7 @@ impl Transaction {
                 }
                 Some(Claim {
                     entry,
+                    variant,
                     path,
                     proof: r.bytes()?,
                 })

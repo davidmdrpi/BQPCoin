@@ -160,8 +160,11 @@ pub(crate) struct SigJob<'a> {
 /// A claim proof to verify.
 pub(crate) struct ClaimJob<'a> {
     entry: crate::snapshot::SnapshotEntry,
+    variant: crate::snapshot::ClaimVariant,
     context: Hash512,
-    proof: &'a [u8],
+    /// The proof's bytes (for the cache key) and the decoded proof.
+    bytes: &'a [u8],
+    proof: crate::stark::StarkProof,
     tx: Hash512,
 }
 
@@ -760,7 +763,7 @@ impl Chain {
                 }
             }
             if let Some(c) = &tx.claim
-                && !claims.insert(c.entry.leaf())
+                && !claims.insert(c.entry.nullifier())
             {
                 return Err(ChainError::DuplicateClaim);
             }
@@ -1014,7 +1017,7 @@ impl Chain {
                 undo.ops.push(UndoOp::Spent(i.prev, spent));
             }
             if let Some(c) = &tx.claim {
-                let nullifier = c.entry.leaf();
+                let nullifier = c.entry.nullifier();
                 self.claim_insert(nullifier);
                 undo.ops.push(UndoOp::Claimed(nullifier));
             }
@@ -1077,7 +1080,7 @@ impl Chain {
 pub fn check_tx_sanity(tx: &Transaction) -> Result<(), ChainError> {
     match (tx.version, &tx.claim) {
         (TX_VERSION, None) => {}
-        (CLAIM_TX_VERSION, Some(_)) if tx.inputs.is_empty() => {}
+        (CLAIM_TX_VERSION, Some(c)) if tx.inputs.is_empty() && c.variant.fits(c.entry.kind) => {}
         (TX_VERSION | CLAIM_TX_VERSION, _) => return Err(ChainError::MalformedClaim),
         _ => return Err(ChainError::UnknownVersion),
     }
@@ -1121,17 +1124,23 @@ pub(crate) fn check_tx_inputs<'a>(
         if !crate::snapshot::verify_snapshot_proof(&c.entry, &c.path, &root) {
             return Err(ChainError::BadSnapshotProof);
         }
-        if claimed(&c.entry.leaf()) {
+        if claimed(&c.entry.nullifier()) {
             return Err(ChainError::AlreadyClaimed);
         }
         if c.entry.value > MAX_MONEY {
             return Err(ChainError::ValueOutOfRange);
         }
+        // Decode now, so a malformed envelope fails before any verification
+        // work is queued.
+        let proof = crate::stark::StarkProof::from_bytes(&c.proof)
+            .map_err(|_| ChainError::BadClaimProof { tx: tx.txid() })?;
         total_in = c.entry.value;
         claim_job = Some(ClaimJob {
             entry: c.entry,
-            context: tx.claim_context(chain_id),
-            proof: &c.proof,
+            variant: c.variant,
+            context: tx.claim_context(chain_id, &root),
+            bytes: &c.proof,
+            proof,
             tx: tx.txid(),
         });
     }
@@ -1169,13 +1178,14 @@ pub(crate) fn check_tx_inputs<'a>(
     })
 }
 
-/// Verify claim proofs in parallel (each takes tens of milliseconds).
-/// Verified ones are cached by context and proof.
+/// Verify claim proofs (each takes tens of milliseconds) on a bounded set
+/// of workers, one per available core, like signatures. Verified ones are
+/// cached by context and proof.
 fn verify_claims(jobs: Vec<ClaimJob>, cache: &mut HashSet<Hash512>) -> Result<(), ChainError> {
     let keyed: Vec<(Hash512, ClaimJob)> = jobs
         .into_iter()
         .map(|j| {
-            let k = tagged_hash("BQPCOIN/claimcache/v1", &[j.context.as_bytes(), j.proof]);
+            let k = tagged_hash("BQPCOIN/claimcache/v1", &[j.context.as_bytes(), j.bytes]);
             (k, j)
         })
         .filter(|(k, _)| !cache.contains(k))
@@ -1183,18 +1193,25 @@ fn verify_claims(jobs: Vec<ClaimJob>, cache: &mut HashSet<Hash512>) -> Result<()
     if keyed.is_empty() {
         return Ok(());
     }
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let chunk = keyed.len().div_ceil(threads);
     let failure = std::thread::scope(|s| {
         let handles: Vec<_> = keyed
-            .iter()
-            .map(|(_, j)| {
+            .chunks(chunk)
+            .map(|c| {
                 s.spawn(move || {
-                    (!crate::claims::verify_claim_proof(
-                        j.entry.kind,
-                        &j.entry.hash,
-                        &j.context,
-                        j.proof,
-                    ))
-                    .then_some(ChainError::BadClaimProof { tx: j.tx })
+                    c.iter()
+                        .find(|(_, j)| {
+                            !crate::claims::verify_claim_proof(
+                                j.variant,
+                                &j.entry.hash,
+                                &j.context,
+                                &j.proof,
+                            )
+                        })
+                        .map(|(_, j)| ChainError::BadClaimProof { tx: j.tx })
                 })
             })
             .collect();

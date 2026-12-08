@@ -24,6 +24,9 @@ struct PoolEntry {
     tx: Transaction,
     fee: Amount,
     size: usize,
+    /// When the entry was added: distinguishes it from an earlier entry
+    /// with the same txid (whose witness may have differed).
+    seq: u64,
 }
 
 #[derive(Default)]
@@ -32,6 +35,7 @@ pub struct Mempool {
     spent: HashMap<OutPoint, Hash512>,
     /// Nullifiers of the snapshot entries pooled transactions claim.
     claims: HashMap<Hash512, Hash512>,
+    next_seq: u64,
 }
 
 impl Mempool {
@@ -55,6 +59,13 @@ impl Mempool {
         self.txs.get(txid).map(|e| &e.tx)
     }
 
+    /// A pooled transaction with its entry's sequence number, which is
+    /// unique to this entry: a cache keyed by `(txid, seq)` never serves a
+    /// transaction that has since left the pool.
+    pub fn get_entry(&self, txid: &Hash512) -> Option<(&Transaction, u64)> {
+        self.txs.get(txid).map(|e| (&e.tx, e.seq))
+    }
+
     pub fn add(&mut self, tx: Transaction, chain: &mut Chain) -> Result<Hash512, MempoolError> {
         let txid = tx.txid();
         if self.txs.contains_key(&txid) {
@@ -63,7 +74,7 @@ impl Mempool {
         if let Some(i) = tx.inputs.iter().find(|i| self.spent.contains_key(&i.prev)) {
             return Err(MempoolError::Conflict(i.prev));
         }
-        let nullifier = tx.claim.as_ref().map(|c| c.entry.leaf());
+        let nullifier = tx.claim.as_ref().map(|c| c.entry.nullifier());
         if nullifier.is_some_and(|n| self.claims.contains_key(&n)) {
             return Err(MempoolError::ConflictingClaim);
         }
@@ -77,7 +88,9 @@ impl Mempool {
             self.claims.insert(n, txid);
         }
         let size = tx.serialized_size();
-        self.txs.insert(txid, PoolEntry { tx, fee, size });
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.txs.insert(txid, PoolEntry { tx, fee, size, seq });
         Ok(txid)
     }
 
@@ -110,7 +123,7 @@ impl Mempool {
                     || e.tx
                         .claim
                         .as_ref()
-                        .is_some_and(|c| chain.is_claimed(&c.entry.leaf()))
+                        .is_some_and(|c| chain.is_claimed(&c.entry.nullifier()))
             })
             .map(|(h, _)| *h)
             .collect();
@@ -120,7 +133,7 @@ impl Mempool {
                     self.spent.remove(&i.prev);
                 }
                 if let Some(c) = &e.tx.claim {
-                    self.claims.remove(&c.entry.leaf());
+                    self.claims.remove(&c.entry.nullifier());
                 }
             }
         }

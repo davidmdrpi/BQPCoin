@@ -185,6 +185,21 @@ impl Params {
         tagged_hash("BQPCOIN/chain-id/v1", &[self.network.as_bytes()])
     }
 
+    /// What peers must share to talk: the chain and every consensus rule
+    /// (the consensus digest, which includes the snapshot root). The P2P
+    /// handshake checks it, so nodes with incompatible rules (e.g. the same
+    /// network name but another snapshot) never connect. They would
+    /// otherwise relay claims the other side rejects, and ban each other.
+    pub fn network_id(&self) -> Hash512 {
+        tagged_hash(
+            "BQPCOIN/network-id/v1",
+            &[
+                self.chain_id().as_bytes(),
+                self.consensus_digest().as_bytes(),
+            ],
+        )
+    }
+
     /// Versioned commitment to every consensus rule in these parameters.
     /// A database records it at creation and refuses to open under rules
     /// that differ in any way, even if the network name and genesis match.

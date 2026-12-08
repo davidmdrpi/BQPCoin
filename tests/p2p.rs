@@ -166,7 +166,7 @@ fn peer_sending_bad_pow_is_banned() {
     let me = identity("mallory");
     let cfg = HandshakeConfig {
         identity: &me,
-        chain_id: params.chain_id(),
+        chain_id: params.network_id(),
         identity_scheme: params.p2p_identity_scheme,
         puzzle_bits: params.p2p_puzzle_bits,
         admission: None,
@@ -449,13 +449,23 @@ fn raw_client_mode(
     tag: &str,
     version: Option<bool>,
 ) -> (TcpStream, bqpcoin::net::handshake::Established) {
-    let params = Params::regtest();
+    raw_client_with(n, tag, version, &Params::regtest())
+}
+
+/// [`raw_client_mode`] under the given consensus parameters (the handshake
+/// checks they match the node's).
+fn raw_client_with(
+    n: &Node,
+    tag: &str,
+    version: Option<bool>,
+    params: &Params,
+) -> (TcpStream, bqpcoin::net::handshake::Established) {
     let mut s = TcpStream::connect(n.local_addr().unwrap()).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
     let me = identity(tag);
     let cfg = HandshakeConfig {
         identity: &me,
-        chain_id: params.chain_id(),
+        chain_id: params.network_id(),
         identity_scheme: params.p2p_identity_scheme,
         puzzle_bits: params.p2p_puzzle_bits,
         admission: None,
@@ -624,7 +634,7 @@ fn mixed_protocol_versions_part_without_ban() {
     let old = identity("old-node");
     let cfg = HandshakeConfig {
         identity: &old,
-        chain_id: params.chain_id(),
+        chain_id: params.network_id(),
         identity_scheme: params.p2p_identity_scheme,
         puzzle_bits: params.p2p_puzzle_bits,
         admission: None,
@@ -1339,7 +1349,7 @@ fn outbound_gossip_with_responder(
     let params = Params::regtest();
     let cfg = HandshakeConfig {
         identity: &raw_id,
-        chain_id: params.chain_id(),
+        chain_id: params.network_id(),
         identity_scheme: params.p2p_identity_scheme,
         puzzle_bits: params.p2p_puzzle_bits,
         admission: None,
@@ -1570,17 +1580,25 @@ fn recent_block_relayer_survives_eviction() {
 /// verification. The peer is dropped and its IP refused.
 #[test]
 fn relaying_an_invalid_claim_gets_the_peer_banned() {
-    use bqpcoin::snapshot::{OutputKind, SnapshotEntry, snapshot_proof, snapshot_root};
+    use bqpcoin::snapshot::{
+        BtcOutPoint, ClaimVariant, OutputKind, SnapshotEntry, snapshot_proof, snapshot_root,
+    };
     use bqpcoin::tx::{CLAIM_TX_VERSION, Claim};
     let entry = SnapshotEntry {
-        index: 0,
+        outpoint: BtcOutPoint {
+            txid: [3; 32],
+            vout: 0,
+        },
         kind: OutputKind::P2wpkh,
         hash: [7; 20],
         value: COIN,
     };
-    let root = snapshot_root(&[entry]);
-    let a = node_with("a-claim", |c| c.params.snapshot_root = Some(root));
-    let (mut s, mut est) = raw_client(&a, "claim-spammer");
+    let mut params = Params::regtest();
+    params.snapshot_root = Some(snapshot_root(&[entry]));
+    let node_params = params.clone();
+    let a = node_with("a-claim", move |c| c.params = node_params);
+    // The client shares the node's rules, so only the ban can refuse it.
+    let (mut s, mut est) = raw_client_with(&a, "claim-spammer", Some(false), &params);
     let tx = Transaction {
         version: CLAIM_TX_VERSION,
         inputs: vec![],
@@ -1591,6 +1609,7 @@ fn relaying_an_invalid_claim_gets_the_peer_banned() {
         lock_time: 0,
         claim: Some(Claim {
             entry,
+            variant: ClaimVariant::CompressedKey,
             path: snapshot_proof(&[entry], 0),
             proof: vec![1, 2, 3],
         }),
@@ -1607,11 +1626,10 @@ fn relaying_an_invalid_claim_gets_the_peer_banned() {
     }
     assert!(closed, "the peer was not dropped");
     assert!(eventually(|| a.peers().is_empty()));
-    let params = Params::regtest();
     let me = identity("claim-spammer-2");
     let cfg = HandshakeConfig {
         identity: &me,
-        chain_id: params.chain_id(),
+        chain_id: params.network_id(),
         identity_scheme: params.p2p_identity_scheme,
         puzzle_bits: params.p2p_puzzle_bits,
         admission: None,
@@ -1622,4 +1640,150 @@ fn relaying_an_invalid_claim_gets_the_peer_banned() {
         handshake::initiate(&mut s2, &cfg, None).is_err(),
         "the IP is banned"
     );
+}
+
+/// Nodes with the same network name but different snapshots (so different
+/// consensus rules) can't connect: the handshake commits to the network ID,
+/// which includes the consensus digest. They would otherwise relay claims
+/// the other side rejects, and ban each other for it.
+#[test]
+fn nodes_on_different_snapshots_dont_connect() {
+    let a = node_with("a-snap", |c| {
+        c.params.snapshot_root = Some(Hash512([1; 64]))
+    });
+    let b = node_with("b-snap", |c| {
+        c.params.snapshot_root = Some(Hash512([2; 64]))
+    });
+    assert!(
+        a.connect(b.local_addr().unwrap(), Some(b.node_id()))
+            .is_err()
+    );
+    let c = node_with("c-snap", |c| {
+        c.params.snapshot_root = Some(Hash512([1; 64]))
+    });
+    a.connect(c.local_addr().unwrap(), Some(c.node_id()))
+        .unwrap();
+    assert!(eventually(|| has_peer(&a, c.node_id())));
+}
+
+// ---------------------------------------------------------------------------
+// Relay is bounded by bytes (PR #10 review)
+// ---------------------------------------------------------------------------
+
+/// Put a transaction in `n`'s pool; returns its id.
+fn pool_a_tx(n: &Node) -> Hash512 {
+    let alice = Wallet::from_seed([1; 64], SigScheme::SlhDsaShake128f);
+    mine(n, 3, alice.primary_address());
+    let tx = n
+        .with_state(|s| alice.pay(&s.chain, reward(), COIN, 1_000))
+        .unwrap();
+    n.submit_tx(tx).unwrap()
+}
+
+/// Send `msgs` and then `Ping(nonce)`; return what arrives before the pong.
+fn exchange(
+    s: &mut TcpStream,
+    est: &mut bqpcoin::net::handshake::Established,
+    msgs: &[Message],
+    nonce: u64,
+) -> Vec<Message> {
+    for m in msgs.iter().chain([&Message::Ping(nonce)]) {
+        est.send.write_record(s, &m.encode()).unwrap();
+    }
+    let mut got = vec![];
+    loop {
+        match Message::decode(&est.recv.read_record(s).unwrap()).unwrap() {
+            Message::Pong(n) if n == nonce => return got,
+            m => got.push(m),
+        }
+    }
+}
+
+/// A `GetTxs` naming one transaction many times gets it once.
+#[test]
+fn repeated_tx_requests_are_answered_once() {
+    use bqpcoin::net::message::MAX_INV;
+    let a = node("a-dedupe");
+    let txid = pool_a_tx(&a);
+    let (mut s, mut est) = raw_client(&a, "repeater");
+    let missing = Hash512([9; 64]);
+    let mut ids = vec![txid; MAX_INV - 2];
+    ids.extend([missing, missing]);
+    let got = exchange(&mut s, &mut est, &[Message::GetTxs(ids)], 1);
+    let txs: Vec<Hash512> = got
+        .iter()
+        .filter_map(|m| match m {
+            Message::Tx(t) => Some(t.txid()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(txs, [txid]);
+    assert!(got.contains(&Message::NotFound(vec![missing])), "{got:?}");
+}
+
+/// A peer that keeps asking for a transaction and never reads holds at
+/// most its byte budget in our memory, and is dropped once stalled.
+#[test]
+fn a_stalled_reader_holds_at_most_its_send_budget() {
+    const BUDGET: usize = 256 * 1024;
+    let a = node_with("a-stall", |c| {
+        c.send_budget = BUDGET;
+        c.send_stall_timeout = Duration::from_secs(2);
+    });
+    let txid = pool_a_tx(&a);
+    let tx_len = a.with_state(|s| {
+        Message::Tx(s.mempool.get(&txid).unwrap().clone())
+            .encode()
+            .len()
+    });
+    let (mut s, mut est) = raw_client(&a, "staller");
+    assert!(eventually(|| a.peers().len() == 1));
+    let id = a.peers()[0].id;
+    s.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+    // Never read; ask for ~70 MB of replies, one request at a time (each
+    // request is deduplicated on its own, so they all count).
+    let req = Message::GetTxs(vec![txid]).encode();
+    let mut peak = 0;
+    for _ in 0..4000 {
+        if est.send.write_record(&mut s, &req).is_err() {
+            break;
+        }
+        if let Some((bytes, _)) = a.send_queue(id) {
+            peak = peak.max(bytes);
+        }
+    }
+    assert!(
+        eventually(|| match a.send_queue(id) {
+            Some((bytes, _)) => {
+                peak = peak.max(bytes);
+                false
+            }
+            None => true,
+        }),
+        "the stalled peer was dropped"
+    );
+    assert!(peak <= BUDGET, "{peak} queued bytes");
+    assert!(peak + tx_len > BUDGET, "the queue filled up ({peak})");
+    // Dropped, not banned.
+    let (mut s, mut est) = raw_client(&a, "staller");
+    exchange(&mut s, &mut est, &[], 2);
+}
+
+/// Backpressure, not a disconnect, for a peer that reads its answers: with
+/// a one-byte budget every message goes alone, and all of them arrive.
+#[test]
+fn a_reading_peer_is_served_beyond_its_send_budget() {
+    let a = node_with("a-tiny-budget", |c| c.send_budget = 1);
+    let hashes: Vec<Hash512> = (0..16).map(|_| a.mine_block(reward()).unwrap()).collect();
+    let (mut s, mut est) = raw_client(&a, "reader");
+    let got = exchange(&mut s, &mut est, &[Message::GetBlocks(hashes.clone())], 3);
+    let blocks: Vec<Hash512> = got
+        .iter()
+        .filter_map(|m| match m {
+            Message::Block(b) => Some(b.hash()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(blocks, hashes);
+    assert_eq!(a.peers().len(), 1);
 }

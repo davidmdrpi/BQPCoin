@@ -9,38 +9,38 @@
 //! the proof.
 
 use crate::hash::Hash512;
-use crate::snapshot::{OutputKind, SnapshotEntry};
+use crate::snapshot::{ClaimVariant, SnapshotEntry};
 use crate::stark::{StarkError, StarkProof, claim, p2pkh_uncompressed, p2sh_p2wpkh};
 use crate::tx::{CLAIM_TX_VERSION, Claim, Transaction, TxOut};
 
-/// Whether `proof` proves knowledge of a private key for an output of
-/// `kind` committing to `hash`, made for `context`. A proof that doesn't
-/// decode canonically is rejected.
+/// Whether `proof` proves knowledge of a private key for an output hash
+/// committing to `hash` in the way `variant` says, made for `context`. A
+/// proof that doesn't decode canonically is rejected.
 pub fn verify_claim_proof(
-    kind: OutputKind,
+    variant: ClaimVariant,
     hash: &[u8; 20],
     context: &Hash512,
-    proof: &[u8],
+    proof: &StarkProof,
 ) -> bool {
-    let Ok(proof) = StarkProof::from_bytes(proof) else {
-        return false;
-    };
     let ctx = context.as_bytes();
-    match kind {
-        // Both commit to HASH160 of the compressed key.
-        OutputKind::P2pkhCompressed | OutputKind::P2wpkh => claim::verify(hash, ctx, &proof),
-        OutputKind::P2shP2wpkh => p2sh_p2wpkh::verify(hash, ctx, &proof),
-        OutputKind::P2pkhUncompressed => p2pkh_uncompressed::verify(hash, ctx, &proof),
+    match variant {
+        ClaimVariant::CompressedKey => claim::verify(hash, ctx, proof),
+        ClaimVariant::NestedP2wpkh => p2sh_p2wpkh::verify(hash, ctx, proof),
+        ClaimVariant::UncompressedKey => p2pkh_uncompressed::verify(hash, ctx, proof),
     }
     .is_ok()
 }
 
-/// Build a claim transaction for `entry` (with its inclusion `path`),
-/// paying `outputs`, proving knowledge of the private key `k`. The fee is
-/// `entry.value` minus the outputs. **Not constant-time** in `k`.
+/// Build a claim transaction for `entry` (with its inclusion `path` in the
+/// snapshot with root `snapshot_root`), proving `variant` for the private
+/// key `k` and paying `outputs`. The fee is `entry.value` minus the
+/// outputs. **Not constant-time** in `k`.
+#[allow(clippy::too_many_arguments)]
 pub fn build_claim_tx(
     chain_id: &Hash512,
+    snapshot_root: &Hash512,
     entry: SnapshotEntry,
+    variant: ClaimVariant,
     path: Vec<(bool, Hash512)>,
     k: &[u8; 32],
     outputs: Vec<TxOut>,
@@ -53,17 +53,18 @@ pub fn build_claim_tx(
         lock_time,
         claim: Some(Claim {
             entry,
+            variant,
             path,
             proof: vec![],
         }),
     };
     // The txid excludes the proof, so the context is fixed before proving.
-    let context = tx.claim_context(chain_id);
+    let context = tx.claim_context(chain_id, snapshot_root);
     let ctx = context.as_bytes();
-    let proof = match entry.kind {
-        OutputKind::P2pkhCompressed | OutputKind::P2wpkh => claim::prove(k, ctx),
-        OutputKind::P2shP2wpkh => p2sh_p2wpkh::prove(k, ctx),
-        OutputKind::P2pkhUncompressed => p2pkh_uncompressed::prove(k, ctx),
+    let proof = match variant {
+        ClaimVariant::CompressedKey => claim::prove(k, ctx),
+        ClaimVariant::NestedP2wpkh => p2sh_p2wpkh::prove(k, ctx),
+        ClaimVariant::UncompressedKey => p2pkh_uncompressed::prove(k, ctx),
     }?;
     tx.claim.as_mut().expect("set above").proof = proof.to_bytes();
     Ok(tx)
