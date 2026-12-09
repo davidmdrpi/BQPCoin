@@ -20,6 +20,7 @@ pub mod mempool;
 pub mod miner;
 pub mod net;
 pub mod params;
+pub mod policy;
 pub mod pow;
 pub mod sigagg;
 pub mod signing_state;

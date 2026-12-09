@@ -141,9 +141,32 @@ pub struct PublicKey {
     pub bytes: Vec<u8>,
 }
 
+/// A key that can authorize a signature on its own: a stand-alone SLH-DSA
+/// key, or either half of a hybrid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Signer<'a> {
+    Lms(&'a [u8]),
+    SlhDsa(SigScheme, &'a [u8]),
+}
+
 impl PublicKey {
     pub fn address(&self) -> Address {
         Address::from_public_key(self)
+    }
+
+    /// The keys that can each sign for this one: itself, or for the hybrid
+    /// its LMS key and its SLH-DSA-SHAKE-192s fallback (the same key as a
+    /// stand-alone 192s key with those bytes).
+    pub fn signing_keys(&self) -> Vec<Signer<'_>> {
+        if self.scheme.is_stateful() && self.bytes.len() == self.scheme.public_key_len() {
+            let (lms, fallback) = self.bytes.split_at(HYBRID_LMS_PK);
+            vec![
+                Signer::Lms(lms),
+                Signer::SlhDsa(SigScheme::SlhDsaShake192s, fallback),
+            ]
+        } else {
+            vec![Signer::SlhDsa(self.scheme, &self.bytes)]
+        }
     }
 
     /// Verify a transaction signature (FIPS 205 with [`TX_SIG_CONTEXT`]).

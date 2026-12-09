@@ -147,8 +147,8 @@ fn rejects_forged_and_mismatched_witnesses() {
 
     let spent = chain.utxo(&honest.inputs[0].prev).unwrap().output.clone();
     let mk = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"mallory");
-    stolen.inputs[0].witness.public_key = mk.public_key().clone();
-    stolen.inputs[0].witness.signature =
+    *stolen.inputs[0].witness.public_key_mut().unwrap() = mk.public_key().clone();
+    *stolen.inputs[0].witness.signature_mut().unwrap() =
         mk.sign(stolen.sighash(chain.chain_id(), 0, &spent).as_bytes());
     assert_eq!(
         chain.check_transaction(&stolen),
@@ -157,7 +157,7 @@ fn rejects_forged_and_mismatched_witnesses() {
 
     // Tampered signature bytes.
     let mut tampered = honest.clone();
-    tampered.inputs[0].witness.signature[500] ^= 0x80;
+    tampered.inputs[0].witness.signature_mut().unwrap()[500] ^= 0x80;
     assert!(matches!(
         chain.check_transaction(&tampered),
         Err(ChainError::BadSignature { .. })
@@ -173,8 +173,8 @@ fn signatures_do_not_replay_across_networks() {
         .pay(&chain, bob.primary_address(), 10 * COIN, 0)
         .unwrap();
     let spent = chain.utxo(&tx.inputs[0].prev).unwrap().output.clone();
-    let pk = &tx.inputs[0].witness.public_key;
-    let sig = &tx.inputs[0].witness.signature;
+    let pk = &tx.inputs[0].witness.key().unwrap().0;
+    let sig = &tx.inputs[0].witness.key().unwrap().1;
     let here = tx.sighash(chain.chain_id(), 0, &spent);
     let other = tx.sighash(&Params::mainnet().chain_id(), 0, &spent);
     assert!(pk.verify(here.as_bytes(), sig));
@@ -227,7 +227,7 @@ fn coinbase_rules() {
                 txid: tip_cb,
                 index: 0,
             },
-            witness: Witness {
+            witness: Witness::Key {
                 public_key: kp.public_key().clone(),
                 signature: vec![],
             },
@@ -239,7 +239,8 @@ fn coinbase_rules() {
         lock_time: 0,
     };
     let spent = chain.utxo(&tx.inputs[0].prev).unwrap().output.clone();
-    tx.inputs[0].witness.signature = kp.sign(tx.sighash(chain.chain_id(), 0, &spent).as_bytes());
+    *tx.inputs[0].witness.signature_mut().unwrap() =
+        kp.sign(tx.sighash(chain.chain_id(), 0, &spent).as_bytes());
     assert!(matches!(
         chain.check_transaction(&tx),
         Err(ChainError::ImmatureCoinbaseSpend(_))
@@ -448,7 +449,7 @@ fn chained_pair(chain: &Chain, alice: &Wallet) -> (Transaction, Transaction) {
                 txid: tx1.txid(),
                 index: 0,
             },
-            witness: Witness {
+            witness: Witness::Key {
                 public_key: bob_key.public_key().clone(),
                 signature: vec![],
             },
@@ -459,7 +460,7 @@ fn chained_pair(chain: &Chain, alice: &Wallet) -> (Transaction, Transaction) {
         }],
         lock_time: 0,
     };
-    tx2.inputs[0].witness.signature =
+    *tx2.inputs[0].witness.signature_mut().unwrap() =
         bob_key.sign(tx2.sighash(chain.chain_id(), 0, &spent).as_bytes());
     (tx1, tx2)
 }

@@ -21,7 +21,9 @@ use crate::store::{
     Batch, ClosedStore, DiskStore, FORMAT_VERSION, IndexEntry, META_CHAIN_ID, META_CONSENSUS,
     META_FORMAT, MemStore, Status, Store, StoreError, Undo, UndoOp,
 };
-use crate::tx::{Amount, CLAIM_TX_VERSION, MAX_MONEY, OutPoint, TX_VERSION, Transaction, TxOut};
+use crate::tx::{
+    Amount, CLAIM_TX_VERSION, MAX_MONEY, OutPoint, TX_VERSION, Transaction, TxOut, Witness,
+};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
@@ -78,6 +80,12 @@ pub enum ChainError {
     AlreadyClaimed,
     /// A stateful key's one-time leaf already signed on chain.
     LeafReused,
+    /// A policy witness is malformed, or its clause is.
+    MalformedPolicy,
+    /// A policy clause's timelock isn't reached by the spending block.
+    TimelockNotReached,
+    /// A policy clause's hashlock preimage is wrong.
+    BadPreimage,
     /// One one-time leaf signs twice in a transaction or a block.
     DuplicateLeaf,
     /// Two transactions in one block claim the same entry.
@@ -509,6 +517,27 @@ impl Chain {
     /// outpoint) was claimed on the active chain.
     pub fn is_claimed(&self, nullifier: &Hash512) -> bool {
         self.nullifiers.contains(nullifier)
+    }
+
+    /// Whether `tx`'s inputs would still be valid in the next block, as far
+    /// as the chain's state decides: its inputs unspent and mature, its
+    /// nullifiers unrecorded, and its policies' timelocks still reached,
+    /// which a reorg to a lower height or earlier time can undo. Signatures
+    /// and claim proofs don't depend on the chain, so this neither verifies
+    /// nor prepares them: it is cheap enough to run on every pooled
+    /// transaction at each new tip.
+    pub fn inputs_valid_for_next_block(&self, tx: &Transaction) -> bool {
+        check_tx_inputs(
+            Checks::StateOnly,
+            tx,
+            self.height() + 1,
+            self.median_time_past(&self.tip()),
+            &self.params,
+            &self.chain_id,
+            |op| self.utxos.get(op).cloned(),
+            |n| self.nullifiers.contains(n),
+        )
+        .is_ok()
     }
 
     /// Whether a one-time nullifier (a claimed entry or a used leaf) is
@@ -1038,10 +1067,20 @@ impl Chain {
         let mut fees: Amount = 0;
         let mut jobs = vec![];
         let mut claim_jobs = vec![];
+        // Time locks compare with the median-time-past before this block
+        // (BIP 113), which its miner can't move forward.
+        // Genesis has no parent, and no spends to check.
+        let median_time = if height == 0 {
+            0
+        } else {
+            self.median_time_past(&block.header.prev)
+        };
         for tx in &block.txs[1..] {
             let checks = check_tx_inputs(
+                Checks::Full,
                 tx,
                 height,
+                median_time,
                 &self.params,
                 &self.chain_id,
                 |op| self.utxos.get(op).cloned(),
@@ -1103,8 +1142,10 @@ impl Chain {
             return Err(ChainError::DuplicateInput);
         }
         let checks = check_tx_inputs(
+            Checks::Full,
             tx,
             self.height() + 1,
+            self.median_time_past(&self.tip()),
             &self.params,
             &self.chain_id,
             |op| self.utxos.get(op).cloned(),
@@ -1150,9 +1191,23 @@ pub fn check_tx_sanity(tx: &Transaction) -> Result<(), ChainError> {
 /// nullifier set (claimed entries, used one-time leaves). Does not verify
 /// signatures or claim proofs; returns the fee and the verifications still
 /// to be done.
+/// How much of a transaction [`check_tx_inputs`] checks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Checks {
+    /// Everything, preparing the signature and claim-proof verifications.
+    Full,
+    /// Only what depends on the chain's state: inputs, maturity,
+    /// nullifiers, timelocks and amounts. No sighashes, signature jobs or
+    /// proof decoding.
+    StateOnly,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn check_tx_inputs<'a>(
+    mode: Checks,
     tx: &'a Transaction,
     spend_height: u32,
+    spend_median_time: u64,
     params: &Params,
     chain_id: &Hash512,
     view: impl Fn(&OutPoint) -> Option<UtxoEntry>,
@@ -1176,52 +1231,91 @@ pub(crate) fn check_tx_inputs<'a>(
         if c.entry.value > MAX_MONEY {
             return Err(ChainError::ValueOutOfRange);
         }
-        // Decode now, so a malformed envelope fails before any verification
-        // work is queued.
-        let proof = crate::stark::StarkProof::from_bytes(&c.proof)
-            .map_err(|_| ChainError::BadClaimProof { tx: tx.txid() })?;
         total_in = c.entry.value;
-        claim_job = Some(ClaimJob {
-            entry: c.entry,
-            variant: c.variant,
-            context: tx.claim_context(chain_id, &root),
-            bytes: &c.proof,
-            proof,
-            tx: tx.txid(),
-        });
+        if mode == Checks::Full {
+            // Decode now, so a malformed envelope fails before any
+            // verification work is queued.
+            let proof = crate::stark::StarkProof::from_bytes(&c.proof)
+                .map_err(|_| ChainError::BadClaimProof { tx: tx.txid() })?;
+            claim_job = Some(ClaimJob {
+                entry: c.entry,
+                variant: c.variant,
+                context: tx.claim_context(chain_id, &root),
+                bytes: &c.proof,
+                proof,
+                tx: tx.txid(),
+            });
+        }
     }
     for (idx, input) in tx.inputs.iter().enumerate() {
         let utxo = view(&input.prev).ok_or(ChainError::MissingInput(input.prev))?;
         if utxo.coinbase && spend_height - utxo.height < params.coinbase_maturity {
             return Err(ChainError::ImmatureCoinbaseSpend(input.prev));
         }
-        let pk = &input.witness.public_key;
-        if !params.allowed_schemes.contains(&pk.scheme) {
-            return Err(ChainError::SchemeNotAllowed);
-        }
-        if pk.address() != utxo.output.address {
-            return Err(ChainError::AddressMismatch);
-        }
-        // A one-time leaf signs once, ever: refuse one used on chain, or
-        // twice in this transaction, before any signature is verified.
-        if let Some(n) = pk.one_time_nullifier(&input.witness.signature) {
-            if nullified(&n) {
-                return Err(ChainError::LeafReused);
+        let sighash = (mode == Checks::Full).then(|| tx.sighash(chain_id, idx, &utxo.output));
+        // The (key, signature) pairs this input presents, and what they
+        // sign: a key spend's sighash, or a policy spend's sighash bound to
+        // the clause it reveals (unneeded when only checking state).
+        let (pairs, msg) = match &input.witness {
+            Witness::Key {
+                public_key,
+                signature,
+            } => {
+                if !params.allowed_schemes.contains(&public_key.scheme) {
+                    return Err(ChainError::SchemeNotAllowed);
+                }
+                if public_key.address() != utxo.output.address {
+                    return Err(ChainError::AddressMismatch);
+                }
+                (vec![(public_key, signature.as_slice())], sighash)
             }
-            if !leaves.insert(n) {
-                return Err(ChainError::DuplicateLeaf);
+            Witness::Policy(w) => {
+                let ctx = crate::policy::SpendContext {
+                    height: spend_height,
+                    median_time: spend_median_time,
+                    created: utxo.height,
+                };
+                crate::policy::check_spend(&utxo.output.address, w, &ctx).map_err(|e| {
+                    use crate::policy::SpendError;
+                    match e {
+                        SpendError::Mismatch => ChainError::AddressMismatch,
+                        SpendError::Malformed => ChainError::MalformedPolicy,
+                        SpendError::Locked => ChainError::TimelockNotReached,
+                        SpendError::BadPreimage => ChainError::BadPreimage,
+                    }
+                })?;
+                let pairs = w.signatures().ok_or(ChainError::MalformedPolicy)?;
+                let msg = sighash.map(|s| crate::policy::policy_sighash(&s, &w.clause));
+                (pairs, msg)
+            }
+        };
+        for (pk, sig) in pairs {
+            if !params.allowed_schemes.contains(&pk.scheme) {
+                return Err(ChainError::SchemeNotAllowed);
+            }
+            // A one-time leaf signs once, ever: refuse one used on chain, or
+            // twice in this transaction, before any signature is verified.
+            if let Some(n) = pk.one_time_nullifier(sig) {
+                if nullified(&n) {
+                    return Err(ChainError::LeafReused);
+                }
+                if !leaves.insert(n) {
+                    return Err(ChainError::DuplicateLeaf);
+                }
+            }
+            if let Some(msg) = msg {
+                jobs.push(SigJob {
+                    pk,
+                    msg,
+                    sig,
+                    tx: tx.txid(),
+                    input: idx,
+                });
             }
         }
         total_in = total_in
             .checked_add(utxo.output.value)
             .ok_or(ChainError::ValueOutOfRange)?;
-        jobs.push(SigJob {
-            pk,
-            msg: tx.sighash(chain_id, idx, &utxo.output),
-            sig: &input.witness.signature,
-            tx: tx.txid(),
-            input: idx,
-        });
     }
     let total_out = tx.total_output().ok_or(ChainError::ValueOutOfRange)?;
     if total_in > MAX_MONEY || total_out > total_in {

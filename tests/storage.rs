@@ -354,7 +354,7 @@ fn intra_block_spend_reorg_digest_survives_reopen() {
                     txid: tx1.txid(),
                     index: 0,
                 },
-                witness: Witness {
+                witness: Witness::Key {
                     public_key: bob.public_key().clone(),
                     signature: vec![],
                 },
@@ -365,7 +365,7 @@ fn intra_block_spend_reorg_digest_survives_reopen() {
             }],
             lock_time: 0,
         };
-        tx2.inputs[0].witness.signature =
+        *tx2.inputs[0].witness.signature_mut().unwrap() =
             bob.sign(tx2.sighash(c.chain_id(), 0, &tx1.outputs[0]).as_bytes());
         extend(&mut c, vec![tx1, tx2], alice.primary_address());
         drop(c);

@@ -14,7 +14,8 @@ use crate::tx::{Amount, COIN};
 /// v4: smaller claim proofs (proof system v2: rate 1/64, base-16 digits),
 ///     replacing v3's, which no network ever activated.
 /// v5: the LMS/SLH-DSA hybrid scheme, and the used one-time leaf set.
-pub const CONSENSUS_RULES_VERSION: u32 = 5;
+/// v6: spending policies (multisig, timelocks, hashlocks in a MAST).
+pub const CONSENSUS_RULES_VERSION: u32 = 6;
 
 /// The default ceiling on a claim's proof. The default-profile claim
 /// proofs measure about 0.66-0.85 MB, so this leaves room without letting

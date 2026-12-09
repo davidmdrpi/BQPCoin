@@ -37,6 +37,11 @@ IDs are:
 * `0x05` (the hybrid: LMS-SHAKE-192 one-time signatures of 901 B, with an
   SLH-DSA-SHAKE-192s fallback key; ARCHITECTURE §2)
 
+An address can instead commit to a **spending policy** (ARCHITECTURE §2b):
+a SHAKE256 Merkle tree of alternative clauses, each a flat conjunction of
+k-of-n keys (any allowed scheme), timelocks and hashlocks. A policy spend's
+witness starts with `0xFF` where a key spend has its scheme byte.
+
 Mainnet consensus currently accepts `0x02` (192s), `0x05` (the hybrid,
 category 3 on both paths) and `0x03` (256s). This is a validity rule
 (`Params::allowed_schemes`), not mempool policy. `0x01` (128f) and `0x04`
@@ -130,6 +135,7 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `src/mempool.rs` | Fee-rate-ordered transaction pool |
 | `src/miner.rs` | Block templates and nonce search |
 | `src/wallet.rs` | Deterministic single-seed wallet, coin selection, signing; hybrid keys sign with a leaf only through durable signing state, else with their fallback |
+| `src/policy.rs` | Spending policies: a SHAKE256 MAST of flat clauses (k-of-n keys, height/time/relative timelocks, hashlocks), witnesses and their checks |
 | `src/signing_state.rs` | One-time leaf reservations (NIST SP 800-208 §9.1): durable, locked, checksummed, bound to one wallet and to its live copy, so a restored backup or another wallet's state is refused |
 | `src/net/kem.rs` | Hybrid FrodoKEM-976-SHAKE ⊕ HQC-192 KEM |
 | `src/net/handshake.rs` | Mutually authenticated, forward-secret handshake (SLH-DSA identities) |
@@ -148,6 +154,7 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `src/stark/p2sh_p2wpkh.rs` | The P2SH-P2WPKH claim: the key-hash claim, a constant link, and HASH160 of the redeem script |
 | `src/sigagg/` | Signature-aggregation feasibility prototype (not consensus): a reference SLH-DSA-SHAKE verifier that records every hash call, WOTS+ chains on Plonky3's Keccak-f AIR, a non-hiding proof configuration |
 | `src/stark/hash160.rs` | HASH160 = RIPEMD-160(SHA-256) of a 33-byte input: the composed AIR, and knowledge of a 33-byte HASH160 preimage (key validity not checked) |
+| `tests/policy.rs` | Policies: tree paths, malformed policies, encodings, multisig, clause-bound signatures, clauses outside the tree, height/time/relative timelocks, HTLCs, LMS keys in policies, schemes, reorg eviction, keys sharing a signing key, path depth at validation and decoding, relative locks inside a block |
 | `tests/lms.rs` | LMS: RFC 8554 Test Case 2 byte for byte, NIST ACVP SHAKE256/192 vectors, chain counts, SHAKE256/192 signatures against `hbs-lms` both ways, tampering |
 | `tests/stateful.rs` | The hybrid: both signing paths and contexts, a one-time spend recorded, a leaf used on the active chain refused, one leaf twice in a transaction or block, pending conflicts, reorg and restart; the wallet's signing state (fallback without it, abandoned payments, restarts, reorgs, restored backups, another wallet's state, shared instances, exhaustion, a crash between writes, broken state); payment sizes; mainnet policy |
 | `tests/chain.rs` | Tests: payments, double-spends, forgeries, replay, reorgs, invalid branches, bad PoW, retargeting, sync helpers |
@@ -209,5 +216,8 @@ Details and status are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
    LMS (SP 800-208) one-time signatures of 901 bytes (a 1-in/2-out payment
    of 1,224 bytes instead of 16,499: 13.5× the payments per block), with
    an SLH-DSA-192s fallback key in the same address.
-3. Hash-based multisig and timelock scripts.
+3. Hash-based multisig and timelock scripts. Built as spending policies
+   (ARCHITECTURE §2b): a SHAKE256 MAST of flat clauses combining k-of-n
+   keys, absolute and relative timelocks and hashlocks; no script
+   interpreter. Covers multisig, vaults, escrow and HTLC swaps.
 4. Re-tuning PoW parameters from concrete quantum resource estimates.

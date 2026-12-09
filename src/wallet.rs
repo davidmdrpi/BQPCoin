@@ -197,7 +197,7 @@ impl Wallet {
                 address: self.primary_address(),
             });
         }
-        let placeholder = |idx: usize| Witness {
+        let placeholder = |idx: usize| Witness::Key {
             public_key: self.keys[idx].public_key().clone(),
             signature: vec![],
         };
@@ -225,7 +225,10 @@ impl Wallet {
             let one_time = self
                 .reserve_leaf(chain, idx)
                 .and_then(|q| key.sign_one_time(q, msg.as_bytes()));
-            tx.inputs[i].witness.signature = one_time.unwrap_or_else(|| key.sign(msg.as_bytes()));
+            tx.inputs[i].witness = Witness::Key {
+                public_key: key.public_key().clone(),
+                signature: one_time.unwrap_or_else(|| key.sign(msg.as_bytes())),
+            };
         }
         Ok(tx)
     }
