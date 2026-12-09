@@ -518,6 +518,63 @@ fn partial_transactions_check_what_they_carry() {
         PartialTx::new(*ptx.chain_id(), twice, doubled),
         Err(PartialError::Malformed)
     );
+    // Amounts as consensus checks them, with checked arithmetic: a
+    // partial paying out more than its inputs, from the wire or built
+    // locally, is refused before anyone can sign it.
+    let mut wire = ptx.to_bytes();
+    let at = wire
+        .windows(8)
+        .position(|w| w == COIN.to_le_bytes())
+        .unwrap();
+    wire[at..at + 8].copy_from_slice(&(11 * COIN).to_le_bytes());
+    assert_eq!(PartialTx::from_bytes(&wire), Err(PartialError::Amounts));
+    let mut over = ptx.tx().clone();
+    over.outputs[0].value = 10 * COIN + 1;
+    assert_eq!(
+        PartialTx::new(*ptx.chain_id(), over, spends(&ptx)),
+        Err(PartialError::Amounts)
+    );
+    let mut overflow = ptx.tx().clone();
+    overflow.outputs = vec![
+        TxOut {
+            value: u64::MAX,
+            address: payee(),
+        },
+        TxOut {
+            value: 2,
+            address: payee(),
+        },
+    ];
+    assert_eq!(
+        PartialTx::new(*ptx.chain_id(), overflow.clone(), spends(&ptx)),
+        Err(PartialError::Amounts)
+    );
+    assert_eq!(
+        alice.start_policy_spend(&chain, &[(out, 0)], overflow.outputs),
+        Err(WalletError::Partial(PartialError::Amounts))
+    );
+    // Inputs whose total overflows, or exceeds MAX_MONEY.
+    let mut two = ptx.tx().clone();
+    two.inputs.push(TxIn {
+        prev: OutPoint {
+            txid: Hash512([9; 64]),
+            index: 0,
+        },
+        ..two.inputs[0].clone()
+    });
+    for (value, what) in [
+        (u64::MAX / 2 + 1, "overflow"),
+        (tx::MAX_MONEY / 2 + 1, "over MAX_MONEY"),
+    ] {
+        let mut big = spends(&ptx);
+        big[0].0.value = value;
+        big.push(big[0].clone());
+        assert_eq!(
+            PartialTx::new(*ptx.chain_id(), two.clone(), big),
+            Err(PartialError::Amounts),
+            "{what}"
+        );
+    }
     // Another spend doesn't combine.
     let other = alice
         .start_policy_spend(&chain, &[(out, 0)], pay(2 * COIN))
@@ -696,7 +753,7 @@ fn stateful_policy_keys_use_one_time_leaves() {
         ))
         .unwrap();
     let mut chain = Chain::new(Params::regtest());
-    for _ in 0..3 {
+    for _ in 0..4 {
         let b = block_on(&chain, vec![], addr);
         chain.submit_block(b, None).unwrap();
     }
@@ -750,10 +807,27 @@ fn stateful_policy_keys_use_one_time_leaves() {
     assert_eq!(chain.check_transaction(&abandoned), Ok(1_000));
     assert_eq!(chain.check_transaction(&replacement), Ok(5_000));
     extend(&mut chain, vec![replacement]);
+    // An overspending partial is refused before signing, so it reserves no
+    // leaf: the next spend signs with leaf 3.
+    let too_much = vec![TxOut {
+        value: coins[2].output.value + 1,
+        address: payee(),
+    }];
+    assert_eq!(
+        w.start_policy_spend(&chain, &[(coins[2].outpoint, 0)], too_much),
+        Err(WalletError::InsufficientFunds {
+            available: coins[2].output.value,
+            needed: coins[2].output.value + 1
+        })
+    );
+    let tx = w
+        .sweep_policy(&chain, coins[2].outpoint, payee(), 1_000)
+        .unwrap();
+    assert_eq!(leaf(&tx), 3);
     // Without state, the fallback.
     w.detach_signing_state();
     let tx = w
-        .sweep_policy(&chain, coins[2].outpoint, payee(), 1_000)
+        .sweep_policy(&chain, coins[3].outpoint, payee(), 1_000)
         .unwrap();
     assert_eq!(tag(&tx), 1, "the fallback");
     assert_eq!(chain.check_transaction(&tx), Ok(1_000));

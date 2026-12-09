@@ -386,10 +386,15 @@ impl Wallet {
                 .get(&u.output.address)
                 .ok_or(WalletError::UnknownPolicyOutput(op))?;
             let clause = policy.clauses.get(i).ok_or(WalletError::NoSuchClause)?;
-            total = total.saturating_add(u.output.value);
+            total = total
+                .checked_add(u.output.value)
+                .ok_or(WalletError::Partial(PartialError::Amounts))?;
             spends.push((u.output.clone(), clause.clone(), policy.path(i)));
         }
-        let needed: Amount = outputs.iter().map(|o| o.value).sum();
+        let needed = outputs
+            .iter()
+            .try_fold(0u64, |acc, o| acc.checked_add(o.value))
+            .ok_or(WalletError::Partial(PartialError::Amounts))?;
         if needed > total {
             return Err(WalletError::InsufficientFunds {
                 available: total,

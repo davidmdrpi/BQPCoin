@@ -294,9 +294,11 @@ chain that can verify a SHAKE256-256 preimage.
 * **Co-signing.** A `PartialTx` carries the chain, the transaction, and
   per input the spent output, clause and path, so a co-signer needs
   nothing else to check and sign it, and every co-signer signs the same
-  clause. A repeated input, which consensus would refuse, is
-  refused when it's made, before anyone signs (or spends a one-time leaf)
-  for it. All of that is fixed when it's made and can't be edited after,
+  clause. A partial consensus would refuse for its amounts or inputs (a
+  repeated input, outputs worth more than the inputs, inputs over
+  `MAX_MONEY`, or a total that overflows, all with checked arithmetic) is
+  refused when it's made, locally or from the wire, before anyone signs
+  (or spends a one-time leaf) for it. All of that is fixed when it's made and can't be edited after,
   so no signature outlives its message. Each signature and preimage is
   verified as it's added, from a wallet, another copy (`combine`, for
   parallel signing) or the wire, so `finalize` only picks each
@@ -333,8 +335,9 @@ paths, other spends, other chains and spent or misstated inputs; signing
 never revealing a preimage, and an unrelated partial getting no signature
 or secret; preimages restored from their own backup; and stateful keys in
 policies signing with one-time leaves, a replacement for an abandoned
-partial with the next leaf; and a repeated input refused before anyone
-signs. Each guarantee's
+partial with the next leaf; and repeated inputs, overspending outputs
+(also edited on the wire), overflowing totals and inputs over `MAX_MONEY`
+refused before anyone signs, so no leaf is reserved. Each guarantee's
 test fails without it (checked by mutation). Each rule's test fails without
 it (checked by mutation).
 

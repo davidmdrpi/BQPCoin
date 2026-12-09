@@ -57,6 +57,9 @@ pub enum PartialError {
     Malformed,
     /// A signature or preimage that doesn't verify.
     Invalid,
+    /// Outputs worth more than the inputs, inputs worth more than
+    /// `MAX_MONEY`, or a total that overflows: consensus would refuse it.
+    Amounts,
     /// Two partial transactions for different spends.
     Different,
     /// Input `0` still lacks signatures or a preimage.
@@ -94,8 +97,17 @@ impl PartialTx {
         if inputs.len() != tx.inputs.len() {
             return Err(PartialError::Malformed);
         }
-        // A repeated outpoint can't be mined: refuse it before anyone signs
-        // (and spends one-time leaves) for it.
+        // Amounts as consensus checks them, with checked arithmetic, before
+        // anyone signs (and spends one-time leaves) for it.
+        let total_in = inputs
+            .iter()
+            .try_fold(0u64, |acc, (spent, _, _)| acc.checked_add(spent.value))
+            .ok_or(PartialError::Amounts)?;
+        let total_out = tx.total_output().ok_or(PartialError::Amounts)?;
+        if total_in > crate::tx::MAX_MONEY || total_out > total_in {
+            return Err(PartialError::Amounts);
+        }
+        // A repeated outpoint can't be mined either.
         let mut seen = std::collections::HashSet::new();
         if !tx.inputs.iter().all(|i| seen.insert(i.prev)) {
             return Err(PartialError::Malformed);
