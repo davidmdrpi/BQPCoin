@@ -28,17 +28,22 @@ nothing but SHAKE256:
 | Claim proofs (in progress) | Zero-knowledge STARKs (Plonky3, hiding FRI) over hash-only commitments (Keccak-f, SHAKE256 transcript). 128 bits by Plonky3's conjectured estimate (default profile) or proven estimate (tested `proven-128` profile). SHA-256, RIPEMD-160, HASH160 and secp256k1 gadgets built; claims for every never-exposed format: compressed-key P2PKH / P2WPKH (HASH160(compress(k·G)) = h), P2SH-P2WPKH (a nested HASH160 of the redeem script) and uncompressed-key P2PKH (two chained SHA-256 blocks); enforced by consensus as claim transactions against a snapshot root |
 
 **Signature-scheme agility.** An address commits to `(scheme ‖ public key)`,
-and the scheme byte is only revealed when the output is spent. The
-SLH-DSA-SHAKE scheme IDs are:
-* `0x01` (128f)
-* `0x02` (192s)
-* `0x03` (256s)
-* `0x04` (128s)
+and the scheme byte is only revealed when the output is spent. The scheme
+IDs are:
+* `0x01` (SLH-DSA-SHAKE-128f)
+* `0x02` (SLH-DSA-SHAKE-192s)
+* `0x03` (SLH-DSA-SHAKE-256s)
+* `0x04` (SLH-DSA-SHAKE-128s)
+* `0x05` (the hybrid: LMS-SHAKE-192 one-time signatures of 901 B, with an
+  SLH-DSA-SHAKE-192s fallback key; ARCHITECTURE §2)
 
-Mainnet consensus currently accepts `0x02` (192s) and `0x03` (256s). This is
-a validity rule (`Params::allowed_schemes`), not mempool policy. `0x01`
-(128f) and `0x04` (128s) are enabled on regtest only, where the tests use
-128f because it signs fastest.
+Mainnet consensus currently accepts `0x02` (192s), `0x05` (the hybrid,
+category 3 on both paths) and `0x03` (256s). This is a validity rule
+(`Params::allowed_schemes`), not mempool policy. `0x01` (128f) and `0x04`
+(128s) are enabled on regtest only, where the tests use 128f because it
+signs fastest. A hybrid key signs with a one-time leaf only when its
+wallet has durable signing state (`SigningState`); otherwise it uses the
+fallback.
 
 New schemes can be added as new IDs without touching existing outputs, and
 an output can never be reinterpreted under a different parameter set.
@@ -123,7 +128,8 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `src/store.rs` | Storage: `MemStore`, and `DiskStore` (redb, ACID) for bodies, index, UTXOs and undo |
 | `src/mempool.rs` | Fee-rate-ordered transaction pool |
 | `src/miner.rs` | Block templates and nonce search |
-| `src/wallet.rs` | Deterministic single-seed wallet, coin selection, signing; a fresh one-time leaf per input for hybrid keys, never one the wallet or the chain has used |
+| `src/wallet.rs` | Deterministic single-seed wallet, coin selection, signing; hybrid keys sign with a leaf only through durable signing state, else with their fallback |
+| `src/signing_state.rs` | Durable, locked, checksummed one-time leaf reservations (NIST SP 800-208 §9.1), never rolled back |
 | `src/net/kem.rs` | Hybrid FrodoKEM-976-SHAKE ⊕ HQC-192 KEM |
 | `src/net/handshake.rs` | Mutually authenticated, forward-secret handshake (SLH-DSA identities) |
 | `src/net/transport.rs` | ChaCha20-Poly1305 record layer |
@@ -141,8 +147,8 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `src/stark/p2sh_p2wpkh.rs` | The P2SH-P2WPKH claim: the key-hash claim, a constant link, and HASH160 of the redeem script |
 | `src/sigagg/` | Signature-aggregation feasibility prototype (not consensus): a reference SLH-DSA-SHAKE verifier that records every hash call, WOTS+ chains on Plonky3's Keccak-f AIR, a non-hiding proof configuration |
 | `src/stark/hash160.rs` | HASH160 = RIPEMD-160(SHA-256) of a 33-byte input: the composed AIR, and knowledge of a 33-byte HASH160 preimage (key validity not checked) |
-| `tests/lms.rs` | LMS: RFC 8554 Test Case 2 byte for byte, chain counts, SHAKE256/192 signatures against `hbs-lms` both ways, tampering |
-| `tests/stateful.rs` | The hybrid: both signing paths and contexts, a one-time spend recorded, a used leaf refused forever, one leaf twice in a transaction or block, pending conflicts, reorg and restart, the wallet's leaf allocation, mainnet policy |
+| `tests/lms.rs` | LMS: RFC 8554 Test Case 2 byte for byte, NIST ACVP SHAKE256/192 vectors, chain counts, SHAKE256/192 signatures against `hbs-lms` both ways, tampering |
+| `tests/stateful.rs` | The hybrid: both signing paths and contexts, a one-time spend recorded, a leaf used on the active chain refused, one leaf twice in a transaction or block, pending conflicts, reorg and restart; the wallet's durable signing state (fallback without it, abandoned payments, restarts, reorgs, shared instances, exhaustion, broken state); payment sizes; mainnet policy |
 | `tests/chain.rs` | Tests: payments, double-spends, forgeries, replay, reorgs, invalid branches, bad PoW, retargeting, sync helpers |
 | `tests/storage.rs` | Persistence: restart, reorg after restart, invalid status, failure injection, network binding |
 | `tests/stark.rs` | Claim proofs: SHA-256 against `sha2`, AIR soundness under tampering, statement and profile binding, security estimates, hiding budget, proof height and encoding, timings |
@@ -199,7 +205,8 @@ Details and status are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
    even a complete circuit would only beat the signatures it replaces at
    about 1.6 MB of them, which needs hundreds of GB of prover memory. Not viable as designed; throughput via
    signature size instead (ARCHITECTURE §3): built as an opt-in hybrid,
-   LMS (SP 800-208) one-time signatures of 901 bytes, about 18× smaller
-   than 192s, with an SLH-DSA-192s fallback key in the same address.
+   LMS (SP 800-208) one-time signatures of 901 bytes (a 1-in/2-out payment
+   of 1,224 bytes instead of 16,499: 13.5× the payments per block), with
+   an SLH-DSA-192s fallback key in the same address.
 3. Hash-based multisig and timelock scripts.
 4. Re-tuning PoW parameters from concrete quantum resource estimates.

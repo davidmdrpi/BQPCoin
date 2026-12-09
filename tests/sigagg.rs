@@ -41,7 +41,7 @@ fn signed() -> &'static Vec<Signed> {
 #[test]
 fn the_reference_verifier_agrees_with_the_crate() {
     for (scheme, pk, sig) in signed() {
-        let p = Params::of(*scheme);
+        let p = Params::of(*scheme).unwrap();
         assert_eq!(sig.len(), p.signature_len(), "{}", scheme.name());
         assert_eq!(pk.len(), 2 * p.n);
         let t = slh::verify(*scheme, pk, TX_SIG_CONTEXT, &sighash(MSG_SEED), sig).unwrap();
@@ -91,7 +91,7 @@ fn the_reference_verifier_agrees_with_the_crate() {
 #[test]
 fn a_verification_costs_a_few_thousand_permutations() {
     for (scheme, pk, sig) in signed() {
-        let p = Params::of(*scheme);
+        let p = Params::of(*scheme).unwrap();
         let t = slh::verify(*scheme, pk, TX_SIG_CONTEXT, &sighash(MSG_SEED), sig).unwrap();
         let calls = |r: Role| t.calls.iter().filter(|c| c.role == r).count();
         // Fixed by the parameters.
@@ -466,7 +466,7 @@ fn permutation_counts_across_signatures() {
                 assert_eq!(m.len(), 64);
                 let t = slh::verify(scheme, pk, TX_SIG_CONTEXT, &m, &kp.sign(&m)).unwrap();
                 assert!(t.valid);
-                let n = Params::of(scheme).n;
+                let n = Params::of(scheme).unwrap().n;
                 assert_eq!(
                     t.permutations_for(Role::MessageDigest),
                     (3 * n + 87) / slh::RATE + 1
@@ -485,4 +485,23 @@ fn permutation_counts_across_signatures() {
             totals[totals.len() - 1]
         );
     }
+}
+
+/// The reference verifier covers SLH-DSA only: any other scheme is
+/// unsupported, not a panic (PR #13 review).
+#[test]
+fn other_schemes_are_unsupported() {
+    assert_eq!(Params::of(SigScheme::LmsShake192Hybrid), None);
+    let kp = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"k");
+    let sig = kp.sign(b"m");
+    assert!(
+        slh::verify(
+            SigScheme::LmsShake192Hybrid,
+            &kp.public_key().bytes,
+            TX_SIG_CONTEXT,
+            b"m",
+            &sig
+        )
+        .is_none()
+    );
 }

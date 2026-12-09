@@ -75,30 +75,59 @@ key**, and a signature says which it uses.
   about 6.8 million SHAKE256 calls (a few seconds on every core). Signing
   is deterministic, the randomizer `C` derived from the seed as in the
   reference implementation.
-* **Consensus refuses a used leaf forever.** A one-time signature's leaf
+* **Consensus refuses a leaf recorded on the active chain.** A one-time
+  signature's leaf
   nullifier, a tagged hash of the LMS public key and the leaf number,
   joins the chain's nullifier set (shared with claimed snapshot entries;
   different tags, so no collision). A leaf already recorded is refused
   (`LeafReused`), and so is one leaf twice in a transaction or a block
   (`DuplicateLeaf`), all before any signature is verified. Two pending
-  transactions with one leaf conflict in the pool, first seen. A reorg
-  frees the leaf; the set is persisted (`nullifiers` table, format 4).
-  Rules version 5.
-* **What that does and doesn't protect.** Once a leaf has signed on
-  chain, a forgery from its reused signatures can never be mined. But two
-  *pending* signatures from one leaf are public before either confirms,
-  so a forger could race them. The wallet therefore never reuses a leaf:
-  it keeps a per-key counter, skips leaves the chain records, and spends
-  one fresh leaf per input. A wallet that can't trust its state (just
-  restored while another copy may have transactions in flight) can turn
-  one-time signing off and use the fallback, which is always safe. When
-  the 1,024 leaves run out, it falls back automatically.
+  transactions with one leaf conflict in the pool, first seen. The set is
+  persisted (`nullifiers` table, format 4). Rules version 5.
+* **What that does and doesn't protect.** While the spend that used a
+  leaf is on the active chain, no other signature from that leaf can be
+  mined, so a forgery from reused signatures is refused. But consensus
+  sees only confirmed spends: a reorg that drops the spend frees the leaf
+  again, and two *pending* signatures from one leaf are public before
+  either confirms, so a forger could race them. Consensus is a backstop;
+  **never signing twice with a leaf is the wallet's job**.
+* **The wallet's signing state** (`signing_state`, after NIST SP 800-208
+  §9.1). The chain can't tell a wallet which leaves it released: a
+  payment it signed and abandoned, or one a reorg removed, still
+  released its leaf. So a wallet signs with a leaf only through durable
+  state that it never rolls back:
+  * each leaf is **reserved on disk before its signature exists**
+    (written to a temporary file, flushed, renamed over the state, the
+    directory flushed): a crash can waste a reserved leaf, never hand it
+    out twice;
+  * reservations run under an **exclusive file lock** and reread the
+    state inside it, so wallet instances (threads or processes) sharing
+    one state never get the same leaf;
+  * the state is checksummed; creating it **refuses an existing file**,
+    and opening fails on a missing or corrupt one, so lost history never
+    looks like a fresh start;
+  * **without state, the fallback.** A wallet with no state, which
+    includes any seed-only restore, signs statelessly; so does one whose
+    state can't be read or written, and one whose 1,024 leaves are all
+    reserved. The fallback is always safe.
+
+  Tests cover a restart after an abandoned payment and before any
+  broadcast, a reorg followed by a restart (consensus frees the leaf,
+  the wallet doesn't), four instances reserving at once (100 distinct
+  leaves), exhaustion after leaf 1,023, and missing, corrupt and
+  unwritable state; each guarantee's test fails without it.
+* **Throughput.** A one-input, two-output payment is 16,499 bytes with
+  192s, **1,224 bytes** with the hybrid's one-time path and 16,548 with
+  its fallback (a test measures them): **13.5× the payments per block**,
+  about 22.8 payments/s at 16 MiB per 600 s before block overhead.
 * **Implementation** (`src/lms.rs`) is generic over the hash. Tests check
   RFC 8554's Test Case 2 byte for byte (SHA-256: both trees' public keys
-  and the leaf-level signature), and the SHAKE256/192 set against an
-  independent implementation (`hbs-lms`) both ways: its verifier accepts
-  our signatures, ours accepts its. The SP 800-208 typecodes were
-  confirmed in two independent implementations' tables.
+  and the leaf-level signature); NIST's ACVP verification vectors for
+  SHAKE256/192 (`LMS_SHAKE_M24_H5` / `LMOTS_SHAKE_N24_W1`, an accepted and
+  a rejected case); and our parameter set against an independent
+  implementation (`hbs-lms`) both ways: its verifier accepts our
+  signatures, ours accepts its. The SP 800-208 typecodes were confirmed
+  in two independent implementations' tables, and agree with RFC 9858.
 
 Other protections already built: the address commits to the scheme; the
 sighash commits to the chain ID, the spent value and the address; signing is
@@ -230,8 +259,9 @@ size:
 * allowing 128s on mainnet (§2, **[decision]**): 7.9 KB instead of
   16.2 KB per input, about 2× the transactions per block;
 * the opt-in stateful hybrid with an SLH-DSA fallback key in the same
-  address (§2, **[built]**): 901-byte signatures instead of 16.2 KB,
-  about 18× smaller per input.
+  address (§2, **[built]**): 901-byte signatures instead of 16.2 KB, so a
+  one-input, two-output payment of 1,224 bytes instead of 16,499, about
+  13.5× the payments per block.
 
 The prototype stays in the tree as measured evidence and as the starting
 point if the hardware or arithmetization picture changes. It is not used

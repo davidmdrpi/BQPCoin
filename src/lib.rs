@@ -22,6 +22,7 @@ pub mod net;
 pub mod params;
 pub mod pow;
 pub mod sigagg;
+pub mod signing_state;
 pub mod snapshot;
 pub mod stark;
 pub mod store;

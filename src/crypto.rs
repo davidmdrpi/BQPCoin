@@ -1,15 +1,18 @@
 //! Signatures and addresses.
 //!
-//! The only signature family accepted by consensus is SLH-DSA (FIPS 205,
-//! formerly SPHINCS+) instantiated with SHAKE256. Its security reduces to
-//! properties of the hash function alone — no factoring, discrete logs,
-//! elliptic curves, pairings or lattices — which is the minimal
-//! assumption that survives a world where P = BQP (see
-//! `docs/THREAT_MODEL.md`).
+//! Consensus accepts hash-based signatures only, with SHAKE256: SLH-DSA
+//! (FIPS 205, formerly SPHINCS+), and an opt-in hybrid of LMS (SP 800-208)
+//! with an SLH-DSA fallback key. Their security reduces to properties of
+//! the hash function alone — no factoring, discrete logs, elliptic curves,
+//! pairings or lattices — which is the minimal assumption that survives a
+//! world where P = BQP (see `docs/THREAT_MODEL.md`).
 //!
-//! SLH-DSA is *stateless*: unlike XMSS/LMS, reusing a key never leaks it,
-//! so wallets cannot be broken by a restored backup signing twice from the
-//! same one-time-key index.
+//! SLH-DSA is *stateless*: reusing a key never leaks it, so wallets cannot
+//! be broken by a restored backup signing twice. LMS is *stateful*: each
+//! one-time key (leaf) must sign once only. The hybrid's address also
+//! commits to a stateless fallback key, wallets sign with a leaf only
+//! when durable signing state reserves it first (`signing_state`), and
+//! consensus refuses a leaf already recorded on the active chain.
 
 use crate::encoding::{DecodeError, Reader, Writer};
 use crate::hash::{Hash512, tagged_hash, tagged_xof, to_hex};
@@ -160,6 +163,18 @@ impl PublicKey {
             return None;
         }
         self.leaf_nullifier(crate::lms::signature_leaf(&sig[1..])?)
+    }
+
+    /// A stateful key's identity in signing state: a tagged hash of its
+    /// LMS public key. `None` for a stateless key.
+    pub fn one_time_key_id(&self) -> Option<Hash512> {
+        if !self.scheme.is_stateful() || self.bytes.len() != self.scheme.public_key_len() {
+            return None;
+        }
+        Some(tagged_hash(
+            "BQPCOIN/lms-key/v1",
+            &[&self.bytes[..HYBRID_LMS_PK]],
+        ))
     }
 
     /// The nullifier of one-time leaf `q` of a stateful key, as consensus

@@ -123,11 +123,14 @@ fn params() {
     }
     println!("\nsignature schemes:");
     for s in SigScheme::ALL {
+        let sig = match s.one_time_signature_len() {
+            Some(one_time) => format!("{one_time:>6} B one-time, {} B fallback", s.signature_len()),
+            None => format!("{:>6} B", s.signature_len()),
+        };
         println!(
-            "  {:20} pk {:>3} B   sig {:>6} B",
+            "  {:36} pk {:>3} B   sig {sig}",
             s.name(),
-            s.public_key_len(),
-            s.signature_len()
+            s.public_key_len()
         );
     }
 }

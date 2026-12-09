@@ -2,9 +2,9 @@
 
 use crate::chain::Chain;
 use crate::crypto::{Address, KeyPair, SigScheme};
+use crate::signing_state::SigningState;
 use crate::tx::{Amount, OutPoint, Transaction, TxIn, TxOut, Witness};
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WalletError {
@@ -16,12 +16,9 @@ pub struct Wallet {
     scheme: SigScheme,
     keys: Vec<KeyPair>,
     by_address: HashMap<Address, usize>,
-    /// For stateful keys: the lowest one-time leaf this wallet hasn't used,
-    /// per key. Never decreases.
-    next_leaf: Mutex<Vec<u32>>,
-    /// Whether stateful keys sign with one-time leaves (else always with
-    /// their stateless fallback).
-    one_time: bool,
+    /// Durable one-time signing state for stateful keys. Without it, they
+    /// sign with their stateless fallback.
+    signing_state: Option<SigningState>,
 }
 
 impl Drop for Wallet {
@@ -37,8 +34,7 @@ impl Wallet {
             scheme,
             keys: vec![],
             by_address: HashMap::new(),
-            next_leaf: Mutex::new(vec![]),
-            one_time: true,
+            signing_state: None,
         };
         w.new_address();
         w
@@ -61,30 +57,38 @@ impl Wallet {
         let addr = kp.address();
         self.by_address.insert(addr, self.keys.len());
         self.keys.push(kp);
-        self.next_leaf.lock().unwrap().push(0);
         addr
     }
 
-    /// Whether stateful keys sign with one-time leaves. A wallet that can't
-    /// trust its signing state (just restored from its seed while another
-    /// copy may still have transactions in flight, say) should turn this
-    /// off until those settle: its signatures then use the stateless
-    /// fallback, which is always safe. Leaves already used *on chain* are
-    /// skipped either way, since consensus records them.
-    pub fn set_one_time_signing(&mut self, enabled: bool) {
-        self.one_time = enabled;
+    /// Let stateful keys sign with one-time leaves, each reserved in
+    /// `state` before its signature exists (`signing_state`). Without it,
+    /// as after any seed-only restore, they sign with their stateless
+    /// fallback: the chain can't say which leaves this wallet's copies
+    /// released (abandoned payments, spends a reorg removed), so only
+    /// durable state makes a leaf safe to use.
+    pub fn attach_signing_state(&mut self, state: SigningState) {
+        self.signing_state = Some(state);
     }
 
-    /// A one-time leaf of key `idx` that neither this wallet nor the chain
-    /// has used, reserved: it is never offered again. `None` once the tree
-    /// is exhausted (or for a stateless key).
+    /// Sign statelessly from now on.
+    pub fn detach_signing_state(&mut self) {
+        self.signing_state = None;
+    }
+
+    /// A one-time leaf of key `idx`, durably reserved so that it is never
+    /// offered again, and not one the chain records. `None` (sign with the
+    /// fallback) without signing state, if the state can't be read or
+    /// written, once the tree is exhausted, or for a stateless key.
     fn reserve_leaf(&self, chain: &Chain, idx: usize) -> Option<u32> {
+        let state = self.signing_state.as_ref()?;
         let key = &self.keys[idx];
-        let mut next = self.next_leaf.lock().unwrap();
-        let leaf =
-            (next[idx]..key.one_time_keys()).find(|&q| !chain.is_leaf_used(key.public_key(), q))?;
-        next[idx] = leaf + 1;
-        Some(leaf)
+        let id = key.public_key().one_time_key_id()?;
+        loop {
+            let leaf = state.reserve(&id, key.one_time_keys()).ok()??;
+            if !chain.is_leaf_used(key.public_key(), leaf) {
+                return Some(leaf);
+            }
+        }
     }
 
     pub fn primary_address(&self) -> Address {
@@ -168,19 +172,16 @@ impl Wallet {
             lock_time: 0,
         };
         // The sighash excludes witnesses, so every input can be signed
-        // against the same skeleton. A stateful key spends one fresh
-        // one-time leaf per input, while it has any; otherwise, and for
-        // stateless keys, the signature is stateless.
+        // against the same skeleton. With signing state, a stateful key
+        // spends one freshly reserved leaf per input while it has any;
+        // otherwise, and for stateless keys, the signature is stateless.
         for (i, (_, spent)) in selected.iter().enumerate() {
             let idx = self.by_address[&spent.address];
             let key = &self.keys[idx];
             let msg = tx.sighash(chain.chain_id(), i, spent);
-            let one_time = if self.one_time {
-                self.reserve_leaf(chain, idx)
-                    .and_then(|q| key.sign_one_time(q, msg.as_bytes()))
-            } else {
-                None
-            };
+            let one_time = self
+                .reserve_leaf(chain, idx)
+                .and_then(|q| key.sign_one_time(q, msg.as_bytes()));
             tx.inputs[i].witness.signature = one_time.unwrap_or_else(|| key.sign(msg.as_bytes()));
         }
         Ok(tx)

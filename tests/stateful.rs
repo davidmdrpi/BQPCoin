@@ -176,10 +176,10 @@ fn a_one_time_spend_is_accepted_and_its_leaf_recorded() {
     assert!(!chain.is_leaf_used(key().public_key(), 1));
 }
 
-/// Once a leaf has signed on chain, it never signs again: not in the pool,
-/// not in a block, whatever it signs.
+/// While a leaf's spend is on the active chain, the leaf signs nothing
+/// else: not in the pool, not in a block, whatever it signs.
 #[test]
-fn a_used_leaf_is_refused_forever() {
+fn a_leaf_on_the_active_chain_is_refused() {
     let mut chain = funded(2);
     let c = coins(&chain);
     let first = spend(&chain, &c[..1], &[Some(7)]);
@@ -288,47 +288,194 @@ fn a_reorg_frees_the_leaf_and_a_restart_keeps_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The wallet spends a fresh leaf per input, never one it or the chain has
-/// used; a copy restored from the seed skips the chain's used leaves, and
-/// can sign statelessly instead.
-#[test]
-fn the_wallet_never_reuses_a_leaf() {
+// ---------------------------------------------------------------------------
+// The wallet's signing state (PR #13 review)
+// ---------------------------------------------------------------------------
+
+use bqpcoin::signing_state::SigningState;
+use std::path::PathBuf;
+
+const SEED: [u8; 64] = [3; 64];
+
+/// A fresh directory for one test's state file.
+fn state_dir(tag: &str) -> PathBuf {
+    let mut rnd = [0u8; 8];
+    getrandom::fill(&mut rnd).unwrap();
+    let d = std::env::temp_dir().join(format!("bqpcoin-{tag}-{}", u64::from_le_bytes(rnd)));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// A regtest chain with `n` mature coinbases paying `addr`.
+fn chain_paying(addr: Address, n: usize) -> Chain {
     let mut chain = Chain::new(Params::regtest());
-    let alice = Wallet::from_seed([3; 64], HYBRID);
-    let addr = alice.primary_address();
-    for _ in 0..6 {
-        let b = {
-            let mut b = block_on(&chain, chain.tip(), vec![], 0);
-            b.txs[0].outputs[0].address = addr;
-            b.header.merkle_root =
-                merkle_root(&b.txs.iter().map(|t| t.wtxid()).collect::<Vec<_>>());
-            miner::mine(&mut b, &chain.params().pow, 1 << 20).unwrap();
-            b
-        };
+    for _ in 0..n + 2 {
+        let mut b = block_on(&chain, chain.tip(), vec![], 0);
+        b.txs[0].outputs[0].address = addr;
+        b.header.merkle_root = merkle_root(&b.txs.iter().map(|t| t.wtxid()).collect::<Vec<_>>());
+        miner::mine(&mut b, &chain.params().pow, 1 << 20).unwrap();
         chain.submit_block(b, None).unwrap();
     }
-    let pk = |tx: &Transaction| tx.inputs[0].witness.public_key.clone();
-    let leaf = |tx: &Transaction| {
-        let sig = &tx.inputs[0].witness.signature;
-        assert_eq!(sig.len(), 901, "a one-time signature");
-        u32::from_be_bytes(sig[1..5].try_into().unwrap())
-    };
-    let t1 = alice.pay(&chain, other(), 10 * COIN, 1_000).unwrap();
-    let t2 = alice.pay(&chain, other(), 10 * COIN, 1_000).unwrap();
-    assert_eq!((leaf(&t1), leaf(&t2)), (0, 1), "a fresh leaf each time");
-    extend(&mut chain, vec![t1.clone()]);
-    assert!(chain.is_leaf_used(&pk(&t1), 0));
-    // A copy from the same seed starts afresh, but skips what the chain
-    // records: leaf 0 is used, so it takes leaf 1 (which only the other
-    // copy's pending t2 used; set_one_time_signing(false) avoids that).
-    let restored = Wallet::from_seed([3; 64], HYBRID);
-    let t3 = restored.pay(&chain, other(), 10 * COIN, 1_000).unwrap();
-    assert_eq!(leaf(&t3), 1);
-    let mut careful = Wallet::from_seed([3; 64], HYBRID);
-    careful.set_one_time_signing(false);
-    let t4 = careful.pay(&chain, other(), 10 * COIN, 1_000).unwrap();
-    assert_eq!(t4.inputs[0].witness.signature.len(), 1 + 16_224);
-    assert_eq!(chain.check_transaction(&t4), Ok(1_000));
+    chain
+}
+
+/// The leaf of a payment's (single) input, or `None` for the fallback.
+fn leaf_of(tx: &Transaction) -> Option<u32> {
+    let sig = &tx.inputs[0].witness.signature;
+    match sig.len() {
+        901 => Some(u32::from_be_bytes(sig[1..5].try_into().unwrap())),
+        16_225 => None,
+        n => panic!("unexpected signature length {n}"),
+    }
+}
+
+fn pay(w: &Wallet, chain: &Chain) -> Transaction {
+    w.pay(chain, other(), 10 * COIN, 1_000).unwrap()
+}
+
+/// A wallet with no signing state, as after any seed-only restore, never
+/// signs with a leaf: it can't know which leaves its other copies
+/// released.
+#[test]
+fn a_wallet_without_signing_state_signs_statelessly() {
+    let w = Wallet::from_seed(SEED, HYBRID);
+    let mut chain = chain_paying(w.primary_address(), 1);
+    let tx = pay(&w, &chain);
+    assert_eq!(leaf_of(&tx), None);
+    assert_eq!(chain.check_transaction(&tx), Ok(1_000));
+}
+
+/// With durable state, each payment reserves a fresh leaf before signing.
+/// A signature released and abandoned, or a restart before anything was
+/// broadcast, still counts: a restarted wallet never offers that leaf
+/// again.
+#[test]
+fn abandoned_payments_and_restarts_never_reuse_a_leaf() {
+    let dir = state_dir("abandon");
+    let path = dir.join("signing-state");
+    let mut w = Wallet::from_seed(SEED, HYBRID);
+    w.attach_signing_state(SigningState::create(&path).unwrap());
+    let mut chain = chain_paying(w.primary_address(), 1);
+    let t1 = pay(&w, &chain);
+    let t2 = pay(&w, &chain); // abandoned: never broadcast
+    assert_eq!((leaf_of(&t1), leaf_of(&t2)), (Some(0), Some(1)));
+    assert_eq!(chain.check_transaction(&t1), Ok(1_000));
+    drop(w);
+    // Restart: the same seed and the same state.
+    let mut w = Wallet::from_seed(SEED, HYBRID);
+    w.attach_signing_state(SigningState::open(&path).unwrap());
+    assert_eq!(leaf_of(&pay(&w, &chain)), Some(2));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A reorg frees a leaf in consensus, but never in the wallet: after the
+/// spend that used it is reorganised out, and a restart, the wallet still
+/// skips it.
+#[test]
+fn a_reorg_and_restart_never_free_a_leaf_in_the_wallet() {
+    let dir = state_dir("reorg");
+    let path = dir.join("signing-state");
+    let mut w = Wallet::from_seed(SEED, HYBRID);
+    w.attach_signing_state(SigningState::create(&path).unwrap());
+    let mut chain = chain_paying(w.primary_address(), 1);
+    let t1 = pay(&w, &chain);
+    assert_eq!(leaf_of(&t1), Some(0));
+    let pk = t1.inputs[0].witness.public_key.clone();
+    let fork = chain.tip();
+    let b1 = block_on(&chain, fork, vec![t1], 0);
+    chain.submit_block(b1, None).unwrap();
+    assert!(chain.is_leaf_used(&pk, 0));
+    let c1 = block_on(&chain, fork, vec![], 1);
+    chain.submit_block(c1.clone(), None).unwrap();
+    let c2 = block_on(&chain, c1.hash(), vec![], 1);
+    chain.submit_block(c2, None).unwrap();
+    assert!(!chain.is_leaf_used(&pk, 0), "consensus freed the leaf");
+    drop(w);
+    let mut w = Wallet::from_seed(SEED, HYBRID);
+    w.attach_signing_state(SigningState::open(&path).unwrap());
+    assert_eq!(leaf_of(&pay(&w, &chain)), Some(1), "the wallet did not");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Wallet instances sharing one state never get the same leaf, even
+/// signing at once from several threads.
+#[test]
+fn instances_sharing_state_never_share_a_leaf() {
+    let dir = state_dir("shared");
+    let path = dir.join("signing-state");
+    SigningState::create(&path).unwrap();
+    let id = key().public_key().one_time_key_id().unwrap();
+    let mut leaves: Vec<u32> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let path = &path;
+                s.spawn(move || {
+                    let state = SigningState::open(path).unwrap();
+                    (0..25)
+                        .map(|_| state.reserve(&id, 1024).unwrap().unwrap())
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect()
+    });
+    leaves.sort();
+    assert_eq!(leaves, (0..100).collect::<Vec<u32>>());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Past leaf 1,023 the wallet signs with the fallback by itself.
+#[test]
+fn an_exhausted_tree_falls_back() {
+    let dir = state_dir("exhaust");
+    let path = dir.join("signing-state");
+    let state = SigningState::create(&path).unwrap();
+    let w0 = Wallet::from_seed(SEED, HYBRID);
+    let chain = chain_paying(w0.primary_address(), 1);
+    // The wallet's key is the primary key derived from SEED; reserve all
+    // but its last leaf.
+    let pk = pay(&w0, &chain).inputs[0].witness.public_key.clone();
+    let id = pk.one_time_key_id().unwrap();
+    for q in 0..1023 {
+        assert_eq!(state.reserve(&id, 1024).unwrap(), Some(q));
+    }
+    let mut w = Wallet::from_seed(SEED, HYBRID);
+    w.attach_signing_state(state);
+    assert_eq!(leaf_of(&pay(&w, &chain)), Some(1023));
+    assert_eq!(leaf_of(&pay(&w, &chain)), None, "exhausted: the fallback");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// State is never silently recreated, and a wallet whose state can't be
+/// read or written signs statelessly.
+#[test]
+fn missing_corrupt_or_unwritable_state_means_the_fallback() {
+    let dir = state_dir("broken");
+    let path = dir.join("signing-state");
+    assert!(SigningState::open(&path).is_err(), "missing");
+    let state = SigningState::create(&path).unwrap();
+    assert!(SigningState::create(&path).is_err(), "never recreated");
+    // One reservation, then a stored counter altered: the lengths stay
+    // valid, so only the checksum can tell.
+    let id = key().public_key().one_time_key_id().unwrap();
+    assert_eq!(state.reserve(&id, 1024).unwrap(), Some(0));
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[8 + 4 + 64] ^= 1;
+    let corrupt = dir.join("corrupt");
+    std::fs::write(&corrupt, &bytes).unwrap();
+    assert!(SigningState::open(&corrupt).is_err(), "corrupt");
+    // Attached, then its directory removed: reservations fail, so the
+    // payment is signed with the fallback.
+    let mut w = Wallet::from_seed(SEED, HYBRID);
+    w.attach_signing_state(SigningState::open(&path).unwrap());
+    let chain = chain_paying(w.primary_address(), 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(leaf_of(&pay(&w, &chain)), None);
+    w.detach_signing_state();
+    assert_eq!(leaf_of(&pay(&w, &chain)), None);
 }
 
 #[test]
@@ -339,4 +486,47 @@ fn mainnet_allows_the_hybrid_but_not_as_a_p2p_identity() {
     let mut bad = Params::regtest();
     bad.p2p_identity_scheme = HYBRID;
     assert!(bad.validate().is_err());
+}
+
+/// A one-input, two-output payment's size on the wire under each
+/// signature path (PR #13 review): what throughput depends on.
+#[test]
+fn payment_sizes_by_signature_path() {
+    let slh = KeyPair::from_seed(SigScheme::SlhDsaShake192s, b"size");
+    let size = |pk: &bqpcoin::crypto::PublicKey, sig: Vec<u8>| {
+        Transaction {
+            version: 1,
+            claim: None,
+            inputs: vec![TxIn {
+                prev: OutPoint {
+                    txid: Hash512([1; 64]),
+                    index: 0,
+                },
+                witness: Witness {
+                    public_key: pk.clone(),
+                    signature: sig,
+                },
+            }],
+            outputs: vec![
+                TxOut {
+                    value: COIN,
+                    address: other(),
+                };
+                2
+            ],
+            lock_time: 0,
+        }
+        .to_bytes()
+        .len()
+    };
+    let s192 = size(slh.public_key(), slh.sign(b"m"));
+    let lms = size(key().public_key(), key().sign_one_time(0, b"m").unwrap());
+    let fallback = size(key().public_key(), key().sign(b"m"));
+    println!(
+        "1-in/2-out payment: 192s {s192} B, hybrid one-time {lms} B, hybrid fallback {fallback} B; \
+         {:.2}x the payments per block",
+        s192 as f64 / lms as f64
+    );
+    assert_eq!(fallback - s192, 48 + 1, "the LMS key and the tag byte");
+    assert!(s192 as f64 / lms as f64 > 13.0);
 }
