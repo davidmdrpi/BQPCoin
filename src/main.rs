@@ -29,7 +29,7 @@ USAGE:
 
     Wallet and co-signing (talk to a running node over its RPC; give the
     node's --datadir, which holds the cookie, and --network if not regtest):
-    bqpcoin wallet create [--scheme S] | restore SEED_HEX [--scheme S]
+    bqpcoin wallet create [--scheme S] | restore [--seed-file F] [--keys N] [--scheme S]
                    | unlock [SECONDS] | lock | info | address | balance
                    | unspent | seed
     bqpcoin send ADDRESS AMOUNT [--fee N]
@@ -37,15 +37,17 @@ USAGE:
                    | preimage HEX | preimages | sweep OUTPOINT ADDRESS [--fee N]
     bqpcoin partial create INPUTS OUTPUTS | sign P | release P INPUT
                    | combine P P... | decode P | finalize P [--no-broadcast]
-    bqpcoin claim  --snapshot FILE --key WIF|HEX --to ADDRESS [--fee N] [--dry-run]
+    bqpcoin claim  --snapshot FILE [--key-file F] --to ADDRESS [--fee N] [--dry-run]
     bqpcoin rpc    METHOD [ARG...]          (any method; `rpc help` lists them)
       common:      [--datadir DIR] [--rpc HOST:PORT] [--network regtest|main]
 
     AMOUNT is in base units (1 coin = 100000000), or coins with a decimal
     point (1.5). P is a partial transaction: hex, @FILE, or - for stdin.
     INPUTS is JSON [[\"TXID:INDEX\", CLAUSE], ...]; OUTPUTS is JSON
-    [[\"ADDRESS\", AMOUNT], ...]. Passphrases are read from the
-    BQPCOIN_PASSPHRASE environment variable, else from standard input.
+    [[\"ADDRESS\", AMOUNT], ...]. Secrets are never arguments: a restored
+    seed and a claim's Bitcoin key (WIF or hex) come from the file option or
+    standard input, and passphrases from BQPCOIN_PASSPHRASE or standard
+    input (after the seed or key).
     With --datadir the node serves its RPC (default port: P2P port + 1) and
     keeps its wallet there, encrypted under the passphrase.
 
@@ -558,16 +560,35 @@ mod client {
         text.trim().to_string()
     }
 
-    fn passphrase() -> String {
-        if let Ok(p) = std::env::var("BQPCOIN_PASSPHRASE") {
-            return p;
-        }
-        eprint!("passphrase: ");
+    /// The next line of standard input, for a secret: never an argument,
+    /// which shell history and the process list would keep. (Typed at a
+    /// terminal it is echoed; pipe it in, or use the file options.)
+    fn secret_line(prompt: &str) -> String {
+        eprint!("{prompt}: ");
         let mut line = String::new();
         std::io::stdin()
             .read_line(&mut line)
             .unwrap_or_else(|e| die(e));
+        eprintln!();
         line.trim_end_matches(['\r', '\n']).to_string()
+    }
+
+    /// A secret from `--<name>-file FILE` if given, else standard input.
+    fn secret(a: &Args, file_flag: &str, prompt: &str) -> String {
+        match a.flags.get(file_flag) {
+            Some(f) => std::fs::read_to_string(f)
+                .unwrap_or_else(|e| die(format!("{f}: {e}")))
+                .trim()
+                .to_string(),
+            None => secret_line(prompt),
+        }
+    }
+
+    fn passphrase() -> String {
+        if let Ok(p) = std::env::var("BQPCOIN_PASSPHRASE") {
+            return p;
+        }
+        secret_line("passphrase")
     }
 
     fn json_arg(s: &str, what: &str) -> Value {
@@ -595,7 +616,7 @@ mod client {
                 print(&connect(&a).call(&method, json!(params)));
             }
             "wallet" => {
-                let a = parse(args, &["--scheme"], &[]);
+                let a = parse(args, &["--scheme", "--seed-file", "--keys"], &[]);
                 let c = connect(&a);
                 let scheme = a.flags.get("--scheme").cloned();
                 let v = match pos(&a, 0, "a wallet command").as_str() {
@@ -607,10 +628,19 @@ mod client {
                         );
                         v
                     }
-                    "restore" => c.call(
-                        "restorewallet",
-                        json!([pos(&a, 1, "SEED_HEX"), passphrase(), scheme]),
-                    ),
+                    "restore" => {
+                        if a.positional.len() > 1 {
+                            die(
+                                "give the seed on standard input or with --seed-file, never as an argument",
+                            );
+                        }
+                        let seed = secret(&a, "--seed-file", "seed (hex)");
+                        let keys: Option<u64> = a
+                            .flags
+                            .get("--keys")
+                            .map(|k| k.parse().unwrap_or_else(|_| die("bad --keys")));
+                        c.call("restorewallet", json!([seed, passphrase(), scheme, keys]))
+                    }
                     "unlock" => {
                         let secs: u64 = a
                             .positional
@@ -700,7 +730,7 @@ mod client {
         use bqpcoin::claim_tool::*;
         let a = parse(
             args,
-            &["--snapshot", "--key", "--to", "--fee"],
+            &["--snapshot", "--key-file", "--to", "--fee", "--key"],
             &["--dry-run"],
         );
         let need = |f: &str| {
@@ -723,8 +753,15 @@ mod client {
         let entries =
             decode_snapshot(&std::fs::read(&file).unwrap_or_else(|e| die(format!("{file}: {e}"))))
                 .unwrap_or_else(|e| die(format!("{file}: {e:?}")));
-        let k = parse_secret_key(&need("--key"))
-            .unwrap_or_else(|| die("--key: not a WIF or hex secp256k1 private key"));
+        if a.flags.contains_key("--key") {
+            die("give the key on standard input or with --key-file, never as an argument");
+        }
+        let k = parse_secret_key(&secret(
+            &a,
+            "--key-file",
+            "Bitcoin private key (WIF or hex)",
+        ))
+        .unwrap_or_else(|| die("not a WIF or hex secp256k1 private key"));
         let to = Address::decode(&need("--to")).unwrap_or_else(|| die("--to: not an address"));
         let fee = a
             .flags

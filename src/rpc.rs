@@ -39,6 +39,20 @@ use crate::wallet_file::{KdfParams, WalletFile, WalletFileError};
 
 /// The fee `send` pays when none is given.
 pub const DEFAULT_FEE: Amount = 10_000;
+/// Unused receiving keys a restore derives past the last one holding
+/// funds before it stops looking.
+pub const RESTORE_GAP: u32 = 20;
+
+/// The scheme of a new wallet when none is given: SLH-DSA-SHAKE-256s
+/// (category 5, the documented main-network default), or the fast
+/// 128f on regtest.
+pub fn default_wallet_scheme(params: &crate::params::Params) -> SigScheme {
+    if params.network.ends_with("regtest") {
+        SigScheme::SlhDsaShake128f
+    } else {
+        SigScheme::SlhDsaShake256s
+    }
+}
 /// Request bodies at most (claim proofs and partial transactions are
 /// large, hex doubles them).
 const MAX_BODY: usize = 64 * 1024 * 1024;
@@ -555,7 +569,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ("getrawmempool", ""),
     ("generatetoaddress", "count address (regtest only)"),
     ("createwallet", "passphrase [scheme]"),
-    ("restorewallet", "seed_hex passphrase [scheme]"),
+    ("restorewallet", "seed_hex passphrase [scheme] [keys]"),
     ("walletpassphrase", "passphrase seconds"),
     ("walletlock", ""),
     ("getwalletinfo", ""),
@@ -647,22 +661,25 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
             Ok(json!(hashes))
         }
         "createwallet" | "restorewallet" => {
-            let (pass, s, sch) = if method == "createwallet" {
-                (p.str(0, "passphrase")?, None, p.opt_str(1, "scheme")?)
+            let (pass, s, sch, at_least) = if method == "createwallet" {
+                (p.str(0, "passphrase")?, None, p.opt_str(1, "scheme")?, 0)
             } else {
                 (
                     p.str(1, "passphrase")?,
                     Some(seed(p.str(0, "seed")?)?),
                     p.opt_str(2, "scheme")?,
+                    p.opt_u64(3, "keys")?.unwrap_or(0).min(100_000) as u32,
                 )
             };
-            let allowed = node.with_state(|s| s.chain.params().allowed_schemes.clone());
+            let (allowed, default) = node.with_state(|s| {
+                (
+                    s.chain.params().allowed_schemes.clone(),
+                    default_wallet_scheme(s.chain.params()),
+                )
+            });
             let sch = match sch {
                 Some(x) => scheme(x)?,
-                None => *allowed
-                    .iter()
-                    .find(|s| !s.is_stateful())
-                    .ok_or_else(|| err(codes::MISC, "no stateless scheme allowed"))?,
+                None => default,
             };
             if !allowed.contains(&sch) {
                 return Err(params_err(format!(
@@ -675,7 +692,13 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
                 return Err(err(codes::WALLET, "a wallet exists"));
             }
             let new = match s {
-                Some(seed) => Wallet::from_seed(seed, sch),
+                // The seed doesn't say how many addresses were handed out:
+                // derive until RESTORE_GAP in a row hold nothing.
+                Some(seed) => {
+                    let mut w = Wallet::from_seed(seed, sch);
+                    node.with_state(|s| w.discover(&s.chain, RESTORE_GAP, at_least))?;
+                    w
+                }
                 // Only a new seed can have signing state: its keys have
                 // never signed.
                 None if sch.is_stateful() => {
@@ -690,6 +713,7 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
                 "scheme": sch.short_name(),
                 "one_time_signing": new.has_signing_state(),
                 "seed": if method == "createwallet" { Some(to_hex(&new.seed()?)) } else { None },
+                "keys": new.addresses().len(),
             });
             w.install(new, pass)?;
             Ok(out)
@@ -702,8 +726,12 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
                 .loaded
                 .as_mut()
                 .ok_or_else(|| err(codes::NO_WALLET, "no wallet"))?;
+            // Always check the passphrase: a wrong one must not extend an
+            // unlocked session either.
             if wallet.is_locked() {
                 file.unlock(wallet, pass.as_bytes())?;
+            } else {
+                file.verify(&wallet.id(), pass.as_bytes())?;
             }
             w.relock_at = Some(Instant::now() + Duration::from_secs(secs));
             Ok(Value::Null)
@@ -763,10 +791,14 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
             let to = address(p.str(0, "address")?)?;
             let amount = p.u64(1, "amount")?;
             let fee = p.opt_u64(2, "fee")?.unwrap_or(DEFAULT_FEE);
+            // The wallet stays locked (as a mutex) through submission, so
+            // concurrent sends select coins one after the other, each seeing
+            // the pool's pending spends.
             let w = wallet();
             let wallet = w.get()?;
-            let tx = node.with_state(|s| wallet.pay(&s.chain, to, amount, fee))?;
-            drop(w);
+            let tx = node.with_state(|s| {
+                wallet.pay_excluding(&s.chain, &|op| s.mempool.spends(op), to, amount, fee)
+            })?;
             submit(node, tx)
         }
         "dumpseed" => Ok(json!(to_hex(&wallet().get()?.seed()?))),
@@ -848,8 +880,13 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
             let fee = p.opt_u64(2, "fee")?.unwrap_or(DEFAULT_FEE);
             let w = wallet();
             let wallet = w.get()?;
+            if node.with_state(|s| s.mempool.spends(&op)) {
+                return Err(err(
+                    codes::WALLET,
+                    "a pending transaction already spends it",
+                ));
+            }
             let tx = node.with_state(|s| wallet.sweep_policy(&s.chain, op, to, fee))?;
-            drop(w);
             submit(node, tx)
         }
         "partialcreate" => {
@@ -981,6 +1018,14 @@ pub fn call(
     method: &str,
     params: Value,
 ) -> Result<Value, RpcError> {
+    // The cookie and the request (passphrases, seeds) travel in the clear:
+    // never off this machine.
+    if !addr.ip().is_loopback() {
+        return Err(err(
+            codes::TRANSPORT,
+            format!("refusing to send RPC credentials to {addr}: loopback addresses only"),
+        ));
+    }
     let transport = |e: io::Error| err(codes::TRANSPORT, format!("RPC connection failed: {e}"));
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(10)).map_err(transport)?;
     s.set_read_timeout(Some(Duration::from_secs(600)))

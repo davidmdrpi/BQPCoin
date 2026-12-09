@@ -357,7 +357,10 @@ are clients of it.
   A request's head is read within a 16 KiB budget (each line bounded),
   and its body (at most 64 MiB, for hex claim proofs and partial
   transactions) only after authentication; at most 16 connections at
-  once.
+  once. The **client** (`rpc::call`, so the CLI and any library caller)
+  refuses a non-loopback address before connecting: the cookie and
+  requests (passphrases, seeds) travel as plain HTTP, never off the
+  machine.
 * **The wallet file** (`src/wallet_file.rs`, `<datadir>/wallet.dat`):
   * a **public section** in the clear: scheme, wallet ID and fingerprint,
     derived public keys, tracked descriptors, the hashes of known
@@ -377,7 +380,8 @@ are clients of it.
     owner-only.
 * **Locking.** `walletpassphrase` unlocks for a number of seconds, then the
   node locks the wallet again by itself (seed, key pairs, preimages and
-  the sealing key dropped and zeroed). While locked, anything needing the
+  the sealing key dropped and zeroed). The passphrase is checked every
+  time, so a wrong one can't extend an unlocked session either. While locked, anything needing the
   seed (new keys, signing, preimages, the seed itself) returns
   `WalletLocked`; a descriptor whose keys the wallet already has imports
   and saves while locked.
@@ -386,17 +390,34 @@ are clients of it.
   it, the only way state is ever created (§2); the node reattaches it at
   start if it is live and the wallet's own. A restored wallet has none
   and signs with its fallback.
+* **New wallets** default to SLH-DSA-SHAKE-256s (category 5) on mainnet,
+  and 128f on regtest; a scheme the network doesn't allow is refused.
+* **Restoring from the seed.** The seed doesn't say how many addresses were
+  handed out, so `restorewallet` derives receiving keys until 20 in a row
+  hold no unspent output, and further with its `keys` parameter (for
+  wallets that handed out more than 20 unfunded addresses in a row).
+  Policy keys come back with their descriptors (§2b).
+* **Payments in a row.** `send` never selects an output a pooled
+  transaction already spends, and holds the wallet through submission, so
+  a second payment before the first confirms uses other coins instead of
+  signing a conflict (which, for a stateful wallet, would spend a
+  one-time leaf for nothing).
 * **Methods.** Node: `getinfo`, `sendrawtransaction`, `getrawmempool`,
   `generatetoaddress` (regtest only). Wallet: `createwallet` (returns the
-  seed once, to back up), `restorewallet`, `walletpassphrase`,
-  `walletlock`, `getwalletinfo`, `getnewaddress`, `getbalance`,
-  `listunspent`, `send`, `dumpseed`. Policies: `newpolicykey`,
+  seed once, to back up), `restorewallet` (seed, passphrase, scheme,
+  `keys`), `walletpassphrase`, `walletlock`, `getwalletinfo`,
+  `getnewaddress`, `getbalance`, `listunspent`, `send`, `dumpseed`. Policies: `newpolicykey`,
   `importdescriptor`, `listdescriptors`, `listpolicycoins`, `addpreimage`,
   `dumppreimages`, `sweeppolicy`. Co-signing: `partialcreate`,
   `partialsign`, `partialrelease` (the explicit preimage release, §2b),
   `partialcombine`, `partialdecode`, `partialfinalize`. Amounts are
   integers in base units; transactions and partial transactions travel
   as hex.
+* **Secrets never on the command line.** Arguments are kept by shell
+  history and shown in the process list, so the CLI reads a restored seed
+  (`wallet restore`) and a claim's Bitcoin key from a file option
+  (`--seed-file`, `--key-file`) or standard input, and refuses them as
+  arguments; passphrases come from `BQPCOIN_PASSPHRASE` or standard input.
 * **Claims** (`src/claim_tool.rs`, `bqpcoin claim`): the snapshot's entries
   as a file (`BQPSNAP1`), a Bitcoin private key as WIF or hex. The tool
   finds every entry the key determines in each format (compressed and
@@ -415,14 +436,19 @@ is fixed per wallet file; changing the passphrase means a new file.
 everything secret, wrong passphrases, no secret in the clear, owner-only
 permissions, tampered sections, a secret section moved under another
 wallet, saving locked and unlocked, unlock checking the seed against the
-stored keys); `tests/rpc.rs` (the cookie, JSON-RPC errors, loopback only,
-an unauthenticated request answered without reading its body, the
-wallet's create/lock/unlock/relock/restart/restore cycle and payments,
-and three nodes co-signing a 2-of-3 over the RPC); `tests/claim_tool.rs`
+stored keys); `tests/rpc.rs` (the cookie, JSON-RPC errors, loopback only
+for the server and the client, an unauthenticated request answered
+without reading its body, the wallet's create/lock/unlock/relock/restart
+cycle with a wrong passphrase unable to renew it, two payments before
+either confirms, the mainnet default scheme, a restore finding a later
+address's funds and spending them (and `keys` past the gap), and three
+nodes co-signing a 2-of-3 over the RPC); `tests/claim_tool.rs`
 (the Bitcoin wiki's WIF vectors, snapshot files, a key's entries in every
 format, claims built for the right snapshot and accepted); `tests/cli.rs`
 (the binary: a node with its RPC and a regtest snapshot, driven by the
-wallet, send, rpc and claim subcommands, four outputs claimed). Each
+wallet, send, rpc and claim subcommands, four outputs claimed with the
+key on standard input and `--key` refused, then a second node restoring
+the wallet from a seed on standard input to the same balance). Each
 guarantee's test fails without it (checked by mutation).
 
 ## 3. Throughput and signature aggregation **[open: aggregation measured, not viable as designed]**

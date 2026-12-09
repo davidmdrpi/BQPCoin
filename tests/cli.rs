@@ -19,6 +19,7 @@ struct NodeProc {
     child: Child,
     dir: PathBuf,
     rpc: String,
+    p2p: String,
 }
 
 impl Drop for NodeProc {
@@ -29,7 +30,7 @@ impl Drop for NodeProc {
     }
 }
 
-fn start(dir: &Path, snapshot: &Path) -> NodeProc {
+fn start(dir: &Path, snapshot: &Path, extra: &[&str]) -> NodeProc {
     let mut child = Command::new(BIN)
         .args([
             "node",
@@ -44,16 +45,22 @@ fn start(dir: &Path, snapshot: &Path) -> NodeProc {
         .arg(dir)
         .arg("--snapshot")
         .arg(snapshot)
+        .args(extra)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
     let mut out = BufReader::new(child.stdout.take().unwrap()).lines();
-    let mut rpc = None;
+    let (mut rpc, mut p2p) = (None, None);
     for line in out.by_ref() {
         let line = line.unwrap();
         if let Some(a) = line.strip_prefix("rpc") {
             rpc = Some(a.trim().to_string());
+        }
+        if let Some(a) = line.strip_prefix("listening") {
+            p2p = Some(a.trim().to_string());
+        }
+        if rpc.is_some() && p2p.is_some() {
             break;
         }
     }
@@ -63,21 +70,41 @@ fn start(dir: &Path, snapshot: &Path) -> NodeProc {
         child,
         dir: dir.to_path_buf(),
         rpc: rpc.expect("the node printed its RPC address"),
+        p2p: p2p.expect("the node printed its P2P address"),
     }
 }
 
 impl NodeProc {
-    /// Run a client subcommand; its standard output, or panic.
-    fn cli(&self, args: &[&str]) -> String {
-        let out = Command::new(BIN)
+    /// Run a client subcommand with `input` on its standard input.
+    fn run(&self, args: &[&str], input: &str) -> std::process::Output {
+        use std::io::Write;
+        let mut child = Command::new(BIN)
             .args(args)
             .arg("--datadir")
             .arg(&self.dir)
             .args(["--rpc", &self.rpc])
             .env("BQPCOIN_PASSPHRASE", "a long passphrase")
-            .stdin(Stdio::null())
-            .output()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    /// Run a client subcommand; its standard output, or panic.
+    fn cli(&self, args: &[&str]) -> String {
+        self.cli_in(args, "")
+    }
+
+    fn cli_in(&self, args: &[&str], input: &str) -> String {
+        let out = self.run(args, input);
         assert!(
             out.status.success(),
             "{args:?}: {}",
@@ -121,7 +148,7 @@ fn the_cli_drives_a_wallet_payments_and_claims() {
     let snapshot =
         std::env::temp_dir().join(format!("bqpcoin-cli-{}.snap", u64::from_le_bytes(rnd)));
     std::fs::write(&snapshot, encode_snapshot(&entries)).unwrap();
-    let node = start(&dir.join("node"), &snapshot);
+    let node = start(&dir.join("node"), &snapshot, &[]);
 
     let created = node.json(&["wallet", "create"]);
     assert_eq!(created["seed"].as_str().unwrap().len(), 128);
@@ -139,17 +166,19 @@ fn the_cli_drives_a_wallet_payments_and_claims() {
     let pool = node.json(&["rpc", "getrawmempool"]);
     assert!(pool.as_array().unwrap().contains(&Value::String(txid)));
     // Claim all four outputs of the Bitcoin key to the wallet.
-    let claimed = node.cli(&[
-        "claim",
-        "--snapshot",
-        snapshot.to_str().unwrap(),
-        "--key",
-        WIF,
-        "--to",
-        &addr,
-        "--fee",
-        "1000",
-    ]);
+    // The key on standard input: never an argument, which `--key` is
+    // refused as.
+    let snap = snapshot.to_str().unwrap();
+    let refused = node.run(
+        &["claim", "--snapshot", snap, "--key", WIF, "--to", &addr],
+        "",
+    );
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("never as an argument"));
+    let claimed = node.cli_in(
+        &["claim", "--snapshot", snap, "--to", &addr, "--fee", "1000"],
+        &format!("{WIF}\n"),
+    );
     assert_eq!(claimed.lines().count(), 4, "{claimed}");
     assert_eq!(
         node.json(&["rpc", "getrawmempool"])
@@ -162,24 +191,44 @@ fn the_cli_drives_a_wallet_payments_and_claims() {
     let after: u64 = node.cli(&["wallet", "balance"]).parse().unwrap();
     // Paid out 1.5 coins and 2,000 in fees; claimed 4 coins less 4,000.
     assert_eq!(after, before - 150_000_000 - 2_000 + 4 * COIN - 4_000);
-    // Claiming again is refused: the entries are claimed.
-    let again = Command::new(BIN)
-        .args([
+    // Claiming again (the key from a file) is refused: the entries are
+    // claimed.
+    let key_file = dir.join("key");
+    std::fs::write(&key_file, KEY).unwrap();
+    let again = node.run(
+        &[
             "claim",
             "--snapshot",
-            snapshot.to_str().unwrap(),
-            "--key",
-            KEY,
+            snap,
+            "--key-file",
+            key_file.to_str().unwrap(),
             "--to",
             &addr,
-        ])
-        .arg("--datadir")
-        .arg(&node.dir)
-        .args(["--rpc", &node.rpc])
-        .output()
-        .unwrap();
+        ],
+        "",
+    );
     assert!(!again.status.success());
     assert!(String::from_utf8_lossy(&again.stderr).contains("rejected"));
+    // A second node, synced from the first, restores the wallet from its
+    // seed on standard input (never an argument), funds on its second
+    // address included.
+    let seed = created["seed"].as_str().unwrap().to_string();
+    let other = start(&dir.join("node2"), &snapshot, &["--connect", &node.p2p]);
+    let height = node.json(&["rpc", "getinfo"])["height"].clone();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while other.json(&["rpc", "getinfo"])["height"] != height {
+        assert!(std::time::Instant::now() < deadline, "sync");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    assert!(
+        !other
+            .run(&["wallet", "restore", &seed], "")
+            .status
+            .success()
+    );
+    other.cli_in(&["wallet", "restore"], &format!("{seed}\n"));
+    let restored: u64 = other.cli(&["wallet", "balance"]).parse().unwrap();
+    assert_eq!(restored, after);
     // Without the node's datadir there is no cookie.
     let lost = Command::new(BIN)
         .args([

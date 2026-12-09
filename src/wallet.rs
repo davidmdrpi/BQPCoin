@@ -779,6 +779,32 @@ impl Wallet {
         }
     }
 
+    /// Derive receiving keys until `gap` consecutive indices hold no
+    /// unspent output, as a restored wallet must: the seed alone doesn't
+    /// say how many addresses were handed out. Keys up to `at_least` are
+    /// derived regardless. Returns how many keys the wallet has.
+    pub fn discover(&mut self, chain: &Chain, gap: u32, at_least: u32) -> Result<u32, WalletError> {
+        let mut last_used: Option<u32> = None;
+        let mut index = 0u32;
+        loop {
+            let end = match last_used {
+                Some(u) => u.saturating_add(gap).max(at_least),
+                None => gap.saturating_sub(1).max(at_least),
+            };
+            if index > end {
+                break;
+            }
+            self.derive(index)?;
+            let addr = self.pubs[&index].address();
+            let one: HashSet<Address> = [addr].into_iter().collect();
+            if chain.utxos_for(&one).next().is_some() {
+                last_used = Some(index);
+            }
+            index += 1;
+        }
+        Ok(self.pubs.len() as u32)
+    }
+
     pub fn primary_address(&self) -> Address {
         self.pubs[&0].address()
     }
@@ -819,11 +845,27 @@ impl Wallet {
         amount: Amount,
         fee: Amount,
     ) -> Result<Transaction, WalletError> {
+        self.pay_excluding(chain, &|_| false, to, amount, fee)
+    }
+
+    /// [`Self::pay`], never selecting an output `pending` says is already
+    /// spent (by a pooled transaction): a second payment before the first
+    /// confirms uses other coins, rather than signing (and spending
+    /// one-time leaves on) a conflict.
+    pub fn pay_excluding(
+        &self,
+        chain: &Chain,
+        pending: &dyn Fn(&OutPoint) -> bool,
+        to: Address,
+        amount: Amount,
+        fee: Amount,
+    ) -> Result<Transaction, WalletError> {
         self.secrets()?;
         let needed = amount
             .checked_add(fee)
             .ok_or(WalletError::Partial(PartialError::Amounts))?;
         let mut coins = self.spendable(chain);
+        coins.retain(|(op, _)| !pending(op));
         coins.sort_by_key(|(_, o)| std::cmp::Reverse(o.value));
         let mut selected = vec![];
         let mut total = 0;

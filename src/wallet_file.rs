@@ -240,27 +240,50 @@ impl WalletFile {
         ))
     }
 
+    /// The key `passphrase` derives and the secret section it opens, for
+    /// the wallet with ID `id`; `WrongPassphrase` if it doesn't open.
+    fn open_secrets(
+        &self,
+        id: &Hash512,
+        passphrase: &[u8],
+    ) -> Result<([u8; 32], Vec<u8>), WalletFileError> {
+        let mut key = derive_key(passphrase, &self.salt, self.kdf)?;
+        if self.sealed.len() < 12 {
+            return Err(WalletFileError::Corrupt("secret section"));
+        }
+        let (nonce, ct) = self.sealed.split_at(12);
+        let aead = ChaCha20Poly1305::new_from_slice(&key).expect("32-byte key");
+        match aead.decrypt(
+            &Nonce::from(<[u8; 12]>::try_from(nonce).unwrap()),
+            Payload {
+                msg: ct,
+                aad: &aad(id, self.kdf, &self.salt),
+            },
+        ) {
+            Ok(plain) => Ok((key, plain)),
+            Err(_) => {
+                key.iter_mut().for_each(|b| *b = 0);
+                Err(WalletFileError::WrongPassphrase)
+            }
+        }
+    }
+
+    /// Check `passphrase` without changing anything: whether it opens the
+    /// secret section of the wallet with ID `id`.
+    pub fn verify(&self, id: &Hash512, passphrase: &[u8]) -> Result<(), WalletFileError> {
+        let (mut key, mut plain) = self.open_secrets(id, passphrase)?;
+        key.iter_mut().for_each(|b| *b = 0);
+        plain.iter_mut().for_each(|b| *b = 0);
+        Ok(())
+    }
+
     /// Unlock `wallet` (opened from this file) with `passphrase`.
     pub fn unlock(
         &mut self,
         wallet: &mut Wallet,
         passphrase: &[u8],
     ) -> Result<(), WalletFileError> {
-        let key = derive_key(passphrase, &self.salt, self.kdf)?;
-        if self.sealed.len() < 12 {
-            return Err(WalletFileError::Corrupt("secret section"));
-        }
-        let (nonce, ct) = self.sealed.split_at(12);
-        let aead = ChaCha20Poly1305::new_from_slice(&key).expect("32-byte key");
-        let mut plain = aead
-            .decrypt(
-                &Nonce::from(<[u8; 12]>::try_from(nonce).unwrap()),
-                Payload {
-                    msg: ct,
-                    aad: &aad(&wallet.id(), self.kdf, &self.salt),
-                },
-            )
-            .map_err(|_| WalletFileError::WrongPassphrase)?;
+        let (key, mut plain) = self.open_secrets(&wallet.id(), passphrase)?;
         let result = (|| {
             if plain.len() < 64 || !(plain.len() - 64).is_multiple_of(32) {
                 return Err(WalletFileError::Corrupt("secret section"));
@@ -275,7 +298,11 @@ impl WalletFile {
                 .map_err(WalletFileError::Wallet)
         })();
         plain.iter_mut().for_each(|b| *b = 0);
-        result?;
+        if let Err(e) = result {
+            let mut key = key;
+            key.iter_mut().for_each(|b| *b = 0);
+            return Err(e);
+        }
         self.key = Some(key);
         Ok(())
     }

@@ -22,7 +22,10 @@ fn dir(tag: &str) -> PathBuf {
 }
 
 fn node(tag: &str) -> Arc<Node> {
-    let params = Params::regtest();
+    node_on(tag, Params::regtest())
+}
+
+fn node_on(tag: &str, params: Params) -> Arc<Node> {
     let id = KeyPair::from_seed(params.p2p_identity_scheme, tag.as_bytes());
     let mut c = NodeConfig::new(params, id);
     c.listen = Some("127.0.0.1:0".parse().unwrap());
@@ -171,6 +174,15 @@ fn the_wallet_locks_unlocks_relocks_and_survives_a_restart() {
         codes::WRONG_PASSPHRASE
     );
     r.ok("walletpassphrase", json!(["hunter2 hunter2", 60]));
+    // A wrong passphrase doesn't renew an unlocked session either.
+    assert_eq!(
+        r.code("walletpassphrase", json!(["nope", 100_000])),
+        codes::WRONG_PASSPHRASE
+    );
+    let left = r.ok("getwalletinfo", json!([]))["unlocked_for_secs"]
+        .as_u64()
+        .unwrap();
+    assert!(left <= 60, "{left}");
     assert_eq!(r.ok("dumpseed", json!([])), json!(seed));
     let second = r
         .ok("getnewaddress", json!([]))
@@ -178,10 +190,15 @@ fn the_wallet_locks_unlocks_relocks_and_survives_a_restart() {
         .unwrap()
         .to_string();
     let txid = r.ok("send", json!([payee, COIN, 2_000]));
-    assert!(n.with_state(|s| {
-        s.mempool
-            .contains(&Hash512::from_hex(txid.as_str().unwrap()).unwrap())
-    }));
+    // A second payment before the first confirms uses another coin
+    // rather than conflicting with it.
+    let txid2 = r.ok("send", json!([payee, COIN, 2_000]));
+    for t in [&txid, &txid2] {
+        assert!(n.with_state(|s| {
+            s.mempool
+                .contains(&Hash512::from_hex(t.as_str().unwrap()).unwrap())
+        }));
+    }
     // walletlock, then a short unlock that lapses by itself.
     r.ok("walletlock", json!([]));
     assert_eq!(r.code("getnewaddress", json!([])), codes::WALLET_LOCKED);
@@ -305,6 +322,87 @@ fn three_wallets_co_sign_a_policy_spend() {
             .unwrap()
             .is_empty()
     );
+    for d in dirs {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// The RPC client never sends credentials off loopback.
+#[test]
+fn the_client_talks_to_loopback_only() {
+    for a in ["10.0.0.1:8332", "192.0.2.1:1", "[2001:db8::1]:1"] {
+        let e = rpc::call(a.parse().unwrap(), "__cookie__:00", "getinfo", json!([])).unwrap_err();
+        assert_eq!(e.code, codes::TRANSPORT);
+        assert!(e.message.contains("loopback"), "{}", e.message);
+    }
+}
+
+/// A new mainnet wallet defaults to SLH-DSA-SHAKE-256s, and the chain's
+/// allowed schemes bound the choice.
+#[test]
+fn mainnet_wallets_default_to_256s() {
+    let n = node_on("rpc-mainnet", Params::mainnet());
+    let d = dir("mainnet");
+    let r = Rpc::start(&n, &d);
+    assert_eq!(
+        r.code("createwallet", json!(["pass", "128f"])),
+        codes::INVALID_PARAMS
+    );
+    assert_eq!(r.ok("createwallet", json!(["pass"]))["scheme"], "256s");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A restore finds funds on later addresses (within the gap of unused
+/// ones), and spends them; `keys` reaches beyond the gap.
+#[test]
+fn a_restore_finds_later_addresses_and_spends_from_them() {
+    let nodes: Vec<Arc<Node>> = (0..3).map(|i| node(&format!("rpc-restore-{i}"))).collect();
+    for i in 1..3 {
+        let a = nodes[0].local_addr().unwrap();
+        nodes[i].connect(a, Some(nodes[0].node_id())).unwrap();
+    }
+    let dirs: Vec<PathBuf> = (0..3).map(|i| dir(&format!("restore-{i}"))).collect();
+    let rpcs: Vec<Rpc> = (0..3).map(|i| Rpc::start(&nodes[i], &dirs[i])).collect();
+    let seed = rpcs[0].ok("createwallet", json!(["pass"]))["seed"].clone();
+    rpcs[0].ok("walletpassphrase", json!(["pass", 600]));
+    let addrs: Vec<String> = (0..30)
+        .map(|_| {
+            rpcs[0]
+                .ok("getnewaddress", json!([]))
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    // Index 3 (within the gap) and index 30 (past it) receive coinbases.
+    let payee = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"payee")
+        .address()
+        .to_string();
+    mine(&nodes[0], &addrs[2], 1);
+    mine(&nodes[0], &addrs[29], 1);
+    mine(&nodes[0], &payee, 2);
+    let h = nodes[0].tip().0;
+    for n in &nodes {
+        assert!(n.wait_until(Duration::from_secs(30), |s| s.chain.height() == h));
+    }
+    let subsidy = Params::regtest().subsidy(1);
+    let full = rpcs[0].ok("getbalance", json!([])).as_u64().unwrap();
+    assert_eq!(full, 2 * subsidy);
+    // Restored by gap: index 3 is found, index 30 isn't.
+    let restored = rpcs[1].ok("restorewallet", json!([seed, "other"]));
+    assert_eq!(restored["keys"], 4 + 20);
+    assert_eq!(
+        rpcs[1].ok("getbalance", json!([])).as_u64().unwrap(),
+        subsidy
+    );
+    // Restored with keys 31: both.
+    rpcs[2].ok("restorewallet", json!([seed, "other", null, 31]));
+    assert_eq!(rpcs[2].ok("getbalance", json!([])).as_u64().unwrap(), full);
+    // The restored wallet spends what it found.
+    rpcs[1].ok("walletpassphrase", json!(["other", 60]));
+    let txid = rpcs[1].ok("send", json!([payee, COIN]));
+    let txid = Hash512::from_hex(txid.as_str().unwrap()).unwrap();
+    assert!(nodes[1].with_state(|s| s.mempool.contains(&txid)));
     for d in dirs {
         let _ = std::fs::remove_dir_all(d);
     }

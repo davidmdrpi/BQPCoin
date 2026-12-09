@@ -55,6 +55,11 @@ impl Mempool {
         self.txs.is_empty()
     }
 
+    /// Whether a pooled transaction spends `op`.
+    pub fn spends(&self, op: &OutPoint) -> bool {
+        self.spent.contains_key(op)
+    }
+
     pub fn contains(&self, txid: &Hash512) -> bool {
         self.txs.contains_key(txid)
     }
