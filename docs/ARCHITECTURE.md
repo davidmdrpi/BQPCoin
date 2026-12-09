@@ -16,7 +16,9 @@ quantum computer) are defined in [THREAT_MODEL.md](THREAT_MODEL.md).
 
 "Zero algebraic trapdoors in consensus" is enforced by the code: every
 scheme ID accepted by `Params::allowed_schemes` is SLH-DSA over SHAKE256,
-and every consensus digest is `tagged_hash` (SHAKE256-512).
+and every consensus digest is `tagged_hash` (SHAKE256-512). The one
+256-bit hash is a policy's hashlock, which needs only preimage resistance
+(§2b).
 
 BQPCoin also uses **one hash function in consensus**. Your proposal mentioned
 BLAKE3-256 alongside SHA-3. I have not adopted BLAKE3 for consensus, for two
@@ -164,7 +166,7 @@ tree's leaves; nothing inside a leaf branches.
 
 | Condition | Holds when |
 |---|---|
-| `Keys { k, keys }` | k distinct keys of the n listed (n ≤ 16) sign, with any allowed scheme, the LMS hybrid included |
+| `Keys { k, keys }` | k of the n listed keys (n ≤ 16) sign, with any allowed scheme, the LMS hybrid included. The listed keys share no signing key: a hybrid's LMS key or fallback can't appear again in the same condition, alone or in another hybrid, so one signer never fills two slots |
 | `AfterHeight(h)` | the spending block's height is at least h |
 | `AfterTime(t)` | the spending block's median-time-past is at least t |
 | `OlderBlocks(n)` | at least n blocks since the spent output's block |
@@ -182,7 +184,26 @@ tree's leaves; nothing inside a leaf branches.
   evaluates exactly for the next block. A reorg can take a timelock back
   out of reach (a lower height, or the spent output re-mined later), so
   the mempool revalidates its transactions' inputs after every chain
-  change and drops those the next block could no longer include.
+  change and drops those the next block could no longer include. That
+  check covers only what the chain's state decides (inputs, maturity,
+  nullifiers, timelocks), not signatures or claim proofs, which don't
+  change. The pool takes only spends of confirmed outputs, so there are
+  no pooled descendants to evict with a parent.
+* **Relative age inside a block.** An output spent in the block that
+  creates it has age 0: `OlderBlocks(0)` holds there and `OlderBlocks(1)`
+  doesn't. Outputs enter the UTXO set at their block's height as each
+  transaction is applied, and the pool refuses a child until its parent is
+  mined.
+* **Hashlocks are 256-bit.** A hashlock needs preimage resistance, not
+  collision resistance: whoever picks h knows a preimage already, and a
+  second preimage of their own choosing gains them nothing. Finding a
+  preimage of a SHAKE256-256 digest costs about 2^256 classically and
+  about 2^128 sequential Grover iterations, like recovering a 256-bit
+  ChaCha20 key (§5) or an AES-256 key (NIST's category 5 benchmark). The
+  32-byte digest keeps HTLC witnesses small. Policy *addresses* stay
+  512-bit, because there collisions matter: a participant helping build a
+  policy must not be able to find two policies with one address, which a
+  256-bit digest would allow at about 2^85 under BHT.
 * **Every clause needs a key condition.** A hashlock alone could be
   spent by whoever first sees the preimage, a relay or a miner; requiring
   a signature closes that. Policies with a keyless clause can't be built,
@@ -203,7 +224,9 @@ tree's leaves; nothing inside a leaf branches.
   and an LMS one-time signature's leaf is recorded and checked
   (`LeafReused`, `DuplicateLeaf`) exactly as for a single-key spend.
 * **Limits:** at most 16 conditions per clause, 16 keys per key
-  condition, 2^16 clauses (a path of at most 16).
+  condition, 2^16 clauses (a path of at most 16). Validation and the wire
+  decoder share these bounds, so a block valid locally is one every peer
+  can decode.
 
 What it covers: k-of-n multisig, vaults with timelocked recovery keys,
 escrow, and hashed timelock contracts (HTLCs) for atomic swaps with any
@@ -219,8 +242,11 @@ clause outside the tree, and a keyless one, refused; absolute height and
 time locks in the pool and in a block; a relative lock counted from the
 output's block; an HTLC claimed with the preimage and refunded only after
 its height, the preimage alone useless; LMS keys in a policy keeping
-their leaf rules; disallowed schemes; and a reorg that moves the spent
-output later, evicting the pooled spend. Each rule's test fails without
+their leaf rules; disallowed schemes; a reorg that moves the spent
+output later, evicting the pooled spend; keys sharing a signing key
+refused, in a policy and by consensus even with every signature valid;
+paths of depth 16 and 17 treated alike by validation and decoding; and
+relative locks for an output spent in its own block. Each rule's test fails without
 it (checked by mutation).
 
 ## 3. Throughput and signature aggregation **[open: aggregation measured, not viable as designed]**

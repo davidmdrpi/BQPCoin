@@ -38,8 +38,11 @@ use crate::hash::{Hash512, tagged_hash};
 pub const MAX_CONDITIONS: usize = 16;
 /// Keys in one key condition, at most.
 pub const MAX_KEYS: usize = 16;
-/// Clauses in one policy, at most (a tree of depth 16).
-pub const MAX_CLAUSES: usize = 1 << 16;
+/// A clause's path to the root is at most this long, both on the wire and
+/// in validation.
+pub const MAX_DEPTH: usize = 16;
+/// Clauses in one policy, at most (a tree of depth [`MAX_DEPTH`]).
+pub const MAX_CLAUSES: usize = 1 << MAX_DEPTH;
 /// Hashlock preimages are exactly this long.
 pub const PREIMAGE_LEN: usize = 32;
 
@@ -85,7 +88,8 @@ pub fn hashlock(preimage: &[u8]) -> [u8; 32] {
 impl Clause {
     /// Check the structure: 1 to [`MAX_CONDITIONS`] conditions, at least one
     /// key condition, and each key condition `1 ≤ k ≤ n ≤ MAX_KEYS` over
-    /// distinct keys.
+    /// keys that share no signing key: a hybrid's LMS key or fallback can't
+    /// be listed again, alone or in another hybrid, to fill two slots.
     pub fn validate(&self) -> Result<(), PolicyError> {
         if self.0.is_empty() {
             return Err(PolicyError::Empty);
@@ -100,10 +104,12 @@ impl Clause {
                 if *k == 0 || keys.len() > MAX_KEYS || *k as usize > keys.len() {
                     return Err(PolicyError::BadThreshold);
                 }
-                for (i, a) in keys.iter().enumerate() {
-                    if keys[..i].contains(a) {
+                let mut seen = Vec::new();
+                for sk in keys.iter().flat_map(PublicKey::signing_keys) {
+                    if seen.contains(&sk) {
                         return Err(PolicyError::DuplicateKey);
                     }
+                    seen.push(sk);
                 }
             }
         }
@@ -322,7 +328,7 @@ impl PolicyWitness {
     pub fn decode(r: &mut Reader) -> Result<Self, DecodeError> {
         let clause = Clause::decode(r)?;
         let depth = r.u8()? as usize;
-        if depth > 16 {
+        if depth > MAX_DEPTH {
             return Err(DecodeError::Invalid("policy path too deep"));
         }
         let path = (0..depth)
@@ -410,6 +416,11 @@ pub fn check_spend(
     w: &PolicyWitness,
     ctx: &SpendContext,
 ) -> Result<(), SpendError> {
+    // The same bound as the decoder's, so a block valid here is one every
+    // peer can decode.
+    if w.path.len() > MAX_DEPTH {
+        return Err(SpendError::Malformed);
+    }
     if policy_address(&root_of(&w.clause, &w.path)) != *address {
         return Err(SpendError::Mismatch);
     }

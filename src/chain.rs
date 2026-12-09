@@ -519,12 +519,16 @@ impl Chain {
         self.nullifiers.contains(nullifier)
     }
 
-    /// Whether `tx`'s inputs would still be valid in the next block,
-    /// signatures aside (they don't change): its inputs unspent, its
+    /// Whether `tx`'s inputs would still be valid in the next block, as far
+    /// as the chain's state decides: its inputs unspent and mature, its
     /// nullifiers unrecorded, and its policies' timelocks still reached,
-    /// which a reorg to a lower height or earlier time can undo.
+    /// which a reorg to a lower height or earlier time can undo. Signatures
+    /// and claim proofs don't depend on the chain, so this neither verifies
+    /// nor prepares them: it is cheap enough to run on every pooled
+    /// transaction at each new tip.
     pub fn inputs_valid_for_next_block(&self, tx: &Transaction) -> bool {
         check_tx_inputs(
+            Checks::StateOnly,
             tx,
             self.height() + 1,
             self.median_time_past(&self.tip()),
@@ -1073,6 +1077,7 @@ impl Chain {
         };
         for tx in &block.txs[1..] {
             let checks = check_tx_inputs(
+                Checks::Full,
                 tx,
                 height,
                 median_time,
@@ -1137,6 +1142,7 @@ impl Chain {
             return Err(ChainError::DuplicateInput);
         }
         let checks = check_tx_inputs(
+            Checks::Full,
             tx,
             self.height() + 1,
             self.median_time_past(&self.tip()),
@@ -1185,7 +1191,20 @@ pub fn check_tx_sanity(tx: &Transaction) -> Result<(), ChainError> {
 /// nullifier set (claimed entries, used one-time leaves). Does not verify
 /// signatures or claim proofs; returns the fee and the verifications still
 /// to be done.
+/// How much of a transaction [`check_tx_inputs`] checks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Checks {
+    /// Everything, preparing the signature and claim-proof verifications.
+    Full,
+    /// Only what depends on the chain's state: inputs, maturity,
+    /// nullifiers, timelocks and amounts. No sighashes, signature jobs or
+    /// proof decoding.
+    StateOnly,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn check_tx_inputs<'a>(
+    mode: Checks,
     tx: &'a Transaction,
     spend_height: u32,
     spend_median_time: u64,
@@ -1212,29 +1231,31 @@ pub(crate) fn check_tx_inputs<'a>(
         if c.entry.value > MAX_MONEY {
             return Err(ChainError::ValueOutOfRange);
         }
-        // Decode now, so a malformed envelope fails before any verification
-        // work is queued.
-        let proof = crate::stark::StarkProof::from_bytes(&c.proof)
-            .map_err(|_| ChainError::BadClaimProof { tx: tx.txid() })?;
         total_in = c.entry.value;
-        claim_job = Some(ClaimJob {
-            entry: c.entry,
-            variant: c.variant,
-            context: tx.claim_context(chain_id, &root),
-            bytes: &c.proof,
-            proof,
-            tx: tx.txid(),
-        });
+        if mode == Checks::Full {
+            // Decode now, so a malformed envelope fails before any
+            // verification work is queued.
+            let proof = crate::stark::StarkProof::from_bytes(&c.proof)
+                .map_err(|_| ChainError::BadClaimProof { tx: tx.txid() })?;
+            claim_job = Some(ClaimJob {
+                entry: c.entry,
+                variant: c.variant,
+                context: tx.claim_context(chain_id, &root),
+                bytes: &c.proof,
+                proof,
+                tx: tx.txid(),
+            });
+        }
     }
     for (idx, input) in tx.inputs.iter().enumerate() {
         let utxo = view(&input.prev).ok_or(ChainError::MissingInput(input.prev))?;
         if utxo.coinbase && spend_height - utxo.height < params.coinbase_maturity {
             return Err(ChainError::ImmatureCoinbaseSpend(input.prev));
         }
-        let sighash = tx.sighash(chain_id, idx, &utxo.output);
+        let sighash = (mode == Checks::Full).then(|| tx.sighash(chain_id, idx, &utxo.output));
         // The (key, signature) pairs this input presents, and what they
         // sign: a key spend's sighash, or a policy spend's sighash bound to
-        // the clause it reveals.
+        // the clause it reveals (unneeded when only checking state).
         let (pairs, msg) = match &input.witness {
             Witness::Key {
                 public_key,
@@ -1264,7 +1285,8 @@ pub(crate) fn check_tx_inputs<'a>(
                     }
                 })?;
                 let pairs = w.signatures().ok_or(ChainError::MalformedPolicy)?;
-                (pairs, crate::policy::policy_sighash(&sighash, &w.clause))
+                let msg = sighash.map(|s| crate::policy::policy_sighash(&s, &w.clause));
+                (pairs, msg)
             }
         };
         for (pk, sig) in pairs {
@@ -1281,13 +1303,15 @@ pub(crate) fn check_tx_inputs<'a>(
                     return Err(ChainError::DuplicateLeaf);
                 }
             }
-            jobs.push(SigJob {
-                pk,
-                msg,
-                sig,
-                tx: tx.txid(),
-                input: idx,
-            });
+            if let Some(msg) = msg {
+                jobs.push(SigJob {
+                    pk,
+                    msg,
+                    sig,
+                    tx: tx.txid(),
+                    input: idx,
+                });
+            }
         }
         total_in = total_in
             .checked_add(utxo.output.value)

@@ -4,8 +4,8 @@
 use bqpcoin::block::merkle_root;
 use bqpcoin::mempool::Mempool;
 use bqpcoin::policy::{
-    Clause, Condition, Policy, PolicyError, PolicyWitness, Satisfaction, hashlock, policy_address,
-    policy_sighash, root_of,
+    Clause, Condition, MAX_DEPTH, Policy, PolicyError, PolicyWitness, Satisfaction, hashlock,
+    policy_address, policy_sighash, root_of,
 };
 use bqpcoin::*;
 
@@ -103,7 +103,26 @@ fn spend(
     satisfy: &dyn Fn(&Clause, &[u8]) -> Vec<Satisfaction>,
 ) -> Transaction {
     let spent = chain.utxo(&prev).unwrap().output.clone();
-    let clause = policy.clauses[i].clone();
+    spend_clause(
+        chain,
+        prev,
+        &spent,
+        &policy.clauses[i],
+        policy.path(i),
+        satisfy,
+    )
+}
+
+/// Spend `prev`, the output `spent` (on chain or not), to `other()` with
+/// `clause` on `path`.
+fn spend_clause(
+    chain: &Chain,
+    prev: OutPoint,
+    spent: &TxOut,
+    clause: &Clause,
+    path: Vec<(bool, Hash512)>,
+    satisfy: &dyn Fn(&Clause, &[u8]) -> Vec<Satisfaction>,
+) -> Transaction {
     let mut tx = Transaction {
         version: 1,
         claim: None,
@@ -120,11 +139,11 @@ fn spend(
         }],
         lock_time: 0,
     };
-    let msg = policy_sighash(&tx.sighash(chain.chain_id(), 0, &spent), &clause);
-    let satisfactions = satisfy(&clause, msg.as_bytes());
+    let msg = policy_sighash(&tx.sighash(chain.chain_id(), 0, spent), clause);
+    let satisfactions = satisfy(clause, msg.as_bytes());
     tx.inputs[0].witness = Witness::Policy(PolicyWitness {
-        path: policy.path(i),
-        clause,
+        path,
+        clause: clause.clone(),
         satisfactions,
     });
     tx
@@ -617,4 +636,196 @@ fn a_reorg_that_undoes_a_timelock_evicts_the_spend() {
         chain.check_transaction(&s),
         Err(ChainError::TimelockNotReached)
     );
+}
+
+// ---------------------------------------------------------------------------
+// Review follow-ups
+// ---------------------------------------------------------------------------
+
+/// A hybrid key record with the given LMS bytes and fallback key.
+fn hybrid(lms: u8, fallback: &PublicKey) -> PublicKey {
+    PublicKey {
+        scheme: SigScheme::LmsShake192Hybrid,
+        bytes: [vec![lms; 48], fallback.bytes.clone()].concat(),
+    }
+}
+
+/// A key condition's threshold counts distinct *signing* keys: a hybrid's
+/// LMS key or fallback listed again, alone or in another hybrid, would let
+/// one signer fill two slots.
+#[test]
+fn keys_sharing_a_signing_key_are_refused() {
+    let slh = |b: u8| PublicKey {
+        scheme: SigScheme::SlhDsaShake192s,
+        bytes: vec![b; 48],
+    };
+    let (f1, f2, f3) = (slh(1), slh(2), slh(3));
+    let cond =
+        |ks: Vec<PublicKey>| Policy::new(vec![Clause(vec![Condition::Keys { k: 2, keys: ks }])]);
+    for (what, ks) in [
+        ("shared fallback", vec![hybrid(1, &f1), hybrid(2, &f1)]),
+        ("fallback alone", vec![hybrid(1, &f1), f1.clone()]),
+        ("alone, then fallback", vec![f1.clone(), hybrid(1, &f1)]),
+        ("shared LMS key", vec![hybrid(1, &f1), hybrid(1, &f2)]),
+        ("identical records", vec![hybrid(1, &f1), hybrid(1, &f1)]),
+    ] {
+        assert_eq!(cond(ks), Err(PolicyError::DuplicateKey), "{what}");
+    }
+    assert!(cond(vec![hybrid(1, &f1), hybrid(2, &f2), f3.clone()]).is_ok());
+    // Separate conditions may name the same key: "2 of {a, b, c}, and a"
+    // is a policy, not a double count.
+    assert!(
+        Policy::new(vec![Clause(vec![
+            Condition::Keys {
+                k: 2,
+                keys: vec![hybrid(1, &f1), f2.clone(), f3.clone()],
+            },
+            Condition::Keys {
+                k: 1,
+                keys: vec![f1.clone()],
+            },
+        ])])
+        .is_ok()
+    );
+}
+
+/// Consensus refuses the overlap even when every signature is valid: a
+/// hybrid and its own fallback key, both signed by the fallback, don't make
+/// a 2-of-2.
+#[test]
+fn a_shared_signing_key_cannot_fill_two_threshold_slots() {
+    let f = KeyPair::from_seed(SigScheme::SlhDsaShake192s, b"fallback");
+    let h = hybrid(7, f.public_key());
+    let clause = Clause(vec![Condition::Keys {
+        k: 2,
+        keys: vec![h.clone(), f.public_key().clone()],
+    }]);
+    assert_eq!(clause.validate(), Err(PolicyError::DuplicateKey));
+    let addr = policy_address(&root_of(&clause, &[]));
+    let chain = paying(addr, 3);
+    let prev = coinbase_at(&chain, 1);
+    let spent = chain.utxo(&prev).unwrap().output.clone();
+    let tx = spend_clause(&chain, prev, &spent, &clause, vec![], &|_, m| {
+        // The fallback's signature is valid for both records.
+        let s = f.sign(m);
+        assert!(h.verify(m, &[&[1u8][..], &s].concat()));
+        assert!(f.public_key().verify(m, &s));
+        vec![Satisfaction::Signatures(vec![
+            (0, [&[1u8][..], &s].concat()),
+            (1, s),
+        ])]
+    });
+    let mut chain = chain;
+    assert_eq!(
+        chain.check_transaction(&tx),
+        Err(ChainError::MalformedPolicy)
+    );
+}
+
+/// Validation and the wire decoder bound a clause's path at the same
+/// depth: a block valid locally is one every peer can decode.
+#[test]
+fn validation_and_decoding_agree_on_path_depth() {
+    let a = kp("a");
+    let clause = Clause(vec![keys(1, &[&a])]);
+    for depth in [MAX_DEPTH, MAX_DEPTH + 1] {
+        let path: Vec<(bool, Hash512)> = (0..depth)
+            .map(|i| (i % 2 == 0, Hash512([i as u8; 64])))
+            .collect();
+        let mut chain = paying(policy_address(&root_of(&clause, &path)), 3);
+        let prev = coinbase_at(&chain, 1);
+        let spent = chain.utxo(&prev).unwrap().output.clone();
+        let tx = spend_clause(&chain, prev, &spent, &clause, path, &|_, m| {
+            vec![sigs(&[(0, &a)], m)]
+        });
+        let decoded = Transaction::from_bytes(&tx.to_bytes());
+        if depth <= MAX_DEPTH {
+            assert_eq!(decoded.unwrap(), tx);
+            assert_eq!(chain.check_transaction(&tx), Ok(1_000));
+            extend(&mut chain, vec![tx], other());
+        } else {
+            assert!(decoded.is_err());
+            assert_eq!(
+                chain.check_transaction(&tx),
+                Err(ChainError::MalformedPolicy)
+            );
+            let b = block_on(&chain, chain.tip(), vec![tx], other(), 0);
+            assert_eq!(
+                chain.submit_block(b, None),
+                Err(ChainError::MalformedPolicy)
+            );
+        }
+    }
+}
+
+/// An output spent in the block that creates it has a relative age of 0:
+/// `OlderBlocks(0)` holds there, `OlderBlocks(1)` doesn't, and the pool
+/// (confirmed outputs only) refuses the child until its parent is mined.
+#[test]
+fn a_relative_lock_counts_from_the_parents_own_block() {
+    let a = kp("a");
+    let with_delay = |d| {
+        Policy::new(vec![Clause(vec![
+            keys(1, &[&a]),
+            Condition::OlderBlocks(d),
+        ])])
+        .unwrap()
+    };
+    let mut chain = paying(a.address(), 4);
+    // A pays `a`'s coinbase into `policy`; B spends A's output with it.
+    let pair = |chain: &Chain, prev: OutPoint, policy: &Policy| {
+        let spent = chain.utxo(&prev).unwrap().output.clone();
+        let mut parent = Transaction {
+            version: 1,
+            claim: None,
+            inputs: vec![TxIn {
+                prev,
+                witness: Witness::Key {
+                    public_key: a.public_key().clone(),
+                    signature: vec![],
+                },
+            }],
+            outputs: vec![TxOut {
+                value: spent.value - 1_000,
+                address: policy.address(),
+            }],
+            lock_time: 0,
+        };
+        let sig = a.sign(parent.sighash(chain.chain_id(), 0, &spent).as_bytes());
+        *parent.inputs[0].witness.signature_mut().unwrap() = sig;
+        let out = OutPoint {
+            txid: parent.txid(),
+            index: 0,
+        };
+        let child = spend_clause(
+            chain,
+            out,
+            &parent.outputs[0],
+            &policy.clauses[0],
+            policy.path(0),
+            &|_, m| vec![sigs(&[(0, &a)], m), Satisfaction::Nothing],
+        );
+        (parent, child)
+    };
+    // In one block: a delay of 1 fails, a delay of 0 holds.
+    let (p, c) = pair(&chain, coinbase_at(&chain, 1), &with_delay(1));
+    let b = block_on(&chain, chain.tip(), vec![p, c], other(), 0);
+    assert_eq!(
+        chain.submit_block(b, None),
+        Err(ChainError::TimelockNotReached)
+    );
+    let (p, c) = pair(&chain, coinbase_at(&chain, 1), &with_delay(0));
+    extend(&mut chain, vec![p, c], other());
+    // Across blocks: the pool refuses the child of an unconfirmed parent,
+    // which is spendable one block after the parent's.
+    let (p, c) = pair(&chain, coinbase_at(&chain, 2), &with_delay(1));
+    let mut pool = Mempool::new();
+    pool.add(p.clone(), &mut chain).unwrap();
+    assert!(matches!(
+        pool.add(c.clone(), &mut chain),
+        Err(mempool::MempoolError::Invalid(ChainError::MissingInput(_)))
+    ));
+    extend(&mut chain, vec![p], other());
+    assert_eq!(chain.check_transaction(&c), Ok(1_000));
+    extend(&mut chain, vec![c], other());
 }
