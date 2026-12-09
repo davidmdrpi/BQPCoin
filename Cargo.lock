@@ -59,6 +59,7 @@ dependencies = [
  "hbs-lms",
  "hqc-kem",
  "k256",
+ "libc",
  "num-bigint 0.4.8",
  "p3-air",
  "p3-challenger",

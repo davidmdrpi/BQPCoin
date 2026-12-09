@@ -22,11 +22,15 @@
 //!   instances (threads or processes) sharing one state never get the
 //!   same leaf.
 //! * **Bound to its live copy.** The lock file records a random token, the
-//!   number of reservations, and the identity (device and inode) of the
-//!   current state file. Every reservation writes a *new* state file
-//!   (renamed into place, so a new inode), then updates the lock file. A
-//!   copy of either file restored from a backup therefore no longer
-//!   matches: copied to a new place, the inodes differ; copied over the
+//!   number of reservations, and the identity of the current state file:
+//!   its device, inode and the inode's **generation number**. File systems
+//!   reuse a freed inode number at once, often for the very next file, so
+//!   the number alone doesn't identify a file over time; the generation,
+//!   which ext4, XFS, Btrfs and tmpfs change whenever they reuse an inode,
+//!   does. Every reservation writes a *new* state file (renamed into place,
+//!   so a new identity), then updates the lock file. A copy of either file
+//!   restored from a backup therefore no longer matches: copied to a new
+//!   place, the identities differ, even on a reused inode; copied over the
 //!   live files, the live inode stays but the lock's record of it, or the
 //!   count, is older. Either way the state is refused, and the wallet
 //!   signs with its stateless fallback. (The one tolerated mismatch is a
@@ -48,7 +52,12 @@ use std::sync::Mutex;
 use crate::hash::{Hash512, tagged_hash};
 
 const STATE_MAGIC: &[u8; 8] = b"BQPLEAF2";
-const LOCK_MAGIC: &[u8; 8] = b"BQPLOCK2";
+/// Version 3 adds the inode generation; older lock files are refused (the
+/// wallet signs with its fallback).
+const LOCK_MAGIC: &[u8; 8] = b"BQPLOCK3";
+
+/// A file's identity over time: device, inode and inode generation.
+type FileId = (u64, u64, u32);
 
 /// Durable per-key leaf reservations of one wallet, shared through a file.
 pub struct SigningState {
@@ -71,8 +80,8 @@ struct State {
 struct Lock {
     token: [u8; 32],
     count: u64,
-    /// The current state file's device and inode.
-    file: (u64, u64),
+    /// The current state file's identity.
+    file: FileId,
 }
 
 fn invalid(why: &str) -> io::Error {
@@ -96,17 +105,35 @@ fn unseal(bytes: &[u8], magic: &[u8; 8]) -> io::Result<Vec<u8>> {
     Ok(body[8..].to_vec())
 }
 
-#[cfg(unix)]
-fn file_id(meta: &std::fs::Metadata) -> io::Result<(u64, u64)> {
+/// The identity of the file at `path`. Fails (so stateful keys sign with
+/// their fallback) where the file system can't give an inode generation.
+#[cfg(target_os = "linux")]
+fn file_id(path: &Path) -> io::Result<FileId> {
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::MetadataExt;
-    Ok((meta.dev(), meta.ino()))
+    let f = File::open(path)?;
+    let meta = f.metadata()?;
+    let mut generation: libc::c_long = 0;
+    // SAFETY: `f` is an open file for the whole call, and FS_IOC_GETVERSION
+    // writes one `long` through the pointer, which points at one.
+    let r = unsafe { libc::ioctl(f.as_raw_fd(), libc::FS_IOC_GETVERSION, &mut generation) };
+    if r != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "signing state needs inode generations: {}",
+                io::Error::last_os_error()
+            ),
+        ));
+    }
+    Ok((meta.dev(), meta.ino(), generation as u32))
 }
 
-#[cfg(not(unix))]
-fn file_id(_: &std::fs::Metadata) -> io::Result<(u64, u64)> {
+#[cfg(not(target_os = "linux"))]
+fn file_id(_: &Path) -> io::Result<FileId> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "signing state needs file identities (Unix)",
+        "signing state needs inode generations (Linux)",
     ))
 }
 
@@ -158,12 +185,13 @@ impl Lock {
         v.extend_from_slice(&self.count.to_le_bytes());
         v.extend_from_slice(&self.file.0.to_le_bytes());
         v.extend_from_slice(&self.file.1.to_le_bytes());
+        v.extend_from_slice(&self.file.2.to_le_bytes());
         sealed(v)
     }
 
     fn decode(bytes: &[u8]) -> io::Result<Self> {
         let b = unseal(bytes, LOCK_MAGIC)?;
-        if b.len() != 32 + 8 + 16 {
+        if b.len() != 32 + 8 + 16 + 4 {
             return Err(invalid("bad lock file"));
         }
         Ok(Lock {
@@ -172,6 +200,7 @@ impl Lock {
             file: (
                 u64::from_le_bytes(b[40..48].try_into().unwrap()),
                 u64::from_le_bytes(b[48..56].try_into().unwrap()),
+                u32::from_le_bytes(b[56..60].try_into().unwrap()),
             ),
         })
     }
@@ -293,7 +322,7 @@ impl SigningState {
         let mut bytes = Vec::new();
         File::open(&self.path)?.read_to_end(&mut bytes)?;
         let state = State::decode(&bytes)?;
-        let id = file_id(&std::fs::metadata(&self.path)?)?;
+        let id = file_id(&self.path)?;
         if state.token != lock.token {
             return Err(invalid("the state and lock file don't belong together"));
         }
@@ -313,9 +342,8 @@ impl SigningState {
         ))
     }
 
-    /// Write `state` to a new file renamed over the old one; its device
-    /// and inode.
-    fn write_state(&self, state: &State) -> io::Result<(u64, u64)> {
+    /// Write `state` to a new file renamed over the old one; its identity.
+    fn write_state(&self, state: &State) -> io::Result<FileId> {
         let mut tmp = self.path.as_os_str().to_owned();
         tmp.push(".tmp");
         let tmp = PathBuf::from(tmp);
@@ -327,7 +355,7 @@ impl SigningState {
         std::fs::rename(&tmp, &self.path)?;
         let dir = self.path.parent().filter(|d| !d.as_os_str().is_empty());
         File::open(dir.unwrap_or(Path::new(".")))?.sync_all()?;
-        file_id(&std::fs::metadata(&self.path)?)
+        file_id(&self.path)
     }
 
     /// The lowest leaf of `key` not yet reserved.

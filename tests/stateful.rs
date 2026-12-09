@@ -640,3 +640,37 @@ fn payment_sizes_by_signature_path() {
     assert_eq!(fallback - s192, 48 + 1, "the LMS key and the tag byte");
     assert!(s192 as f64 / lms as f64 > 13.0);
 }
+
+/// A file system reuses a freed inode number at once, so the inode alone
+/// doesn't make a state file's identity unique over time: a backup of an
+/// earlier generation, restored to a new place, can land on that
+/// generation's freed inode. The inode's generation number tells them
+/// apart. Many backup/reserve/restore rounds, every restore refused.
+#[test]
+fn a_restored_backup_on_a_reused_inode_is_refused() {
+    let dir = state_dir("reuse");
+    let path = dir.join("signing-state");
+    let _w = Wallet::generate_with_signing_state(SigScheme::SlhDsaShake128f, &path).unwrap();
+    let state = SigningState::open(&path).unwrap();
+    let key = Hash512([2; 64]);
+    let restored_dir = state_dir("reuse-restored");
+    let restored = restored_dir.join("signing-state");
+    let lock = |p: &Path| PathBuf::from(format!("{}.lock", p.display()));
+    for round in 0..200 {
+        state.reserve(&key, 1 << 20).unwrap();
+        let backup = dir.join("backup");
+        copy_state(&path, &backup);
+        // The next reservation frees the backed-up generation's inode...
+        state.reserve(&key, 1 << 20).unwrap();
+        // ...which a restore elsewhere may be given.
+        let _ = std::fs::remove_file(&restored);
+        let _ = std::fs::remove_file(lock(&restored));
+        copy_state(&backup, &restored);
+        assert!(
+            SigningState::open(&restored).is_err(),
+            "round {round}: a restored backup was taken for the live state"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&restored_dir);
+}
