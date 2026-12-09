@@ -154,6 +154,75 @@ sighash commits to the chain ID, the spent value and the address; signing is
 deterministic; witnesses are segregated, so txids are non-malleable; and a
 signature cache with parallel verification speeds up validation.
 
+## 2b. Spending policies: multisig, timelocks, hashlocks **[built]**
+
+An address can commit to a **policy** instead of a single key
+(`src/policy.rs`). There is no script interpreter: a policy is a set of
+alternative **clauses**, committed as a SHAKE256 Merkle tree (MAST), and
+each clause is a **flat conjunction** of conditions. All the ORs are the
+tree's leaves; nothing inside a leaf branches.
+
+| Condition | Holds when |
+|---|---|
+| `Keys { k, keys }` | k distinct keys of the n listed (n ≤ 16) sign, with any allowed scheme, the LMS hybrid included |
+| `AfterHeight(h)` | the spending block's height is at least h |
+| `AfterTime(t)` | the spending block's median-time-past is at least t |
+| `OlderBlocks(n)` | at least n blocks since the spent output's block |
+| `HashLock(h)` | a 32-byte preimage with SHAKE256-256 equal to h is revealed |
+
+* **Commitments.** A clause's leaf is `H("policy-leaf", encoding)`;
+  interior nodes are `H("policy-node", left ‖ right)`, an odd node carried
+  up unchanged so every leaf has one path; the address is
+  `H("policy-address", root)`, tagged apart from key addresses. A spend
+  reveals only its clause and path, so unused branches stay private.
+* **Timelocks need no transaction fields.** They are checked against the
+  spending block and the spent UTXO's stored height. Absolute times use
+  the median-time-past of the 11 blocks before the spending block (as in
+  BIP 113), which its miner can't move forward, and which the mempool
+  evaluates exactly for the next block. A reorg can take a timelock back
+  out of reach (a lower height, or the spent output re-mined later), so
+  the mempool revalidates its transactions' inputs after every chain
+  change and drops those the next block could no longer include.
+* **Every clause needs a key condition.** A hashlock alone could be
+  spent by whoever first sees the preimage, a relay or a miner; requiring
+  a signature closes that. Policies with a keyless clause can't be built,
+  and consensus refuses one revealed anyway.
+* **Signatures are bound to their clause.** Signers sign
+  `H("policy-sighash", sighash ‖ leaf)`, so a signature can't be moved to
+  another branch with the same keys.
+* **Witness.** A policy spend's witness is the clause, its path, and per
+  condition its satisfaction: exactly k (index, signature) pairs with
+  strictly increasing indices for a key condition, the preimage for a
+  hashlock, nothing for a timelock. It is marked by `0xFF` where a key
+  witness has its scheme byte, so key-spend encodings are unchanged.
+* **Consensus** (rules version 6) checks, before any signature: the
+  clause is in the committed tree (`AddressMismatch`), well formed with
+  well-formed satisfactions (`MalformedPolicy`), every timelock reached
+  (`TimelockNotReached`), every preimage right (`BadPreimage`), and every
+  key's scheme allowed. Each signature is then verified like any other,
+  and an LMS one-time signature's leaf is recorded and checked
+  (`LeafReused`, `DuplicateLeaf`) exactly as for a single-key spend.
+* **Limits:** at most 16 conditions per clause, 16 keys per key
+  condition, 2^16 clauses (a path of at most 16).
+
+What it covers: k-of-n multisig, vaults with timelocked recovery keys,
+escrow, and hashed timelock contracts (HTLCs) for atomic swaps with any
+chain that can verify a SHAKE256-256 preimage. Wallet support is at the
+library level (`Policy`, `policy_sighash`, `PolicyWitness`); the wallet
+doesn't yet track policy outputs.
+
+*Tests* (`tests/policy.rs`): every clause's path reaches the root and no
+other clause's does; malformed policies are refused; witnesses round-trip
+and key witnesses encode as before; 2-of-3 multisig with every malformed
+satisfaction and a wrong signer; signatures bound to their clause; a
+clause outside the tree, and a keyless one, refused; absolute height and
+time locks in the pool and in a block; a relative lock counted from the
+output's block; an HTLC claimed with the preimage and refunded only after
+its height, the preimage alone useless; LMS keys in a policy keeping
+their leaf rules; disallowed schemes; and a reorg that moves the spent
+output later, evicting the pooled spend. Each rule's test fails without
+it (checked by mutation).
+
 ## 3. Throughput and signature aggregation **[open: aggregation measured, not viable as designed]**
 
 | Scheme | ≈ 1-in/2-out tx | Per 16 MiB block | At 600 s spacing |

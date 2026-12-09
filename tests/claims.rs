@@ -457,7 +457,7 @@ fn malformed_and_ineligible_claims_are_rejected() {
                 txid: Hash512::ZERO,
                 index: 0,
             },
-            witness: Witness {
+            witness: Witness::Key {
                 public_key: KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"x")
                     .public_key()
                     .clone(),

@@ -101,7 +101,7 @@ fn spend(chain: &Chain, prevs: &[OutPoint], leaves: &[Option<u32>]) -> Transacti
             .iter()
             .map(|p| TxIn {
                 prev: *p,
-                witness: Witness {
+                witness: Witness::Key {
                     public_key: key().public_key().clone(),
                     signature: vec![],
                 },
@@ -116,7 +116,7 @@ fn spend(chain: &Chain, prevs: &[OutPoint], leaves: &[Option<u32>]) -> Transacti
     for (i, p) in prevs.iter().enumerate() {
         let spent = chain.utxo(p).unwrap().output.clone();
         let msg = tx.sighash(chain.chain_id(), i, &spent);
-        tx.inputs[i].witness.signature = match leaves[i] {
+        *tx.inputs[i].witness.signature_mut().unwrap() = match leaves[i] {
             Some(q) => key().sign_one_time(q, msg.as_bytes()).unwrap(),
             None => key().sign(msg.as_bytes()),
         };
@@ -168,7 +168,7 @@ fn a_one_time_spend_is_accepted_and_its_leaf_recorded() {
     let mut chain = funded(1);
     let c = coins(&chain);
     let tx = spend(&chain, &c[..1], &[Some(0)]);
-    assert_eq!(tx.inputs[0].witness.signature.len(), 901);
+    assert_eq!(tx.inputs[0].witness.key().unwrap().1.len(), 901);
     assert!(!chain.is_leaf_used(key().public_key(), 0));
     assert_eq!(chain.check_transaction(&tx), Ok(1_000));
     extend(&mut chain, vec![tx]);
@@ -319,7 +319,7 @@ fn chain_paying(addr: Address, n: usize) -> Chain {
 
 /// The leaf of a payment's (single) input, or `None` for the fallback.
 fn leaf_of(tx: &Transaction) -> Option<u32> {
-    let sig = &tx.inputs[0].witness.signature;
+    let sig = &tx.inputs[0].witness.key().unwrap().1;
     match sig.len() {
         901 => Some(u32::from_be_bytes(sig[1..5].try_into().unwrap())),
         16_225 => None,
@@ -393,7 +393,7 @@ fn a_reorg_and_restart_never_free_a_leaf_in_the_wallet() {
     let mut chain = chain_paying(w.primary_address(), 1);
     let t1 = pay(&w, &chain);
     assert_eq!(leaf_of(&t1), Some(0));
-    let pk = t1.inputs[0].witness.public_key.clone();
+    let pk = t1.inputs[0].witness.key().unwrap().0.clone();
     let fork = chain.tip();
     let b1 = block_on(&chain, fork, vec![t1], 0);
     chain.submit_block(b1, None).unwrap();
@@ -612,7 +612,7 @@ fn payment_sizes_by_signature_path() {
                     txid: Hash512([1; 64]),
                     index: 0,
                 },
-                witness: Witness {
+                witness: Witness::Key {
                     public_key: pk.clone(),
                     signature: sig,
                 },

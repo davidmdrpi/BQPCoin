@@ -3,6 +3,7 @@
 use crate::crypto::{Address, PublicKey, decode_pubkey, encode_pubkey};
 use crate::encoding::{DecodeError, Reader, Writer};
 use crate::hash::{Hash512, tagged_hash};
+use crate::policy::PolicyWitness;
 use crate::snapshot::{ClaimVariant, SnapshotEntry};
 
 /// Smallest unit: 1 BQP = 10^8 base units.
@@ -26,9 +27,88 @@ pub struct TxOut {
 /// Authorisation for spending an input. Kept out of the txid so that
 /// third parties cannot change a transaction's identity (no malleability).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Witness {
-    pub public_key: PublicKey,
-    pub signature: Vec<u8>,
+pub enum Witness {
+    /// A key spend: the output's address commits to this key.
+    Key {
+        public_key: PublicKey,
+        signature: Vec<u8>,
+    },
+    /// A policy spend: the output's address commits to a policy tree
+    /// (`policy`), and this reveals the clause used.
+    Policy(PolicyWitness),
+}
+
+/// In the encoding, where a key witness has its scheme byte.
+const POLICY_WITNESS: u8 = 0xff;
+
+impl Witness {
+    /// Every (key, signature) pair the witness presents. `None` for a
+    /// policy witness naming a key it doesn't list.
+    pub fn signatures(&self) -> Option<Vec<(&PublicKey, &[u8])>> {
+        match self {
+            Witness::Key {
+                public_key,
+                signature,
+            } => Some(vec![(public_key, signature.as_slice())]),
+            Witness::Policy(p) => p.signatures(),
+        }
+    }
+
+    /// A key spend's key and signature; `None` for a policy spend.
+    pub fn key(&self) -> Option<(&PublicKey, &[u8])> {
+        match self {
+            Witness::Key {
+                public_key,
+                signature,
+            } => Some((public_key, signature)),
+            Witness::Policy(_) => None,
+        }
+    }
+
+    /// A key spend's signature, to set it; `None` for a policy spend.
+    pub fn signature_mut(&mut self) -> Option<&mut Vec<u8>> {
+        match self {
+            Witness::Key { signature, .. } => Some(signature),
+            Witness::Policy(_) => None,
+        }
+    }
+
+    /// A key spend's public key, to set it; `None` for a policy spend.
+    pub fn public_key_mut(&mut self) -> Option<&mut PublicKey> {
+        match self {
+            Witness::Key { public_key, .. } => Some(public_key),
+            Witness::Policy(_) => None,
+        }
+    }
+
+    fn encode(&self, w: &mut Writer) {
+        match self {
+            Witness::Key {
+                public_key,
+                signature,
+            } => {
+                encode_pubkey(w, public_key);
+                w.bytes(signature);
+            }
+            Witness::Policy(p) => {
+                w.u8(POLICY_WITNESS);
+                p.encode(w);
+            }
+        }
+    }
+
+    fn decode(r: &mut Reader) -> Result<Self, DecodeError> {
+        if r.peek_u8()? == POLICY_WITNESS {
+            r.u8()?;
+            return Ok(Witness::Policy(PolicyWitness::decode(r)?));
+        }
+        let public_key = decode_pubkey(r)?;
+        let signature = r.bytes()?;
+        Ok(Witness::Key {
+            public_key,
+            signature,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,8 +204,7 @@ impl Transaction {
 
     fn encode_witnesses(&self, w: &mut Writer) {
         for i in &self.inputs {
-            encode_pubkey(w, &i.witness.public_key);
-            w.bytes(&i.witness.signature);
+            i.witness.encode(w);
         }
         if let Some(c) = &self.claim {
             w.varint(c.path.len() as u64);
@@ -160,11 +239,8 @@ impl Transaction {
     pub fn one_time_nullifiers(&self) -> Vec<Hash512> {
         self.inputs
             .iter()
-            .filter_map(|i| {
-                i.witness
-                    .public_key
-                    .one_time_nullifier(&i.witness.signature)
-            })
+            .flat_map(|i| i.witness.signatures().unwrap_or_default())
+            .filter_map(|(pk, sig)| pk.one_time_nullifier(sig))
             .collect()
     }
 
@@ -224,15 +300,8 @@ impl Transaction {
         let lock_time = r.u32()?;
         let mut inputs = Vec::with_capacity(n_in);
         for prev in prevs {
-            let public_key = decode_pubkey(r)?;
-            let signature = r.bytes()?;
-            inputs.push(TxIn {
-                prev,
-                witness: Witness {
-                    public_key,
-                    signature,
-                },
-            });
+            let witness = Witness::decode(r)?;
+            inputs.push(TxIn { prev, witness });
         }
         let claim = match entry {
             None => None,

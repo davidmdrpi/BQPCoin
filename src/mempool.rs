@@ -124,9 +124,10 @@ impl Mempool {
         out
     }
 
-    /// Drop transactions that were confirmed, whose inputs are gone, or
-    /// one of whose nullifiers (a claimed entry, a one-time leaf) is now
-    /// recorded on chain.
+    /// Drop transactions that were confirmed, whose inputs are gone, one of
+    /// whose nullifiers (a claimed entry, a one-time leaf) is now recorded
+    /// on chain, or that the next block could no longer include (a policy
+    /// timelock a reorg took back out of reach).
     pub fn sync_with_chain(&mut self, chain: &Chain) {
         let stale: HashSet<Hash512> = self
             .txs
@@ -134,6 +135,7 @@ impl Mempool {
             .filter(|(_, e)| {
                 e.tx.inputs.iter().any(|i| chain.utxo(&i.prev).is_none())
                     || e.tx.nullifiers().iter().any(|n| chain.is_nullified(n))
+                    || !chain.inputs_valid_for_next_block(&e.tx)
             })
             .map(|(h, _)| *h)
             .collect();
