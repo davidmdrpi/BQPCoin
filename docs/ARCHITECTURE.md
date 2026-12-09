@@ -112,11 +112,20 @@ key**, and a signature says which it uses.
     lock and reread both files, so wallet instances (threads or
     processes) sharing one state never get the same leaf;
   * **bound to its live copy:** the lock file records a random token, the
-    number of reservations, and the device and inode of the current state
-    file; every reservation writes a new state file (a new inode), then
-    the lock file. A copy restored from a backup no longer matches: in a
-    new place the inodes differ, and over the live files the lock's
-    record or the count is older. The one tolerated mismatch is a crash
+    number of reservations, and the identity of the current state file:
+    its device, inode and the inode's generation number. File systems
+    reuse a freed inode number at once, so the number alone can't tell a
+    restored copy from the generation it was taken from; ext4, XFS, Btrfs
+    and tmpfs give a reused inode a new generation. (The previous
+    lock recorded only the inode, and a backup restored to a new place
+    could be accepted; `a_restored_backup_on_a_reused_inode_is_refused`
+    reproduced it on the first try.) Every reservation writes a new state
+    file, then the lock file. A copy restored from a backup no longer
+    matches: in a new place the identities differ, and over the live
+    files the lock's record or the count is older. Reading the
+    generation (`FS_IOC_GETVERSION`) is Linux-only and is the code base's
+    one `unsafe` call; elsewhere, or on a file system without
+    generations, stateful keys sign with their fallback. The one tolerated mismatch is a crash
     between the two writes (the state exactly one reservation ahead),
     which is repaired. Both files are checksummed;
   * **otherwise, the fallback:** without state (any seed-only restore),
@@ -230,9 +239,44 @@ tree's leaves; nothing inside a leaf branches.
 
 What it covers: k-of-n multisig, vaults with timelocked recovery keys,
 escrow, and hashed timelock contracts (HTLCs) for atomic swaps with any
-chain that can verify a SHAKE256-256 preimage. Wallet support is at the
-library level (`Policy`, `policy_sighash`, `PolicyWitness`); the wallet
-doesn't yet track policy outputs.
+chain that can verify a SHAKE256-256 preimage.
+
+**Wallet support** (`src/descriptor.rs`, `src/partial.rs`, `src/wallet.rs`):
+
+* **Descriptors** are a policy's canonical text form, for sharing it
+  between co-signers and backing it up:
+  `policy(and(keys(2,[1a2b3c4d/7]192s:<hex>,...)),and(keys(1,...),older(1008)))#<checksum>`.
+  Clauses are `and(...)` of `keys(k,...)`, `after(h)`, `after_time(t)`,
+  `older(n)` and `hashlock(<hex>)`, in tree order, so the text fixes the
+  address. A key may carry its **origin**, the deriving wallet's 4-byte
+  fingerprint and the key's index. A 4-byte checksum (a tagged SHAKE256
+  hash) catches typos and truncation, and only one spelling is accepted
+  (lower-case hex, no spaces or leading zeros), so a descriptor
+  round-trips exactly.
+* **Import and restore.** Wallet keys derive from the seed and an index
+  alone, so a wallet importing a descriptor derives the keys whose origin
+  names its fingerprint and checks they match (`KeyMismatch` otherwise),
+  and new keys come after every imported index. Backing up the seed and
+  the descriptors is enough to restore. A policy with none of the
+  wallet's keys is tracked watch-only.
+* **Tracking.** For each output of a tracked policy, and each clause, the
+  wallet reports the signatures it can't make, the preimages it doesn't
+  know, and the first height and median-time-past its timelocks (and a
+  coinbase's maturity) allow. Its policy balance splits into *spendable*
+  (some clause it can satisfy alone at the next block), *locked* (alone,
+  but timelocked) and *needs others*. Ordinary payments don't touch policy
+  outputs; `sweep_policy` spends one alone with the ready clause needing
+  the fewest signatures.
+* **Co-signing.** A `PartialTx` carries the chain, the transaction, and
+  per input the spent output, clause and path, so a co-signer needs
+  nothing else to check and sign it. Each signature and preimage is
+  verified as it's added, from a wallet, another copy (`combine`, for
+  parallel signing) or the wire, so `finalize` only picks each
+  condition's first k signatures. A wallet signs only inputs that spend
+  the chain's unspent output they name, on its own chain, and stops at
+  each condition's threshold, so no one-time leaf goes on a signature
+  that wouldn't be used. Stateful keys sign with a reserved leaf when the
+  wallet has signing state, else with their fallback, as for payments.
 
 *Tests* (`tests/policy.rs`): every clause's path reaches the root and no
 other clause's does; malformed policies are refused; witnesses round-trip
@@ -246,7 +290,15 @@ their leaf rules; disallowed schemes; a reorg that moves the spent
 output later, evicting the pooled spend; keys sharing a signing key
 refused, in a policy and by consensus even with every signature valid;
 paths of depth 16 and 17 treated alike by validation and decoding; and
-relative locks for an output spent in its own block. Each rule's test fails without
+relative locks for an output spent in its own block. `tests/wallet_policy.rs`
+covers the wallet: descriptors round-tripping exactly and malformed ones
+refused; a restored wallet recognising its keys from their origins, and a
+wrong origin refused; each clause's status through a vault's timelock and
+a preimage; coinbase maturity; a 2-of-3 signed serially off the wire and
+in parallel; partial transactions refusing bad signatures, preimages,
+paths, other spends, other chains and spent or misstated inputs; and
+stateful keys in policies signing with one-time leaves. Each guarantee's
+test fails without it (checked by mutation). Each rule's test fails without
 it (checked by mutation).
 
 ## 3. Throughput and signature aggregation **[open: aggregation measured, not viable as designed]**

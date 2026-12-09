@@ -40,7 +40,9 @@ IDs are:
 An address can instead commit to a **spending policy** (ARCHITECTURE §2b):
 a SHAKE256 Merkle tree of alternative clauses, each a flat conjunction of
 k-of-n keys (any allowed scheme), timelocks and hashlocks. A policy spend's
-witness starts with `0xFF` where a key spend has its scheme byte.
+witness starts with `0xFF` where a key spend has its scheme byte. Wallets
+share policies as checksummed **descriptors**, track their outputs (what
+each clause still needs), and co-sign through **partial transactions**.
 
 Mainnet consensus currently accepts `0x02` (192s), `0x05` (the hybrid,
 category 3 on both paths) and `0x03` (256s). This is a validity rule
@@ -134,7 +136,9 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `src/store.rs` | Storage: `MemStore`, and `DiskStore` (redb, ACID) for bodies, index, UTXOs and undo |
 | `src/mempool.rs` | Fee-rate-ordered transaction pool |
 | `src/miner.rs` | Block templates and nonce search |
-| `src/wallet.rs` | Deterministic single-seed wallet, coin selection, signing; hybrid keys sign with a leaf only through durable signing state, else with their fallback |
+| `src/wallet.rs` | Deterministic single-seed wallet, coin selection, signing; hybrid keys sign with a leaf only through durable signing state, else with their fallback; tracks imported policies (per-clause status, balance by spendability), spends them alone or co-signs |
+| `src/descriptor.rs` | Policy descriptors: the canonical, checksummed text form of a policy, with key origins for restoring from the seed |
+| `src/partial.rs` | Partially signed policy spends: carry what co-signers need, check every signature and preimage on the way in, finalize at the threshold |
 | `src/policy.rs` | Spending policies: a SHAKE256 MAST of flat clauses (k-of-n keys, height/time/relative timelocks, hashlocks), witnesses and their checks |
 | `src/signing_state.rs` | One-time leaf reservations (NIST SP 800-208 §9.1): durable, locked, checksummed, bound to one wallet and to its live copy, so a restored backup or another wallet's state is refused |
 | `src/net/kem.rs` | Hybrid FrodoKEM-976-SHAKE ⊕ HQC-192 KEM |
@@ -156,7 +160,8 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `src/stark/hash160.rs` | HASH160 = RIPEMD-160(SHA-256) of a 33-byte input: the composed AIR, and knowledge of a 33-byte HASH160 preimage (key validity not checked) |
 | `tests/policy.rs` | Policies: tree paths, malformed policies, encodings, multisig, clause-bound signatures, clauses outside the tree, height/time/relative timelocks, HTLCs, LMS keys in policies, schemes, reorg eviction, keys sharing a signing key, path depth at validation and decoding, relative locks inside a block |
 | `tests/lms.rs` | LMS: RFC 8554 Test Case 2 byte for byte, NIST ACVP SHAKE256/192 vectors, chain counts, SHAKE256/192 signatures against `hbs-lms` both ways, tampering |
-| `tests/stateful.rs` | The hybrid: both signing paths and contexts, a one-time spend recorded, a leaf used on the active chain refused, one leaf twice in a transaction or block, pending conflicts, reorg and restart; the wallet's signing state (fallback without it, abandoned payments, restarts, reorgs, restored backups, another wallet's state, shared instances, exhaustion, a crash between writes, broken state); payment sizes; mainnet policy |
+| `tests/wallet_policy.rs` | Wallet policies: descriptor round trips and malformed descriptors, restoring keys from origins, per-clause status through timelocks, preimages and maturity, 2-of-3 co-signing serially and in parallel, partial-transaction checks, one-time leaves in policies |
+| `tests/stateful.rs` | The hybrid: both signing paths and contexts, a one-time spend recorded, a leaf used on the active chain refused, one leaf twice in a transaction or block, pending conflicts, reorg and restart; the wallet's signing state (fallback without it, abandoned payments, restarts, reorgs, restored backups (one on a reused inode), another wallet's state, shared instances, exhaustion, a crash between writes, broken state); payment sizes; mainnet policy |
 | `tests/chain.rs` | Tests: payments, double-spends, forgeries, replay, reorgs, invalid branches, bad PoW, retargeting, sync helpers |
 | `tests/storage.rs` | Persistence: restart, reorg after restart, invalid status, failure injection, network binding |
 | `tests/stark.rs` | Claim proofs: SHA-256 against `sha2`, AIR soundness under tampering, statement and profile binding, security estimates, hiding budget, proof height and encoding, timings |
