@@ -5,7 +5,9 @@
 //! policy output still needs (signatures from others, preimages, timelocks),
 //! spends those it can satisfy alone, and co-signs [`PartialTx`]s for those
 //! it can't. Back up the seed and every descriptor: from those, a restored
-//! wallet re-derives its policy keys from their origins.
+//! wallet re-derives its policy keys from their origins. Hashlock
+//! preimages need a backup of their own ([`Wallet::preimages`]); signing
+//! never reveals one ([`Wallet::release_preimages`] does, explicitly).
 
 use crate::chain::Chain;
 use crate::crypto::{Address, KeyPair, PublicKey, SigScheme};
@@ -413,64 +415,109 @@ impl Wallet {
         PartialTx::new(*chain.chain_id(), tx, spends).map_err(WalletError::Partial)
     }
 
-    /// Add this wallet's signatures and preimages to `ptx`, stopping at
-    /// each key condition's threshold (so no one-time leaf is spent on a
-    /// signature finalize wouldn't use). Each input must spend the chain's
-    /// unspent output it claims to, whose value and address the caller
-    /// should show before signing. Returns how many were added.
-    pub fn sign_partial(&self, chain: &Chain, ptx: &mut PartialTx) -> Result<usize, WalletError> {
-        if ptx.chain_id != *chain.chain_id() {
+    /// Refuse a partial transaction for another chain, or with an input
+    /// that isn't the chain's unspent output it names.
+    fn check_partial(&self, chain: &Chain, ptx: &PartialTx) -> Result<(), WalletError> {
+        if ptx.chain_id() != chain.chain_id() {
             return Err(WalletError::WrongChain);
         }
-        for (i, p) in ptx.inputs.iter().enumerate() {
-            let prev = ptx.tx.inputs[i].prev;
+        for (i, p) in ptx.inputs().iter().enumerate() {
+            let prev = ptx.tx().inputs[i].prev;
             if chain.utxo(&prev).map(|u| &u.output) != Some(&p.spent) {
                 return Err(WalletError::SpentMismatch(prev));
             }
         }
+        Ok(())
+    }
+
+    /// Add this wallet's signatures to the inputs of `ptx` spending
+    /// policies it tracks (others are left alone), stopping at each key
+    /// condition's threshold, so no one-time leaf is spent on a signature
+    /// finalize wouldn't use. Each input must spend the chain's unspent
+    /// output it names, whose value and address the caller should show
+    /// before signing. Never adds a preimage: see
+    /// [`Self::release_preimages`]. Returns how many signatures were added.
+    pub fn sign_partial(&self, chain: &Chain, ptx: &mut PartialTx) -> Result<usize, WalletError> {
+        self.check_partial(chain, ptx)?;
         let mut added = 0;
-        for i in 0..ptx.inputs.len() {
-            let msg = ptx.message(i);
-            let clause = ptx.inputs[i].clause.clone();
+        for i in 0..ptx.inputs().len() {
+            let p = &ptx.inputs()[i];
+            if !self.policies.contains_key(&p.spent.address) {
+                continue;
+            }
+            let msg = ptx.message(i).expect("an input");
+            let clause = p.clause.clone();
             for (c, cond) in clause.0.iter().enumerate() {
-                match cond {
-                    Condition::Keys { k, keys } => {
-                        for (j, pk) in keys.iter().enumerate() {
-                            let p = &ptx.inputs[i];
-                            let have = p
-                                .signatures
-                                .keys()
-                                .filter(|(cc, _)| *cc as usize == c)
-                                .count();
-                            if have >= *k as usize {
-                                break;
-                            }
-                            if p.signatures.contains_key(&(c as u8, j as u8)) {
-                                continue;
-                            }
-                            let Some(&idx) = self.by_key.get(pk) else {
-                                continue;
-                            };
-                            let sig = self.sign_with(chain, idx, msg.as_bytes());
-                            ptx.add_signature(i, c as u8, j as u8, sig)
-                                .map_err(WalletError::Partial)?;
-                            added += 1;
-                        }
+                let Condition::Keys { k, keys } = cond else {
+                    continue;
+                };
+                for (j, pk) in keys.iter().enumerate() {
+                    let sigs = &ptx.inputs()[i].signatures;
+                    let have = sigs.keys().filter(|(cc, _)| *cc as usize == c).count();
+                    if have >= *k as usize {
+                        break;
                     }
-                    Condition::HashLock(h) => {
-                        if !ptx.inputs[i].preimages.contains_key(&(c as u8))
-                            && let Some(pre) = self.preimages.get(h)
-                        {
-                            ptx.add_preimage(i, c as u8, pre.to_vec())
-                                .map_err(WalletError::Partial)?;
-                            added += 1;
-                        }
+                    if sigs.contains_key(&(c as u8, j as u8)) {
+                        continue;
                     }
-                    _ => {}
+                    let Some(&idx) = self.by_key.get(pk) else {
+                        continue;
+                    };
+                    let sig = self.sign_with(chain, idx, msg.as_bytes());
+                    ptx.add_signature(i, c as u8, j as u8, sig)
+                        .map_err(WalletError::Partial)?;
+                    added += 1;
                 }
             }
         }
         Ok(added)
+    }
+
+    /// Reveal the preimages this wallet knows for input `input`'s
+    /// hashlocks, which must spend a policy it tracks. Signing never
+    /// releases a secret: a preimage added here travels with `ptx` to
+    /// whoever receives it, broadcast or not, so in a swap release it only
+    /// when the spend should happen. Returns how many were added.
+    pub fn release_preimages(
+        &self,
+        chain: &Chain,
+        ptx: &mut PartialTx,
+        input: usize,
+    ) -> Result<usize, WalletError> {
+        self.check_partial(chain, ptx)?;
+        let p = ptx
+            .inputs()
+            .get(input)
+            .ok_or(WalletError::Partial(PartialError::Malformed))?;
+        if !self.policies.contains_key(&p.spent.address) {
+            return Err(WalletError::UnknownPolicyOutput(
+                ptx.tx().inputs[input].prev,
+            ));
+        }
+        let mut found = vec![];
+        for (c, cond) in p.clause.0.iter().enumerate() {
+            if let Condition::HashLock(h) = cond
+                && !p.preimages.contains_key(&(c as u8))
+                && let Some(pre) = self.preimages.get(h)
+            {
+                found.push((c as u8, pre.to_vec()));
+            }
+        }
+        let n = found.len();
+        for (c, pre) in found {
+            ptx.add_preimage(input, c, pre)
+                .map_err(WalletError::Partial)?;
+        }
+        Ok(n)
+    }
+
+    /// The hashlock preimages the wallet knows, for their own backup: a
+    /// descriptor holds only their hashes, and the seed doesn't derive
+    /// them.
+    pub fn preimages(&self) -> Vec<[u8; 32]> {
+        let mut v: Vec<[u8; 32]> = self.preimages.values().copied().collect();
+        v.sort();
+        v
     }
 
     /// Spend a tracked policy output alone, to `to` less `fee`, with the
@@ -505,6 +552,8 @@ impl Wallet {
             vec![TxOut { value, address: to }],
         )?;
         self.sign_partial(chain, &mut ptx)?;
+        // The wallet's own spend, which it finalizes itself.
+        self.release_preimages(chain, &mut ptx, 0)?;
         ptx.finalize().map_err(WalletError::Partial)
     }
 

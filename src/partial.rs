@@ -8,6 +8,9 @@
 //! and preimages are checked as they are added, from a wallet or from
 //! another copy ([`PartialTx::combine`]) or the wire, so a stored one is
 //! always valid and [`PartialTx::finalize`] needs only to pick k of them.
+//! What they sign (the chain, the transaction, each input's spent output,
+//! clause and path) is fixed when the partial transaction is made and
+//! can't be changed after, so no signature outlives its message.
 
 use std::collections::BTreeMap;
 
@@ -38,11 +41,13 @@ pub struct PartialInput {
     pub preimages: BTreeMap<u8, Vec<u8>>,
 }
 
+/// Read through [`PartialTx::inputs`]: only `add_signature`,
+/// `add_preimage` and `combine` change a partial transaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PartialTx {
-    pub chain_id: Hash512,
-    pub tx: Transaction,
-    pub inputs: Vec<PartialInput>,
+    chain_id: Hash512,
+    tx: Transaction,
+    inputs: Vec<PartialInput>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,10 +118,26 @@ impl PartialTx {
         })
     }
 
-    /// What input `i`'s signers sign.
-    pub fn message(&self, i: usize) -> Hash512 {
-        let p = &self.inputs[i];
-        policy_sighash(&self.tx.sighash(&self.chain_id, i, &p.spent), &p.clause)
+    pub fn chain_id(&self) -> &Hash512 {
+        &self.chain_id
+    }
+
+    /// The transaction, with placeholder witnesses.
+    pub fn tx(&self) -> &Transaction {
+        &self.tx
+    }
+
+    pub fn inputs(&self) -> &[PartialInput] {
+        &self.inputs
+    }
+
+    /// What input `i`'s signers sign; `None` past the last input.
+    pub fn message(&self, i: usize) -> Option<Hash512> {
+        let p = self.inputs.get(i)?;
+        Some(policy_sighash(
+            &self.tx.sighash(&self.chain_id, i, &p.spent),
+            &p.clause,
+        ))
     }
 
     /// Add key `key` of condition `cond`'s signature to input `i`, if it
@@ -128,8 +149,8 @@ impl PartialTx {
         key: u8,
         sig: Vec<u8>,
     ) -> Result<(), PartialError> {
-        let msg = self.message(i);
-        let p = self.inputs.get_mut(i).ok_or(PartialError::Malformed)?;
+        let msg = self.message(i).ok_or(PartialError::Malformed)?;
+        let p = &mut self.inputs[i];
         let Some(Condition::Keys { keys, .. }) = p.clause.0.get(cond as usize) else {
             return Err(PartialError::Malformed);
         };
@@ -184,7 +205,8 @@ impl PartialTx {
         Ok(())
     }
 
-    /// Signatures input `i` still needs, over all its key conditions.
+    /// Signatures input `i` still needs, over all its key conditions. Panics
+    /// past the last input.
     pub fn signatures_missing(&self, i: usize) -> usize {
         let p = &self.inputs[i];
         p.clause
@@ -205,7 +227,7 @@ impl PartialTx {
             .sum()
     }
 
-    /// Hashlocks input `i` still needs opened.
+    /// Hashlocks input `i` still needs opened. Panics past the last input.
     pub fn preimages_missing(&self, i: usize) -> usize {
         let p = &self.inputs[i];
         p.clause

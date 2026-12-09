@@ -112,22 +112,34 @@ key**, and a signature says which it uses.
     lock and reread both files, so wallet instances (threads or
     processes) sharing one state never get the same leaf;
   * **bound to its live copy:** the lock file records a random token, the
-    number of reservations, and the identity of the current state file:
-    its device, inode and the inode's generation number. File systems
-    reuse a freed inode number at once, so the number alone can't tell a
-    restored copy from the generation it was taken from; ext4, XFS, Btrfs
-    and tmpfs give a reused inode a new generation. (The previous
-    lock recorded only the inode, and a backup restored to a new place
-    could be accepted; `a_restored_backup_on_a_reused_inode_is_refused`
-    reproduced it on the first try.) Every reservation writes a new state
-    file, then the lock file. A copy restored from a backup no longer
-    matches: in a new place the identities differ, and over the live
-    files the lock's record or the count is older. Reading the
-    generation (`FS_IOC_GETVERSION`) is Linux-only and is the code base's
-    one `unsafe` call; elsewhere, or on a file system without
-    generations, stateful keys sign with their fallback. The one tolerated mismatch is a crash
-    between the two writes (the state exactly one reservation ahead),
-    which is repaired. Both files are checksummed;
+    number of reservations, and the identity of the state file: its
+    device, inode and the inode's generation number. File systems reuse a
+    freed inode number at once, so the number alone can't tell a restored
+    copy from the generation it was taken from; ext4, XFS and Btrfs give a
+    reused inode a new generation. (The previous lock recorded only the
+    inode, and a backup restored to a new place could be accepted;
+    `a_restored_backup_on_a_reused_inode_is_refused` reproduced it on the
+    first try.) Each reservation writes a new state file, records its
+    identity in the lock file (with the identity of the file it
+    replaces), and only then renames it into place. A copy restored from
+    a backup no longer matches: in a new place the identities differ, and
+    over the live files the lock's record or the count is older;
+  * **crash recovery by identity:** a crash between recording a
+    reservation and the rename leaves the previous file in place, one
+    reservation behind, exactly where the lock says it was. That is the
+    only mismatch accepted (the reservation never returned, so its leaf
+    was never used), and the lock is repaired. A count alone is never
+    evidence: the previous design accepted a state one reservation
+    *ahead* of its lock as a crash, so a backup taken between its two
+    writes could roll reservations back (`a_backup_taken_between_the_two_writes_is_refused`).
+    Both files are checksummed;
+  * **Linux file systems with generations only:** reading the generation
+    (`FS_IOC_GETVERSION`) is the code base's one `unsafe` call. The kernel
+    writes a 32-bit `int`, read from the start of a `long`-sized buffer in
+    native byte order (right on big-endian machines too). On tmpfs, NFS,
+    FUSE and vfat the ioctl fails, and on other systems there is none:
+    there, signing state can't be created or opened, and stateful keys
+    sign with their fallback;
   * **otherwise, the fallback:** without state (any seed-only restore),
     with another wallet's, a restored, moved, missing, corrupt or
     unwritable one, or once all 1,024 leaves are reserved, stateful keys
@@ -135,9 +147,13 @@ key**, and a signature says which it uses.
     new wallet: sweep to it with the fallback.
 
   What this can't detect is a rollback of a whole file system with its
-  inodes (restoring a VM snapshot or disk image): stateful keys must not
+  inodes, which restores the same identities: a VM snapshot, a disk
+  image, or a Btrfs or ZFS snapshot rolled back. Stateful keys must not
   run from snapshots or clones (SP 800-208 §9.1), and should be avoided
-  where that can't be ruled out. Back up the seed, never the state.
+  where that can't be ruled out. (Consensus still refuses a leaf already
+  on the active chain, but two signatures from one leaf, both seen
+  before either confirms, are enough to forge with it.) Back up the
+  seed, never the state.
 
   Tests cover a restart after an abandoned payment and before any
   broadcast, a reorg followed by a restart (consensus frees the leaf,
@@ -256,9 +272,13 @@ chain that can verify a SHAKE256-256 preimage.
 * **Import and restore.** Wallet keys derive from the seed and an index
   alone, so a wallet importing a descriptor derives the keys whose origin
   names its fingerprint and checks they match (`KeyMismatch` otherwise),
-  and new keys come after every imported index. Backing up the seed and
-  the descriptors is enough to restore. A policy with none of the
+  and new keys come after every imported index. A policy with none of the
   wallet's keys is tracked watch-only.
+* **Backups.** The seed and the descriptors restore every policy key.
+  They don't restore hashlock secrets: a descriptor holds only the hash,
+  and the seed doesn't derive them. Back up the preimages the wallet
+  knows (`Wallet::preimages`) separately and securely; a restored wallet
+  without them can't use a branch that needs one.
 * **Tracking.** For each output of a tracked policy, and each clause, the
   wallet reports the signatures it can't make, the preimages it doesn't
   know, and the first height and median-time-past its timelocks (and a
@@ -269,13 +289,20 @@ chain that can verify a SHAKE256-256 preimage.
   the fewest signatures.
 * **Co-signing.** A `PartialTx` carries the chain, the transaction, and
   per input the spent output, clause and path, so a co-signer needs
-  nothing else to check and sign it. Each signature and preimage is
+  nothing else to check and sign it, and every co-signer signs the same
+  clause. All of that is fixed when it's made and can't be edited after,
+  so no signature outlives its message. Each signature and preimage is
   verified as it's added, from a wallet, another copy (`combine`, for
   parallel signing) or the wire, so `finalize` only picks each
-  condition's first k signatures. A wallet signs only inputs that spend
-  the chain's unspent output they name, on its own chain, and stops at
-  each condition's threshold, so no one-time leaf goes on a signature
-  that wouldn't be used. Stateful keys sign with a reserved leaf when the
+  condition's first k signatures. A wallet signs only inputs spending a
+  policy it tracks, each the chain's unspent output it names, on its own
+  chain, and stops at each condition's threshold, so no one-time leaf
+  goes on a signature that wouldn't be used. Signing never reveals a
+  preimage: `release_preimages` adds the wallet's for one input of a
+  tracked policy, explicitly, because a secret in a partial transaction
+  travels with it whether or not it's broadcast (in a swap, release it
+  only when the spend should happen). An abandoned partial keeps the
+  leaves it was signed with; a replacement signs with the next ones. Stateful keys sign with a reserved leaf when the
   wallet has signing state, else with their fallback, as for payments.
 
 *Tests* (`tests/policy.rs`): every clause's path reaches the root and no
@@ -296,8 +323,11 @@ refused; a restored wallet recognising its keys from their origins, and a
 wrong origin refused; each clause's status through a vault's timelock and
 a preimage; coinbase maturity; a 2-of-3 signed serially off the wire and
 in parallel; partial transactions refusing bad signatures, preimages,
-paths, other spends, other chains and spent or misstated inputs; and
-stateful keys in policies signing with one-time leaves. Each guarantee's
+paths, other spends, other chains and spent or misstated inputs; signing
+never revealing a preimage, and an unrelated partial getting no signature
+or secret; preimages restored from their own backup; and stateful keys in
+policies signing with one-time leaves, a replacement for an abandoned
+partial with the next leaf. Each guarantee's
 test fails without it (checked by mutation). Each rule's test fails without
 it (checked by mutation).
 

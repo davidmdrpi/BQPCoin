@@ -461,7 +461,7 @@ fn partial_transactions_check_what_they_carry() {
     alice.sign_partial(&chain, &mut ptx).unwrap();
 
     // Signatures are checked on the way in, from any source.
-    let (&(c, k), sig) = ptx.inputs[0].signatures.iter().next().unwrap();
+    let (&(c, k), sig) = ptx.inputs()[0].signatures.iter().next().unwrap();
     let mut bad = sig.clone();
     bad[100] ^= 1;
     let mut copy = ptx.clone();
@@ -477,16 +477,31 @@ fn partial_transactions_check_what_they_carry() {
         copy.add_signature(0, c, 3, sig.clone()),
         Err(PartialError::Malformed)
     );
-    let mut tampered = ptx.clone();
-    tampered.inputs[0].signatures.insert((c, k), bad);
+    // Past the last input: refused, not a panic.
     assert_eq!(
-        PartialTx::from_bytes(&tampered.to_bytes()),
-        Err(PartialError::Invalid)
+        copy.add_signature(1, c, k, sig.clone()),
+        Err(PartialError::Malformed)
     );
-    let mut wrong_path = ptx.clone();
-    wrong_path.inputs[0].path.push((false, Hash512([0; 64])));
+    assert_eq!(copy.message(1), None);
+    // A signature altered on the wire.
+    let mut wire = ptx.to_bytes();
+    let at = wire
+        .windows(sig.len())
+        .position(|w| w == sig.as_slice())
+        .unwrap();
+    wire[at + 100] ^= 1;
+    assert_eq!(PartialTx::from_bytes(&wire), Err(PartialError::Invalid));
+    // Inputs as the partial carries them, to rebuild it with changes.
+    let spends = |p: &PartialTx| {
+        p.inputs()
+            .iter()
+            .map(|i| (i.spent.clone(), i.clause.clone(), i.path.clone()))
+            .collect::<Vec<_>>()
+    };
+    let mut wrong_path = spends(&ptx);
+    wrong_path[0].2.push((false, Hash512([0; 64])));
     assert_eq!(
-        PartialTx::from_bytes(&wrong_path.to_bytes()),
+        PartialTx::new(*ptx.chain_id(), ptx.tx().clone(), wrong_path),
         Err(PartialError::Malformed)
     );
     // Another spend doesn't combine.
@@ -496,14 +511,14 @@ fn partial_transactions_check_what_they_carry() {
     assert_eq!(ptx.clone().combine(&other), Err(PartialError::Different));
 
     // A co-signer checks the chain and the spent output before signing.
-    let mut elsewhere = ptx.clone();
-    elsewhere.chain_id = Hash512([7; 64]);
+    let mut elsewhere = PartialTx::new(Hash512([7; 64]), ptx.tx().clone(), spends(&ptx)).unwrap();
     assert_eq!(
         bob.sign_partial(&chain, &mut elsewhere),
         Err(WalletError::WrongChain)
     );
-    let mut inflated = ptx.clone();
-    inflated.inputs[0].spent.value += COIN;
+    let mut more = spends(&ptx);
+    more[0].0.value += COIN;
+    let mut inflated = PartialTx::new(*ptx.chain_id(), ptx.tx().clone(), more).unwrap();
     assert_eq!(
         bob.sign_partial(&chain, &mut inflated),
         Err(WalletError::SpentMismatch(out))
@@ -547,9 +562,97 @@ fn hashlocks_take_preimages_from_the_wallet() {
     assert_eq!(w.sign_partial(&chain, &mut ptx), Ok(1));
     assert_eq!(ptx.preimages_missing(0), 1);
     assert_eq!(ptx.finalize(), Err(PartialError::Incomplete(0)));
+    // Knowing the secret, signing still doesn't reveal it: only an explicit
+    // release for this input does.
     w.add_preimage(secret);
-    assert_eq!(w.sign_partial(&chain, &mut ptx), Ok(1));
+    assert_eq!(w.sign_partial(&chain, &mut ptx), Ok(0));
+    assert_eq!(ptx.preimages_missing(0), 1);
+    assert_eq!(
+        w.release_preimages(&chain, &mut ptx, 1),
+        Err(WalletError::Partial(PartialError::Malformed))
+    );
+    assert_eq!(w.release_preimages(&chain, &mut ptx, 0), Ok(1));
     assert_eq!(chain.check_transaction(&ptx.finalize().unwrap()), Ok(1_000));
+}
+
+/// A wallet asked to sign a partial for a policy it doesn't track signs
+/// nothing and keeps its secrets, even when it holds the key and knows the
+/// preimage: someone else's transaction can't extract a swap secret.
+#[test]
+fn signing_an_unrelated_partial_keeps_preimages_private() {
+    let mut w = wallet(1);
+    let (k, _) = w.new_policy_key();
+    let secret = [4u8; 32];
+    w.add_preimage(secret);
+    // A policy using w's key and w's secret, which w never imported.
+    let policy = Policy::new(vec![Clause(vec![
+        keys(1, &[&k]),
+        Condition::HashLock(hashlock(&secret)),
+    ])])
+    .unwrap();
+    let mut other = wallet(2);
+    let addr = other.import_descriptor(&Descriptor::new(policy)).unwrap();
+    let mut chain = paying(other.primary_address(), 2);
+    let out = fund(&mut chain, &other, addr, COIN);
+    let pay = vec![TxOut {
+        value: COIN - 1_000,
+        address: payee(),
+    }];
+    let mut ptx = other.start_policy_spend(&chain, &[(out, 0)], pay).unwrap();
+    assert_eq!(w.sign_partial(&chain, &mut ptx), Ok(0));
+    assert_eq!(
+        w.release_preimages(&chain, &mut ptx, 0),
+        Err(WalletError::UnknownPolicyOutput(out))
+    );
+    assert!(ptx.inputs()[0].preimages.is_empty());
+    assert!(ptx.inputs()[0].signatures.is_empty());
+    assert!(
+        !PartialTx::from_bytes(&ptx.to_bytes())
+            .unwrap()
+            .to_bytes()
+            .windows(32)
+            .any(|win| win == secret)
+    );
+}
+
+/// The seed and descriptors restore keys, not hashlock secrets: those are
+/// backed up separately ([`Wallet::preimages`]). A restore without them
+/// can't use a branch that needs one; with them, it can.
+#[test]
+fn preimages_are_restored_from_their_own_backup() {
+    let mut w = wallet(1);
+    let (k, o) = w.new_policy_key();
+    let secret = [6u8; 32];
+    w.add_preimage(secret);
+    let d = described(
+        Policy::new(vec![Clause(vec![
+            keys(1, &[&k]),
+            Condition::HashLock(hashlock(&secret)),
+        ])])
+        .unwrap(),
+        &[(k.clone(), o)],
+    );
+    let addr = w.import_descriptor(&d).unwrap();
+    let mut chain = paying(w.primary_address(), 2);
+    let out = fund(&mut chain, &w, addr, COIN);
+    let backup = w.preimages();
+    assert_eq!(backup, vec![secret]);
+
+    let mut restored = Wallet::from_seed(w.seed(), FAST);
+    restored
+        .import_descriptor(&Descriptor::parse(&d.to_string()).unwrap())
+        .unwrap();
+    assert_eq!(restored.policy_balance(&chain).needs_others, COIN);
+    assert_eq!(
+        restored.sweep_policy(&chain, out, payee(), 1_000),
+        Err(WalletError::NotSpendableAlone(out))
+    );
+    for p in backup {
+        restored.add_preimage(p);
+    }
+    assert_eq!(restored.policy_balance(&chain).spendable, COIN);
+    let tx = restored.sweep_policy(&chain, out, payee(), 1_000).unwrap();
+    assert_eq!(chain.check_transaction(&tx), Ok(1_000));
 }
 
 /// A stateful key in a policy signs with a one-time leaf when the wallet
@@ -579,10 +682,10 @@ fn stateful_policy_keys_use_one_time_leaves() {
         ))
         .unwrap();
     let mut chain = Chain::new(Params::regtest());
-    let b = block_on(&chain, vec![], addr);
-    chain.submit_block(b, None).unwrap();
-    let b = block_on(&chain, vec![], addr);
-    chain.submit_block(b, None).unwrap();
+    for _ in 0..3 {
+        let b = block_on(&chain, vec![], addr);
+        chain.submit_block(b, None).unwrap();
+    }
     for _ in 0..2 {
         extend(&mut chain, vec![]);
     }
@@ -594,16 +697,49 @@ fn stateful_policy_keys_use_one_time_leaves() {
         },
         _ => panic!(),
     };
+    let leaf = |tx: &Transaction| match &tx.inputs[0].witness {
+        Witness::Policy(p) => match &p.satisfactions[0] {
+            policy::Satisfaction::Signatures(s) => {
+                u32::from_be_bytes(s[0].1[1..5].try_into().unwrap())
+            }
+            _ => panic!(),
+        },
+        _ => panic!(),
+    };
     let tx = w
         .sweep_policy(&chain, coins[0].outpoint, payee(), 1_000)
         .unwrap();
     assert_eq!(tag(&tx), 0, "a one-time signature");
+    assert_eq!(leaf(&tx), 0);
     extend(&mut chain, vec![tx]);
     assert!(chain.is_leaf_used(&pk, 0));
+    // A partial signed and abandoned (say, for a higher fee) keeps its
+    // leaf: the replacement signs with the next one, and either is valid.
+    let spend = |fee| {
+        let value = coins[1].output.value - fee;
+        let mut p = w
+            .start_policy_spend(
+                &chain,
+                &[(coins[1].outpoint, 0)],
+                vec![TxOut {
+                    value,
+                    address: payee(),
+                }],
+            )
+            .unwrap();
+        w.sign_partial(&chain, &mut p).unwrap();
+        p.finalize().unwrap()
+    };
+    let abandoned = spend(1_000);
+    let replacement = spend(5_000);
+    assert_eq!((leaf(&abandoned), leaf(&replacement)), (1, 2));
+    assert_eq!(chain.check_transaction(&abandoned), Ok(1_000));
+    assert_eq!(chain.check_transaction(&replacement), Ok(5_000));
+    extend(&mut chain, vec![replacement]);
     // Without state, the fallback.
     w.detach_signing_state();
     let tx = w
-        .sweep_policy(&chain, coins[1].outpoint, payee(), 1_000)
+        .sweep_policy(&chain, coins[2].outpoint, payee(), 1_000)
         .unwrap();
     assert_eq!(tag(&tx), 1, "the fallback");
     assert_eq!(chain.check_transaction(&tx), Ok(1_000));
