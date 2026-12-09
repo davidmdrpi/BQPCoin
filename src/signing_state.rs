@@ -22,19 +22,33 @@
 //!   instances (threads or processes) sharing one state never get the
 //!   same leaf.
 //! * **Bound to its live copy.** The lock file records a random token, the
-//!   number of reservations, and the identity (device and inode) of the
-//!   current state file. Every reservation writes a *new* state file
-//!   (renamed into place, so a new inode), then updates the lock file. A
+//!   number of reservations, and the identity of the current state file:
+//!   its device, inode and the inode's **generation number**. File systems
+//!   reuse a freed inode number at once, often for the very next file, so
+//!   the number alone doesn't identify a file over time; the generation,
+//!   which ext4, XFS and Btrfs change whenever they reuse an inode, does.
+//!   (tmpfs, NFS, FUSE and vfat don't report one, so there state can't be
+//!   created or opened, and stateful keys sign with their fallback.) Every reservation writes a *new* state file, records its
+//!   identity in the lock file, and only then renames it into place. A
 //!   copy of either file restored from a backup therefore no longer
-//!   matches: copied to a new place, the inodes differ; copied over the
+//!   matches: copied to a new place, the identities differ, even on a
+//!   reused inode; copied over the
 //!   live files, the live inode stays but the lock's record of it, or the
 //!   count, is older. Either way the state is refused, and the wallet
-//!   signs with its stateless fallback. (The one tolerated mismatch is a
-//!   crash between the two writes: the state exactly one reservation
-//!   ahead, which is repaired.)
+//!   signs with its stateless fallback. The one tolerated mismatch is a
+//!   crash between the two writes, and it is recognised by identity, never
+//!   by count alone: the lock names the pending file and the one before
+//!   it, so a state one reservation behind is accepted only if it is that
+//!   previous file. The lock also records the pending reservation itself
+//!   (the key and leaf), and recovery **completes** it rather than undoing
+//!   it: the leaf stays consumed. The same files arise when a hard-link
+//!   backup (`cp -al`, rsnapshot) of the previous file is put back after a
+//!   reservation that *did* return and may have signed, and the two can't
+//!   be told apart.
 //!
 //! What this can't detect is a rollback of the whole file system with its
-//! inodes (restoring a VM snapshot or a disk image): stateful keys must
+//! inodes (restoring a VM snapshot, a disk image, or a Btrfs or ZFS
+//! snapshot), which restores the same identities: stateful keys must
 //! not be run from snapshots or clones (SP 800-208 §9.1). After any
 //! recovery, a wallet signs with its fallback; one-time signing resumes
 //! only on fresh trees, in a new wallet.
@@ -48,7 +62,12 @@ use std::sync::Mutex;
 use crate::hash::{Hash512, tagged_hash};
 
 const STATE_MAGIC: &[u8; 8] = b"BQPLEAF2";
-const LOCK_MAGIC: &[u8; 8] = b"BQPLOCK2";
+/// Version 3 adds the inode generation; older lock files are refused (the
+/// wallet signs with its fallback).
+const LOCK_MAGIC: &[u8; 8] = b"BQPLOCK3";
+
+/// A file's identity over time: device, inode and inode generation.
+type FileId = (u64, u64, u32);
 
 /// Durable per-key leaf reservations of one wallet, shared through a file.
 pub struct SigningState {
@@ -71,9 +90,20 @@ struct State {
 struct Lock {
     token: [u8; 32],
     count: u64,
-    /// The current state file's device and inode.
-    file: (u64, u64),
+    /// The identity of the state file with `count` reservations, written
+    /// before it is renamed into place.
+    file: FileId,
+    /// The identity of the state file it replaces, which is still in place
+    /// if the rename didn't happen; [`NO_FILE`] if there's none.
+    prev: FileId,
+    /// The reservation that took `prev` to `file`: the key and its leaf.
+    /// Recovery applies it, so the leaf stays consumed.
+    pending: (Hash512, u32),
 }
+
+const NO_PENDING: (Hash512, u32) = (Hash512([0; 64]), 0);
+
+const NO_FILE: FileId = (0, 0, 0);
 
 fn invalid(why: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("signing state: {why}"))
@@ -96,17 +126,42 @@ fn unseal(bytes: &[u8], magic: &[u8; 8]) -> io::Result<Vec<u8>> {
     Ok(body[8..].to_vec())
 }
 
-#[cfg(unix)]
-fn file_id(meta: &std::fs::Metadata) -> io::Result<(u64, u64)> {
+/// The identity of an open file. Fails (so stateful keys sign with their
+/// fallback) where the file system can't give an inode generation: tmpfs,
+/// NFS, FUSE and vfat don't implement the ioctl.
+#[cfg(target_os = "linux")]
+fn file_id(f: &File) -> io::Result<FileId> {
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::MetadataExt;
-    Ok((meta.dev(), meta.ino()))
+    let meta = f.metadata()?;
+    // FS_IOC_GETVERSION is declared with a `long` argument, but ext4, XFS
+    // and Btrfs write an `int` (the 32-bit generation) at the start of the
+    // buffer. Give it a zeroed `long`-sized, `long`-aligned buffer and read
+    // the `int` from its first bytes, in native byte order, so the value is
+    // right on big-endian machines too.
+    let mut buf: libc::c_long = 0;
+    // SAFETY: `f` stays open for the call, and the pointer is to a live,
+    // writable `long`, at least as large as the `int` the kernel writes.
+    let r = unsafe { libc::ioctl(f.as_raw_fd(), libc::FS_IOC_GETVERSION, &mut buf) };
+    if r != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "signing state needs inode generations: {}",
+                io::Error::last_os_error()
+            ),
+        ));
+    }
+    let bytes = buf.to_ne_bytes();
+    let generation = u32::from_ne_bytes(bytes[..4].try_into().unwrap());
+    Ok((meta.dev(), meta.ino(), generation))
 }
 
-#[cfg(not(unix))]
-fn file_id(_: &std::fs::Metadata) -> io::Result<(u64, u64)> {
+#[cfg(not(target_os = "linux"))]
+fn file_id(_: &File) -> io::Result<FileId> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "signing state needs file identities (Unix)",
+        "signing state needs inode generations (Linux)",
     ))
 }
 
@@ -158,12 +213,18 @@ impl Lock {
         v.extend_from_slice(&self.count.to_le_bytes());
         v.extend_from_slice(&self.file.0.to_le_bytes());
         v.extend_from_slice(&self.file.1.to_le_bytes());
+        v.extend_from_slice(&self.file.2.to_le_bytes());
+        v.extend_from_slice(&self.prev.0.to_le_bytes());
+        v.extend_from_slice(&self.prev.1.to_le_bytes());
+        v.extend_from_slice(&self.prev.2.to_le_bytes());
+        v.extend_from_slice(self.pending.0.as_bytes());
+        v.extend_from_slice(&self.pending.1.to_le_bytes());
         sealed(v)
     }
 
     fn decode(bytes: &[u8]) -> io::Result<Self> {
         let b = unseal(bytes, LOCK_MAGIC)?;
-        if b.len() != 32 + 8 + 16 {
+        if b.len() != 32 + 8 + 2 * 20 + 64 + 4 {
             return Err(invalid("bad lock file"));
         }
         Ok(Lock {
@@ -172,6 +233,16 @@ impl Lock {
             file: (
                 u64::from_le_bytes(b[40..48].try_into().unwrap()),
                 u64::from_le_bytes(b[48..56].try_into().unwrap()),
+                u32::from_le_bytes(b[56..60].try_into().unwrap()),
+            ),
+            prev: (
+                u64::from_le_bytes(b[60..68].try_into().unwrap()),
+                u64::from_le_bytes(b[68..76].try_into().unwrap()),
+                u32::from_le_bytes(b[76..80].try_into().unwrap()),
+            ),
+            pending: (
+                Hash512(b[80..144].try_into().unwrap()),
+                u32::from_le_bytes(b[144..148].try_into().unwrap()),
             ),
         })
     }
@@ -242,12 +313,15 @@ impl SigningState {
                 count: 0,
                 next: BTreeMap::new(),
             };
-            let id = s.write_state(&state)?;
+            let (tmp, id) = s.write_pending(&state)?;
             held.write(&Lock {
                 token,
                 count: 0,
                 file: id,
+                prev: NO_FILE,
+                pending: NO_PENDING,
             })?;
+            s.install(&tmp)?;
         }
         Ok(s)
     }
@@ -285,27 +359,42 @@ impl SigningState {
         })
     }
 
-    /// The state, if it is the live copy the lock file describes. A state
-    /// exactly one reservation ahead (a crash between writing it and the
-    /// lock file) is accepted, and the lock file repaired.
+    /// The state, if it is the live copy the lock file describes: the file
+    /// the lock names, with the count it names. The one other state
+    /// accepted is the file the lock names as previous, one reservation
+    /// behind: a crash between recording a reservation and renaming its
+    /// file into place, or a hard-link backup of that file put back. In
+    /// the second case the reservation returned and its leaf may have
+    /// signed, so either way the pending reservation the lock records is
+    /// completed, never undone: its leaf stays consumed.
     fn current(&self, held: &mut Held<'_>) -> io::Result<State> {
         let lock = held.read()?;
+        let mut f = File::open(&self.path)?;
+        let id = file_id(&f)?;
         let mut bytes = Vec::new();
-        File::open(&self.path)?.read_to_end(&mut bytes)?;
+        f.read_to_end(&mut bytes)?;
         let state = State::decode(&bytes)?;
-        let id = file_id(&std::fs::metadata(&self.path)?)?;
         if state.token != lock.token {
             return Err(invalid("the state and lock file don't belong together"));
         }
         if state.count == lock.count && id == lock.file {
             return Ok(state);
         }
-        if state.count == lock.count + 1 {
+        if lock.prev != NO_FILE && id == lock.prev && state.count + 1 == lock.count {
+            let (key, leaf) = lock.pending;
+            let mut state = state;
+            let next = state.next.entry(key).or_insert(0);
+            *next = (*next).max(leaf.saturating_add(1));
+            state.count += 1;
+            let (tmp, new) = self.write_pending(&state)?;
             held.write(&Lock {
                 token: lock.token,
                 count: state.count,
-                file: id,
+                file: new,
+                prev: id,
+                pending: lock.pending,
             })?;
+            self.install(&tmp)?;
             return Ok(state);
         }
         Err(invalid(
@@ -313,21 +402,33 @@ impl SigningState {
         ))
     }
 
-    /// Write `state` to a new file renamed over the old one; its device
-    /// and inode.
-    fn write_state(&self, state: &State) -> io::Result<(u64, u64)> {
+    /// Write `state` to a new file beside the state, durably; its path and
+    /// identity. A leftover from a crash is removed first, so the file is
+    /// always a fresh inode.
+    fn write_pending(&self, state: &State) -> io::Result<(PathBuf, FileId)> {
         let mut tmp = self.path.as_os_str().to_owned();
         tmp.push(".tmp");
         let tmp = PathBuf::from(tmp);
-        {
-            let mut f = File::create(&tmp)?;
-            f.write_all(&state.encode())?;
-            f.sync_all()?;
+        match std::fs::remove_file(&tmp) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
         }
-        std::fs::rename(&tmp, &self.path)?;
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(&state.encode())?;
+        f.sync_all()?;
+        let id = file_id(&f)?;
+        Ok((tmp, id))
+    }
+
+    /// Rename the pending file into place, durably.
+    fn install(&self, tmp: &Path) -> io::Result<()> {
+        std::fs::rename(tmp, &self.path)?;
         let dir = self.path.parent().filter(|d| !d.as_os_str().is_empty());
-        File::open(dir.unwrap_or(Path::new(".")))?.sync_all()?;
-        file_id(&std::fs::metadata(&self.path)?)
+        File::open(dir.unwrap_or(Path::new(".")))?.sync_all()
     }
 
     /// The lowest leaf of `key` not yet reserved.
@@ -348,14 +449,20 @@ impl SigningState {
         if next >= leaves {
             return Ok(None);
         }
+        let prev = held.read()?.file;
         state.next.insert(*key, next + 1);
         state.count += 1;
-        let id = self.write_state(&state)?;
+        // The new file, then the lock naming it (and the file it replaces),
+        // then the rename: the lock always describes what may be in place.
+        let (tmp, id) = self.write_pending(&state)?;
         held.write(&Lock {
             token: state.token,
             count: state.count,
             file: id,
+            prev,
+            pending: (*key, next),
         })?;
+        self.install(&tmp)?;
         Ok(Some(next))
     }
 }

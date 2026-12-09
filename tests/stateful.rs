@@ -530,10 +530,12 @@ fn an_exhausted_tree_falls_back() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A crash between writing the state and its lock file (the state one
-/// reservation ahead) is repaired, and nothing is reused.
+/// A state one reservation ahead of its lock can't come from a crash (the
+/// lock is written first), only from a restore or tampering, so it means
+/// the fallback. (The previous design accepted it as a crash and adopted the state,
+/// which let a backup taken between the writes roll reservations back.)
 #[test]
-fn a_crash_between_the_two_writes_is_repaired() {
+fn a_state_ahead_of_its_lock_means_the_fallback() {
     let dir = state_dir("crash");
     let path = dir.join("signing-state");
     let w = Wallet::generate_with_signing_state(HYBRID, &path).unwrap();
@@ -548,8 +550,8 @@ fn a_crash_between_the_two_writes_is_repaired() {
     drop(w);
     std::fs::write(&lock, old_lock).unwrap();
     let (w, attached) = restart(seed, &path);
-    attached.unwrap();
-    assert_eq!(leaf_of(&pay(&w, &chain)), Some(2));
+    assert!(attached.is_err());
+    assert_eq!(leaf_of(&pay(&w, &chain)), None);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -639,4 +641,135 @@ fn payment_sizes_by_signature_path() {
     );
     assert_eq!(fallback - s192, 48 + 1, "the LMS key and the tag byte");
     assert!(s192 as f64 / lms as f64 > 13.0);
+}
+
+/// A file system reuses a freed inode number at once, so the inode alone
+/// doesn't make a state file's identity unique over time: a backup of an
+/// earlier generation, restored to a new place, can land on that
+/// generation's freed inode. The inode's generation number tells them
+/// apart. Many backup/reserve/restore rounds, every restore refused.
+#[test]
+fn a_restored_backup_on_a_reused_inode_is_refused() {
+    let dir = state_dir("reuse");
+    let path = dir.join("signing-state");
+    let _w = Wallet::generate_with_signing_state(SigScheme::SlhDsaShake128f, &path).unwrap();
+    let state = SigningState::open(&path).unwrap();
+    let key = Hash512([2; 64]);
+    let restored_dir = state_dir("reuse-restored");
+    let restored = restored_dir.join("signing-state");
+    let lock = |p: &Path| PathBuf::from(format!("{}.lock", p.display()));
+    for round in 0..200 {
+        state.reserve(&key, 1 << 20).unwrap();
+        let backup = dir.join("backup");
+        copy_state(&path, &backup);
+        // The next reservation frees the backed-up generation's inode...
+        state.reserve(&key, 1 << 20).unwrap();
+        // ...which a restore elsewhere may be given.
+        let _ = std::fs::remove_file(&restored);
+        let _ = std::fs::remove_file(lock(&restored));
+        copy_state(&backup, &restored);
+        assert!(
+            SigningState::open(&restored).is_err(),
+            "round {round}: a restored backup was taken for the live state"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&restored_dir);
+}
+
+/// A backup taken between a reservation's two writes holds a state file
+/// and a lock file one reservation apart. Restored elsewhere, neither
+/// pairing is taken for the live state: recovery from a crash between the
+/// writes goes by the identities the lock records, never by counts alone.
+#[test]
+fn a_backup_taken_between_the_two_writes_is_refused() {
+    let dir = state_dir("mid-write");
+    let path = dir.join("signing-state");
+    let _w = Wallet::generate_with_signing_state(SigScheme::SlhDsaShake128f, &path).unwrap();
+    let state = SigningState::open(&path).unwrap();
+    let key = Hash512([2; 64]);
+    let lock = |p: &Path| PathBuf::from(format!("{}.lock", p.display()));
+    for round in 0..50 {
+        state.reserve(&key, 1 << 20).unwrap();
+        let old_state = dir.join("old-state");
+        let old_lock = dir.join("old-lock");
+        std::fs::copy(&path, &old_state).unwrap();
+        std::fs::copy(lock(&path), &old_lock).unwrap();
+        state.reserve(&key, 1 << 20).unwrap();
+        for (what, st, lk) in [
+            ("state ahead", &path, &old_lock),
+            ("lock ahead", &old_state, &lock(&path)),
+        ] {
+            let to = state_dir("mid-write-restored").join("signing-state");
+            std::fs::copy(st, &to).unwrap();
+            std::fs::copy(lk, lock(&to)).unwrap();
+            assert!(
+                SigningState::open(&to).is_err(),
+                "round {round}, {what}: a mixed backup was taken for the live state"
+            );
+            let _ = std::fs::remove_dir_all(to.parent().unwrap());
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The previous state file back in place, one reservation behind the lock
+/// that names it: a crash after a reservation was recorded but before its
+/// file was renamed into place, or a hard-link backup (`cp -al`,
+/// rsnapshot) of that file put back after a reservation that returned,
+/// and may have signed. They can't be told apart, so recovery completes
+/// the pending reservation the lock records: its leaf stays consumed, and
+/// is never offered again. (Simulated with a hard link kept to the
+/// previous file and renamed back.)
+#[test]
+fn recovery_keeps_the_pending_leaf_consumed() {
+    let dir = state_dir("crash");
+    let path = dir.join("signing-state");
+    let _w = Wallet::generate_with_signing_state(SigScheme::SlhDsaShake128f, &path).unwrap();
+    let state = SigningState::open(&path).unwrap();
+    let key = Hash512([2; 64]);
+    let other = Hash512([3; 64]);
+    assert_eq!(state.reserve(&key, 100).unwrap(), Some(0));
+    assert_eq!(state.reserve(&other, 100).unwrap(), Some(0));
+    let keep = dir.join("keep");
+    std::fs::hard_link(&path, &keep).unwrap();
+    // A reservation that returned: leaf 1 may have signed.
+    assert_eq!(state.reserve(&key, 100).unwrap(), Some(1));
+    std::fs::rename(&keep, &path).unwrap();
+    drop(state);
+    let state = SigningState::open(&path).unwrap();
+    assert_eq!(state.next_leaf(&key).unwrap(), 2);
+    assert_eq!(state.reserve(&key, 100).unwrap(), Some(2));
+    assert_eq!(state.reserve(&other, 100).unwrap(), Some(1));
+    drop(state);
+    // And it stays so across another open.
+    let state = SigningState::open(&path).unwrap();
+    assert_eq!(state.reserve(&key, 100).unwrap(), Some(3));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Signing state needs inode generations. tmpfs (like NFS, FUSE and vfat)
+/// doesn't give them, so state can't be created there, and the wallet has
+/// no way to sign with a leaf: it fails closed.
+#[test]
+fn signing_state_needs_inode_generations() {
+    let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+    let tmpfs = mounts.lines().any(|l| {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        f.get(1) == Some(&"/dev/shm") && f.get(2) == Some(&"tmpfs")
+    });
+    if !tmpfs {
+        eprintln!("no tmpfs at /dev/shm: skipped");
+        return;
+    }
+    let mut rnd = [0u8; 8];
+    getrandom::fill(&mut rnd).unwrap();
+    let dir = PathBuf::from(format!("/dev/shm/bqpcoin-{}", u64::from_le_bytes(rnd)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let r = Wallet::generate_with_signing_state(SigScheme::SlhDsaShake128f, &dir.join("state"));
+    assert_eq!(
+        r.err().map(|e| e.kind()),
+        Some(std::io::ErrorKind::Unsupported)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

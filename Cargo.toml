@@ -42,6 +42,10 @@ rand = { version = "0.10", default-features = false, features = ["std_rng"] }
 postcard = { version = "1", default-features = false, features = ["alloc"] }
 # Witness generation for the secp256k1 gadget (prover-side big integers).
 num-bigint = "0.4"
+# The signing state's file identity (an inode's generation number,
+# FS_IOC_GETVERSION). See src/signing_state.rs.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 # Only to cross-check the hashes the claim circuits prove.

@@ -91,6 +91,21 @@ impl SigScheme {
         }
     }
 
+    /// The scheme's short name in descriptors and on the command line.
+    pub fn short_name(self) -> &'static str {
+        match self {
+            SigScheme::SlhDsaShake128f => "128f",
+            SigScheme::SlhDsaShake128s => "128s",
+            SigScheme::SlhDsaShake192s => "192s",
+            SigScheme::SlhDsaShake256s => "256s",
+            SigScheme::LmsShake192Hybrid => "hybrid",
+        }
+    }
+
+    pub fn from_short_name(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|x| x.short_name() == s)
+    }
+
     /// Security parameter n in bytes (seed / hash-chain width).
     pub fn n(self) -> usize {
         match self {
