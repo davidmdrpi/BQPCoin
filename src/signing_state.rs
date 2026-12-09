@@ -39,8 +39,12 @@
 //!   crash between the two writes, and it is recognised by identity, never
 //!   by count alone: the lock names the pending file and the one before
 //!   it, so a state one reservation behind is accepted only if it is that
-//!   previous file. Its pending reservation never returned, so its leaf was
-//!   never used; the lock is repaired.
+//!   previous file. The lock also records the pending reservation itself
+//!   (the key and leaf), and recovery **completes** it rather than undoing
+//!   it: the leaf stays consumed. The same files arise when a hard-link
+//!   backup (`cp -al`, rsnapshot) of the previous file is put back after a
+//!   reservation that *did* return and may have signed, and the two can't
+//!   be told apart.
 //!
 //! What this can't detect is a rollback of the whole file system with its
 //! inodes (restoring a VM snapshot, a disk image, or a Btrfs or ZFS
@@ -92,7 +96,12 @@ struct Lock {
     /// The identity of the state file it replaces, which is still in place
     /// if the rename didn't happen; [`NO_FILE`] if there's none.
     prev: FileId,
+    /// The reservation that took `prev` to `file`: the key and its leaf.
+    /// Recovery applies it, so the leaf stays consumed.
+    pending: (Hash512, u32),
 }
+
+const NO_PENDING: (Hash512, u32) = (Hash512([0; 64]), 0);
 
 const NO_FILE: FileId = (0, 0, 0);
 
@@ -208,12 +217,14 @@ impl Lock {
         v.extend_from_slice(&self.prev.0.to_le_bytes());
         v.extend_from_slice(&self.prev.1.to_le_bytes());
         v.extend_from_slice(&self.prev.2.to_le_bytes());
+        v.extend_from_slice(self.pending.0.as_bytes());
+        v.extend_from_slice(&self.pending.1.to_le_bytes());
         sealed(v)
     }
 
     fn decode(bytes: &[u8]) -> io::Result<Self> {
         let b = unseal(bytes, LOCK_MAGIC)?;
-        if b.len() != 32 + 8 + 2 * 20 {
+        if b.len() != 32 + 8 + 2 * 20 + 64 + 4 {
             return Err(invalid("bad lock file"));
         }
         Ok(Lock {
@@ -228,6 +239,10 @@ impl Lock {
                 u64::from_le_bytes(b[60..68].try_into().unwrap()),
                 u64::from_le_bytes(b[68..76].try_into().unwrap()),
                 u32::from_le_bytes(b[76..80].try_into().unwrap()),
+            ),
+            pending: (
+                Hash512(b[80..144].try_into().unwrap()),
+                u32::from_le_bytes(b[144..148].try_into().unwrap()),
             ),
         })
     }
@@ -304,6 +319,7 @@ impl SigningState {
                 count: 0,
                 file: id,
                 prev: NO_FILE,
+                pending: NO_PENDING,
             })?;
             s.install(&tmp)?;
         }
@@ -345,10 +361,12 @@ impl SigningState {
 
     /// The state, if it is the live copy the lock file describes: the file
     /// the lock names, with the count it names. The one other state
-    /// accepted is a crash between recording a reservation and renaming
-    /// its file into place: then the file in place is the one the lock
-    /// names as previous, one reservation behind. That reservation never
-    /// returned, so its leaf was never used, and the lock is repaired.
+    /// accepted is the file the lock names as previous, one reservation
+    /// behind: a crash between recording a reservation and renaming its
+    /// file into place, or a hard-link backup of that file put back. In
+    /// the second case the reservation returned and its leaf may have
+    /// signed, so either way the pending reservation the lock records is
+    /// completed, never undone: its leaf stays consumed.
     fn current(&self, held: &mut Held<'_>) -> io::Result<State> {
         let lock = held.read()?;
         let mut f = File::open(&self.path)?;
@@ -363,12 +381,20 @@ impl SigningState {
             return Ok(state);
         }
         if lock.prev != NO_FILE && id == lock.prev && state.count + 1 == lock.count {
+            let (key, leaf) = lock.pending;
+            let mut state = state;
+            let next = state.next.entry(key).or_insert(0);
+            *next = (*next).max(leaf.saturating_add(1));
+            state.count += 1;
+            let (tmp, new) = self.write_pending(&state)?;
             held.write(&Lock {
                 token: lock.token,
                 count: state.count,
-                file: id,
-                prev: NO_FILE,
+                file: new,
+                prev: id,
+                pending: lock.pending,
             })?;
+            self.install(&tmp)?;
             return Ok(state);
         }
         Err(invalid(
@@ -434,6 +460,7 @@ impl SigningState {
             count: state.count,
             file: id,
             prev,
+            pending: (*key, next),
         })?;
         self.install(&tmp)?;
         Ok(Some(next))

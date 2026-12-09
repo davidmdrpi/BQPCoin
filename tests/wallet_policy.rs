@@ -504,6 +504,20 @@ fn partial_transactions_check_what_they_carry() {
         PartialTx::new(*ptx.chain_id(), ptx.tx().clone(), wrong_path),
         Err(PartialError::Malformed)
     );
+    // A repeated input can't be mined: no partial is made for it, so no
+    // one signs (or spends a one-time leaf) on it.
+    assert_eq!(
+        alice.start_policy_spend(&chain, &[(out, 0), (out, 0)], pay(COIN)),
+        Err(WalletError::Partial(PartialError::Malformed))
+    );
+    let mut twice = ptx.tx().clone();
+    twice.inputs.push(twice.inputs[0].clone());
+    let mut doubled = spends(&ptx);
+    doubled.push(doubled[0].clone());
+    assert_eq!(
+        PartialTx::new(*ptx.chain_id(), twice, doubled),
+        Err(PartialError::Malformed)
+    );
     // Another spend doesn't combine.
     let other = alice
         .start_policy_spend(&chain, &[(out, 0)], pay(2 * COIN))

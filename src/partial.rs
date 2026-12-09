@@ -52,8 +52,8 @@ pub struct PartialTx {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PartialError {
-    /// An input count, clause or path that doesn't match, or a condition or
-    /// key index out of range.
+    /// An input count, clause or path that doesn't match, a repeated
+    /// input, or a condition or key index out of range.
     Malformed,
     /// A signature or preimage that doesn't verify.
     Invalid,
@@ -92,6 +92,12 @@ impl PartialTx {
         inputs: Vec<InputSpend>,
     ) -> Result<Self, PartialError> {
         if inputs.len() != tx.inputs.len() {
+            return Err(PartialError::Malformed);
+        }
+        // A repeated outpoint can't be mined: refuse it before anyone signs
+        // (and spends one-time leaves) for it.
+        let mut seen = std::collections::HashSet::new();
+        if !tx.inputs.iter().all(|i| seen.insert(i.prev)) {
             return Err(PartialError::Malformed);
         }
         let mut out = Vec::with_capacity(inputs.len());

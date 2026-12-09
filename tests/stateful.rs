@@ -713,30 +713,38 @@ fn a_backup_taken_between_the_two_writes_is_refused() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A crash after a reservation is recorded in the lock but before its
-/// file is renamed into place leaves the previous file, one reservation
-/// behind, where the lock says it was. That is recovered: the reservation
-/// never returned, so its leaf is offered again. (Simulated by keeping the
-/// previous file's inode with a hard link and putting it back.)
+/// The previous state file back in place, one reservation behind the lock
+/// that names it: a crash after a reservation was recorded but before its
+/// file was renamed into place, or a hard-link backup (`cp -al`,
+/// rsnapshot) of that file put back after a reservation that returned,
+/// and may have signed. They can't be told apart, so recovery completes
+/// the pending reservation the lock records: its leaf stays consumed, and
+/// is never offered again. (Simulated with a hard link kept to the
+/// previous file and renamed back.)
 #[test]
-fn a_crash_before_the_rename_is_recovered() {
+fn recovery_keeps_the_pending_leaf_consumed() {
     let dir = state_dir("crash");
     let path = dir.join("signing-state");
     let _w = Wallet::generate_with_signing_state(SigScheme::SlhDsaShake128f, &path).unwrap();
     let state = SigningState::open(&path).unwrap();
     let key = Hash512([2; 64]);
+    let other = Hash512([3; 64]);
     assert_eq!(state.reserve(&key, 100).unwrap(), Some(0));
+    assert_eq!(state.reserve(&other, 100).unwrap(), Some(0));
     let keep = dir.join("keep");
     std::fs::hard_link(&path, &keep).unwrap();
-    // The interrupted reservation: recorded, but (we pretend) never renamed
-    // into place and never returned.
+    // A reservation that returned: leaf 1 may have signed.
     assert_eq!(state.reserve(&key, 100).unwrap(), Some(1));
     std::fs::rename(&keep, &path).unwrap();
     drop(state);
     let state = SigningState::open(&path).unwrap();
-    assert_eq!(state.next_leaf(&key).unwrap(), 1);
-    assert_eq!(state.reserve(&key, 100).unwrap(), Some(1));
+    assert_eq!(state.next_leaf(&key).unwrap(), 2);
     assert_eq!(state.reserve(&key, 100).unwrap(), Some(2));
+    assert_eq!(state.reserve(&other, 100).unwrap(), Some(1));
+    drop(state);
+    // And it stays so across another open.
+    let state = SigningState::open(&path).unwrap();
+    assert_eq!(state.reserve(&key, 100).unwrap(), Some(3));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

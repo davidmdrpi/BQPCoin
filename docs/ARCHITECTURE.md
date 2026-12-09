@@ -124,11 +124,15 @@ key**, and a signature says which it uses.
     replaces), and only then renames it into place. A copy restored from
     a backup no longer matches: in a new place the identities differ, and
     over the live files the lock's record or the count is older;
-  * **crash recovery by identity:** a crash between recording a
-    reservation and the rename leaves the previous file in place, one
-    reservation behind, exactly where the lock says it was. That is the
-    only mismatch accepted (the reservation never returned, so its leaf
-    was never used), and the lock is repaired. A count alone is never
+  * **recovery by identity, keeping the leaf consumed:** a crash
+    between recording a reservation and the rename leaves the previous
+    file in place, one reservation behind, exactly where the lock says it
+    was. So does a hard-link backup (`cp -al`, rsnapshot) of that file put
+    back after a reservation that returned and may have signed, and the
+    two can't be told apart. That is the only mismatch accepted, and the
+    lock records the pending reservation (key and leaf), so recovery
+    completes it: the leaf stays consumed, never offered again. A count
+    alone is never
     evidence: the previous design accepted a state one reservation
     *ahead* of its lock as a crash, so a backup taken between its two
     writes could roll reservations back (`a_backup_taken_between_the_two_writes_is_refused`).
@@ -290,7 +294,9 @@ chain that can verify a SHAKE256-256 preimage.
 * **Co-signing.** A `PartialTx` carries the chain, the transaction, and
   per input the spent output, clause and path, so a co-signer needs
   nothing else to check and sign it, and every co-signer signs the same
-  clause. All of that is fixed when it's made and can't be edited after,
+  clause. A repeated input, which consensus would refuse, is
+  refused when it's made, before anyone signs (or spends a one-time leaf)
+  for it. All of that is fixed when it's made and can't be edited after,
   so no signature outlives its message. Each signature and preimage is
   verified as it's added, from a wallet, another copy (`combine`, for
   parallel signing) or the wire, so `finalize` only picks each
@@ -327,7 +333,8 @@ paths, other spends, other chains and spent or misstated inputs; signing
 never revealing a preimage, and an unrelated partial getting no signature
 or secret; preimages restored from their own backup; and stateful keys in
 policies signing with one-time leaves, a replacement for an abandoned
-partial with the next leaf. Each guarantee's
+partial with the next leaf; and a repeated input refused before anyone
+signs. Each guarantee's
 test fails without it (checked by mutation). Each rule's test fails without
 it (checked by mutation).
 
