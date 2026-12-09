@@ -127,24 +127,30 @@ fn the_cli_drives_a_wallet_payments_and_claims() {
     // A regtest snapshot holding the key's outputs in all four formats.
     let k: [u8; 32] = bqpcoin::hash::from_hex(KEY).unwrap().try_into().unwrap();
     let outs = outputs_of_key(&secp256k1::public_key(&k).unwrap()).unwrap();
-    let entries = build_snapshot(
-        &outs
-            .iter()
-            .enumerate()
-            .map(|(i, o)| {
-                (
-                    BtcOutPoint {
-                        txid: [i as u8 + 1; 32],
-                        vout: 0,
-                    },
-                    *o,
-                    COIN,
-                )
-            })
-            .collect::<Vec<(BtcOutPoint, SnapshotOutput, Amount)>>(),
-        &[],
-    )
-    .unwrap();
+    let mut outputs: Vec<(BtcOutPoint, SnapshotOutput, Amount)> = outs
+        .iter()
+        .enumerate()
+        .map(|(i, o)| {
+            (
+                BtcOutPoint {
+                    txid: [i as u8 + 1; 32],
+                    vout: 0,
+                },
+                *o,
+                COIN,
+            )
+        })
+        .collect();
+    // A fifth output of the key, worth less than the fee.
+    outputs.push((
+        BtcOutPoint {
+            txid: [9; 32],
+            vout: 0,
+        },
+        outs[2],
+        500,
+    ));
+    let entries = build_snapshot(&outputs, &[]).unwrap();
     let snapshot =
         std::env::temp_dir().join(format!("bqpcoin-cli-{}.snap", u64::from_le_bytes(rnd)));
     std::fs::write(&snapshot, encode_snapshot(&entries)).unwrap();
@@ -153,6 +159,24 @@ fn the_cli_drives_a_wallet_payments_and_claims() {
     let created = node.json(&["wallet", "create"]);
     assert_eq!(created["seed"].as_str().unwrap().len(), 128);
     node.cli(&["wallet", "unlock", "600"]);
+    // Raw RPC: secret parameters only as `-`, read from standard input.
+    let literal = node.run(&["rpc", "walletpassphrase", "a long passphrase", "60"], "");
+    assert!(!literal.status.success());
+    assert!(String::from_utf8_lossy(&literal.stderr).contains("standard input"));
+    node.cli_in(
+        &["rpc", "walletpassphrase", "-", "600"],
+        "a long passphrase\n",
+    );
+    // A hashlock preimage likewise: from standard input, never an argument.
+    let pre = "07".repeat(32);
+    let given = node.run(&["descriptor", "preimage", &pre], &format!("{pre}\n"));
+    assert!(!given.status.success());
+    assert!(String::from_utf8_lossy(&given.stderr).contains("never as an argument"));
+    let hash = node.cli_in(&["descriptor", "preimage"], &format!("{pre}\n"));
+    assert_eq!(
+        hash,
+        bqpcoin::hash::to_hex(&bqpcoin::policy::hashlock(&[7; 32]))
+    );
     let addr = node.cli(&["wallet", "address"]);
     assert!(Address::decode(&addr).is_some());
     node.cli(&["rpc", "generatetoaddress", "4", &addr]);
@@ -175,24 +199,60 @@ fn the_cli_drives_a_wallet_payments_and_claims() {
     );
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("never as an argument"));
+    // One selected output first, as an interrupted run would leave it.
+    let first = format!("{}:0", bqpcoin::hash::to_hex(&[1u8; 32]));
     let claimed = node.cli_in(
+        &[
+            "claim",
+            "--snapshot",
+            snap,
+            "--to",
+            &addr,
+            "--fee",
+            "1000",
+            "--outpoint",
+            &first,
+        ],
+        &format!("{WIF}\n"),
+    );
+    assert_eq!(claimed.lines().count(), 1, "{claimed}");
+    node.cli(&["rpc", "generatetoaddress", "1", &payee]);
+    // Run again over everything: the claimed one and the one below the fee
+    // are skipped, and the other three are claimed.
+    let rerun = node.run(
         &["claim", "--snapshot", snap, "--to", &addr, "--fee", "1000"],
         &format!("{WIF}\n"),
     );
-    assert_eq!(claimed.lines().count(), 4, "{claimed}");
+    assert!(
+        rerun.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rerun.stderr)
+    );
+    let report = String::from_utf8_lossy(&rerun.stderr).to_string();
+    assert_eq!(
+        String::from_utf8_lossy(&rerun.stdout).lines().count(),
+        3,
+        "{report}"
+    );
+    assert!(
+        report.contains(&format!("{first}: already claimed")),
+        "{report}"
+    );
+    assert!(report.contains("no more than the fee"), "{report}");
     assert_eq!(
         node.json(&["rpc", "getrawmempool"])
             .as_array()
             .unwrap()
             .len(),
-        5
+        3,
+        "the three new claims (the payment confirmed with the first)"
     );
     node.cli(&["rpc", "generatetoaddress", "1", &payee]);
     let after: u64 = node.cli(&["wallet", "balance"]).parse().unwrap();
     // Paid out 1.5 coins and 2,000 in fees; claimed 4 coins less 4,000.
     assert_eq!(after, before - 150_000_000 - 2_000 + 4 * COIN - 4_000);
-    // Claiming again (the key from a file) is refused: the entries are
-    // claimed.
+    // Claiming again (the key from a file): everything is claimed, so
+    // nothing is submitted.
     let key_file = dir.join("key");
     std::fs::write(&key_file, KEY).unwrap();
     let again = node.run(
@@ -207,8 +267,14 @@ fn the_cli_drives_a_wallet_payments_and_claims() {
         ],
         "",
     );
-    assert!(!again.status.success());
-    assert!(String::from_utf8_lossy(&again.stderr).contains("rejected"));
+    assert!(again.status.success());
+    assert!(again.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&again.stderr)
+            .matches("already claimed")
+            .count(),
+        4
+    );
     // A second node, synced from the first, restores the wallet from its
     // seed on standard input (never an argument), funds on its second
     // address included.

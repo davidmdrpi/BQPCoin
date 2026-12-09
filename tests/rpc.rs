@@ -407,3 +407,104 @@ fn a_restore_finds_later_addresses_and_spends_from_them() {
         let _ = std::fs::remove_dir_all(d);
     }
 }
+
+/// A wallet restored before its node has synced finds, after a rescan,
+/// funds on addresses past the first gap of empty ones (index 22 here),
+/// which only became visible with the new blocks.
+#[test]
+fn a_rescan_after_sync_finds_what_an_early_restore_missed() {
+    let nodes: Vec<Arc<Node>> = (0..2).map(|i| node(&format!("rpc-rescan-{i}"))).collect();
+    let dirs: Vec<PathBuf> = (0..2).map(|i| dir(&format!("rescan-{i}"))).collect();
+    let rpcs: Vec<Rpc> = (0..2).map(|i| Rpc::start(&nodes[i], &dirs[i])).collect();
+    let seed = rpcs[0].ok("createwallet", json!(["pass"]))["seed"].clone();
+    rpcs[0].ok("walletpassphrase", json!(["pass", 600]));
+    let addrs: Vec<String> = (0..22)
+        .map(|_| {
+            rpcs[0]
+                .ok("getnewaddress", json!([]))
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    let payee = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"payee")
+        .address()
+        .to_string();
+    mine(&nodes[0], &addrs[2], 1); // index 3
+    mine(&nodes[0], &addrs[21], 1); // index 22
+    mine(&nodes[0], &payee, 2);
+    let full = rpcs[0].ok("getbalance", json!([])).as_u64().unwrap();
+    // Restored on a node that hasn't synced: keys 0-19, nothing found.
+    let r = rpcs[1].ok("restorewallet", json!([seed, "other"]));
+    assert_eq!(r["keys"], 20);
+    assert_eq!(
+        rpcs[1].code("restorewallet", json!([seed, "other"])),
+        codes::WALLET
+    );
+    nodes[1]
+        .connect(nodes[0].local_addr().unwrap(), Some(nodes[0].node_id()))
+        .unwrap();
+    let h = nodes[0].tip().0;
+    assert!(nodes[1].wait_until(Duration::from_secs(30), |s| s.chain.height() == h));
+    // Synced: index 3 shows (its key exists), index 22 doesn't.
+    let subsidy = Params::regtest().subsidy(1);
+    assert_eq!(
+        rpcs[1].ok("getbalance", json!([])).as_u64().unwrap(),
+        subsidy
+    );
+    // A rescan derives new keys, so it needs the wallet unlocked; then it
+    // continues the gap from index 3 to 22, and past it.
+    assert_eq!(
+        rpcs[1].code("rescanwallet", json!([])),
+        codes::WALLET_LOCKED
+    );
+    rpcs[1].ok("walletpassphrase", json!(["other", 60]));
+    let r = rpcs[1].ok("rescanwallet", json!([]));
+    assert_eq!(r["keys"], 22 + 1 + 20);
+    assert_eq!(r["balance"].as_u64().unwrap(), full);
+    // Too many keys asked for is refused, not quietly capped.
+    assert_eq!(
+        rpcs[1].code("rescanwallet", json!([rpc::MAX_DISCOVER_KEYS + 1])),
+        codes::INVALID_PARAMS
+    );
+    for d in dirs {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// Creating a stateful wallet that fails (an empty passphrase, or a wallet
+/// file that can't be written) leaves no signing state behind, so a retry
+/// works; signing state that was there before is never touched.
+#[test]
+fn a_failed_stateful_creation_can_be_retried() {
+    let n = node("rpc-hybrid");
+    let d = dir("hybrid");
+    let r = Rpc::start(&n, &d);
+    let state = d.join(rpc::SIGNING_STATE_FILE);
+    assert_eq!(
+        r.code("createwallet", json!(["", "hybrid"])),
+        codes::INVALID_PARAMS
+    );
+    assert!(!state.exists());
+    // The wallet file can't be written: the state this call made goes too.
+    std::fs::create_dir(d.join(rpc::WALLET_FILE)).unwrap();
+    assert_eq!(
+        r.code("createwallet", json!(["pass", "hybrid"])),
+        codes::WALLET
+    );
+    assert!(!state.exists());
+    std::fs::remove_dir(d.join(rpc::WALLET_FILE)).unwrap();
+    // Somebody's existing state is refused, and left as it was.
+    std::fs::write(&state, b"not ours").unwrap();
+    let e = r
+        .call("createwallet", json!(["pass", "hybrid"]))
+        .unwrap_err();
+    assert_eq!(e.code, codes::WALLET);
+    assert!(e.message.contains("move it aside"), "{}", e.message);
+    assert_eq!(std::fs::read(&state).unwrap(), b"not ours");
+    std::fs::remove_file(&state).unwrap();
+    let created = r.ok("createwallet", json!(["pass", "hybrid"]));
+    assert_eq!(created["one_time_signing"], true);
+    assert!(state.exists());
+    let _ = std::fs::remove_dir_all(&d);
+}

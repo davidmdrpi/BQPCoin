@@ -780,24 +780,32 @@ impl Wallet {
     }
 
     /// Derive receiving keys until `gap` consecutive indices hold no
-    /// unspent output, as a restored wallet must: the seed alone doesn't
-    /// say how many addresses were handed out. Keys up to `at_least` are
-    /// derived regardless. Returns how many keys the wallet has.
-    pub fn discover(&mut self, chain: &Chain, gap: u32, at_least: u32) -> Result<u32, WalletError> {
+    /// funds by `funded`, as a restored wallet must: the seed alone doesn't
+    /// say how many addresses were handed out. At least `keys` keys are
+    /// derived regardless. Repeatable: keys the wallet has aren't derived
+    /// again, so after more of the chain arrives it continues from where
+    /// funds now appear (a rescan). `funded` is usually a snapshot of the
+    /// chain's funded addresses ([`Chain::funded_addresses`]), so no chain
+    /// lock is held while keys derive. Returns how many keys the wallet has.
+    pub fn discover(
+        &mut self,
+        funded: &dyn Fn(&Address) -> bool,
+        gap: u32,
+        keys: u32,
+    ) -> Result<u32, WalletError> {
         let mut last_used: Option<u32> = None;
         let mut index = 0u32;
         loop {
             let end = match last_used {
-                Some(u) => u.saturating_add(gap).max(at_least),
-                None => gap.saturating_sub(1).max(at_least),
-            };
+                Some(u) => u.saturating_add(gap),
+                None => gap.saturating_sub(1),
+            }
+            .max(keys.saturating_sub(1));
             if index > end {
                 break;
             }
             self.derive(index)?;
-            let addr = self.pubs[&index].address();
-            let one: HashSet<Address> = [addr].into_iter().collect();
-            if chain.utxos_for(&one).next().is_some() {
+            if funded(&self.pubs[&index].address()) {
                 last_used = Some(index);
             }
             index += 1;

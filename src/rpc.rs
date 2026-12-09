@@ -42,6 +42,8 @@ pub const DEFAULT_FEE: Amount = 10_000;
 /// Unused receiving keys a restore derives past the last one holding
 /// funds before it stops looking.
 pub const RESTORE_GAP: u32 = 20;
+/// The most keys a restore or rescan derives on request.
+pub const MAX_DISCOVER_KEYS: u64 = 100_000;
 
 /// The scheme of a new wallet when none is given: SLH-DSA-SHAKE-256s
 /// (category 5, the documented main-network default), or the fast
@@ -570,6 +572,8 @@ pub const METHODS: &[(&str, &str)] = &[
     ("generatetoaddress", "count address (regtest only)"),
     ("createwallet", "passphrase [scheme]"),
     ("restorewallet", "seed_hex passphrase [scheme] [keys]"),
+    ("rescanwallet", "[keys]"),
+    ("claimstatus", "[nullifier_hex, ...]"),
     ("walletpassphrase", "passphrase seconds"),
     ("walletlock", ""),
     ("getwalletinfo", ""),
@@ -668,9 +672,12 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
                     p.str(1, "passphrase")?,
                     Some(seed(p.str(0, "seed")?)?),
                     p.opt_str(2, "scheme")?,
-                    p.opt_u64(3, "keys")?.unwrap_or(0).min(100_000) as u32,
+                    keys_param(&p, 3)?,
                 )
             };
+            if pass.is_empty() {
+                return Err(params_err("the passphrase must not be empty"));
+            }
             let (allowed, default) = node.with_state(|s| {
                 (
                     s.chain.params().allowed_schemes.clone(),
@@ -691,18 +698,31 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
             if w.loaded.is_some() {
                 return Err(err(codes::WALLET, "a wallet exists"));
             }
+            let state_path = w.dir.join(SIGNING_STATE_FILE);
+            let mut created_state = false;
             let new = match s {
                 // The seed doesn't say how many addresses were handed out:
-                // derive until RESTORE_GAP in a row hold nothing.
+                // derive until RESTORE_GAP in a row hold nothing (and
+                // `rescanwallet` continues once more of the chain arrives).
                 Some(seed) => {
                     let mut w = Wallet::from_seed(seed, sch);
-                    node.with_state(|s| w.discover(&s.chain, RESTORE_GAP, at_least))?;
+                    discover(node, &mut w, at_least)?;
                     w
                 }
                 // Only a new seed can have signing state: its keys have
-                // never signed.
+                // never signed. Existing state is never touched.
                 None if sch.is_stateful() => {
-                    Wallet::generate_with_signing_state(sch, &w.dir.join(SIGNING_STATE_FILE))
+                    if state_path.exists() {
+                        return Err(err(
+                            codes::WALLET,
+                            format!(
+                                "{} exists without a wallet: move it aside to create a new stateful wallet",
+                                state_path.display()
+                            ),
+                        ));
+                    }
+                    created_state = true;
+                    Wallet::generate_with_signing_state(sch, &state_path)
                         .map_err(|e| err(codes::WALLET, format!("signing state: {e}")))?
                 }
                 None => Wallet::generate(sch),
@@ -715,8 +735,48 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
                 "seed": if method == "createwallet" { Some(to_hex(&new.seed()?)) } else { None },
                 "keys": new.addresses().len(),
             });
-            w.install(new, pass)?;
+            if let Err(e) = w.install(new, pass) {
+                // The new seed is gone with the failed wallet, so the state
+                // this call created belongs to no one: remove it, so a
+                // retry can create its own.
+                if created_state {
+                    let lock = format!("{}.lock", state_path.display());
+                    let _ = std::fs::remove_file(&state_path);
+                    let _ = std::fs::remove_file(lock);
+                }
+                return Err(e);
+            }
             Ok(out)
+        }
+        "rescanwallet" => {
+            let keys = keys_param(&p, 0)?;
+            let mut w = wallet();
+            let n = discover(node, w.get_mut()?, keys)?;
+            w.save()?;
+            let wallet = w.get()?;
+            Ok(json!({
+                "keys": n,
+                "balance": node.with_state(|s| wallet.balance(&s.chain)),
+            }))
+        }
+        "claimstatus" => {
+            // Each snapshot nullifier (hex): claimed on chain, pending in the
+            // pool, or neither.
+            let all = p.array(0, "nullifiers")?;
+            let mut out = vec![];
+            for v in all {
+                let n = v
+                    .as_str()
+                    .and_then(Hash512::from_hex)
+                    .ok_or_else(|| params_err("nullifiers: hex strings"))?;
+                out.push(node.with_state(|s| {
+                    json!({
+                        "claimed": s.chain.is_nullified(&n),
+                        "pending": s.mempool.holds_nullifier(&n),
+                    })
+                }));
+            }
+            Ok(json!(out))
         }
         "walletpassphrase" => {
             let pass = p.str(0, "passphrase")?;
@@ -991,6 +1051,23 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
             format!("unknown method `{method}` (try `help`)"),
         )),
     }
+}
+
+/// The optional `keys` parameter at `i`: how many keys to derive at least.
+fn keys_param(p: &Params, i: usize) -> Result<u32, RpcError> {
+    match p.opt_u64(i, "keys")? {
+        None => Ok(0),
+        Some(k) if k <= MAX_DISCOVER_KEYS => Ok(k as u32),
+        Some(_) => Err(params_err(format!("keys: at most {MAX_DISCOVER_KEYS}"))),
+    }
+}
+
+/// Run discovery for `wallet` against one snapshot of the chain's funded
+/// addresses: the node's lock is held only to take the snapshot, not while
+/// keys derive.
+fn discover(node: &Node, wallet: &mut Wallet, keys: u32) -> Result<u32, RpcError> {
+    let funded = node.with_state(|s| s.chain.funded_addresses());
+    Ok(wallet.discover(&|a| funded.contains(a), RESTORE_GAP, keys)?)
 }
 
 fn submit(node: &Node, tx: Transaction) -> Result<Value, RpcError> {

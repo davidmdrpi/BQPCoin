@@ -131,9 +131,11 @@ cargo run --release -- send <bqp1… address> 1.5 --datadir ./node-a
 `descriptor` and `partial` do policies and co-signing, `claim` proves
 claims of BTC snapshot outputs from a WIF key, and `rpc METHOD` reaches
 any method (`rpc help` lists them). Secrets are never arguments: a seed to
-restore (`wallet restore`) or a Bitcoin key to claim with is read from
-standard input or `--seed-file`/`--key-file`, and passphrases from
-`BQPCOIN_PASSPHRASE` or standard input.
+restore (`wallet restore`), a Bitcoin key to claim with, or a hashlock
+preimage is read from standard input or a `--…-file` option, raw `rpc`
+reads `-` parameters from standard input, and passphrases come from
+`BQPCOIN_PASSPHRASE` or standard input. After restoring on a node that
+was still syncing, `wallet rescan` finds the rest.
 
 Example `demo` output (SLH-DSA-SHAKE-256s, release build):
 
@@ -188,9 +190,9 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `tests/lms.rs` | LMS: RFC 8554 Test Case 2 byte for byte, NIST ACVP SHAKE256/192 vectors, chain counts, SHAKE256/192 signatures against `hbs-lms` both ways, tampering |
 | `tests/wallet_policy.rs` | Wallet policies: descriptor round trips and malformed descriptors, restoring keys from origins, per-clause status through timelocks, preimages and maturity, 2-of-3 co-signing serially and in parallel, partial-transaction checks (repeated inputs and checked amounts among them), preimages released only explicitly and backed up separately, one-time leaves in policies (and an abandoned partial's) |
 | `tests/wallet_file.rs` | The wallet file: round trip, locked wallets, passphrases, nothing secret in the clear, tampering, sections bound to their wallet, saving, unlock checks |
-| `tests/rpc.rs` | The RPC: the cookie, errors, loopback only (server and client), unauthenticated bodies never read, the wallet's lock cycle (renewal needs the passphrase) and restart, payments in a row, the mainnet default scheme, restoring later addresses, three nodes co-signing |
+| `tests/rpc.rs` | The RPC: the cookie, errors, loopback only (server and client), unauthenticated bodies never read, the wallet's lock cycle (renewal needs the passphrase) and restart, payments in a row, the mainnet default scheme, restoring later addresses, rescanning after sync, retrying a failed stateful creation, three nodes co-signing |
 | `tests/claim_tool.rs` | The claim tool: WIF vectors, snapshot files, a key's entries in every format, claims accepted |
-| `tests/cli.rs` | The binary end to end: node, RPC, wallet, send and claim subcommands, secrets on standard input, a second node restoring the wallet |
+| `tests/cli.rs` | The binary end to end: node, RPC, wallet, send and claim subcommands, secrets on standard input, resuming a claim batch, a second node restoring the wallet |
 | `tests/stateful.rs` | The hybrid: both signing paths and contexts, a one-time spend recorded, a leaf used on the active chain refused, one leaf twice in a transaction or block, pending conflicts, reorg and restart; the wallet's signing state (fallback without it, abandoned payments, restarts, reorgs, restored backups (one on a reused inode, one taken between a reservation's writes), a crash or hard-link restore before the rename (the pending leaf kept consumed), file systems without inode generations, another wallet's state, shared instances, exhaustion, a crash between writes, broken state); payment sizes; mainnet policy |
 | `tests/chain.rs` | Tests: payments, double-spends, forgeries, replay, reorgs, invalid branches, bad PoW, retargeting, sync helpers |
 | `tests/storage.rs` | Persistence: restart, reorg after restart, invalid status, failure injection, network binding |

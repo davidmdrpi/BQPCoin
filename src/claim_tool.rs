@@ -142,9 +142,45 @@ pub enum ClaimToolError {
     Prove(crate::stark::StarkError),
 }
 
-/// Prove a claim transaction for each of `claims` (entries of `entries`,
-/// whose root must be `snapshot_root`), paying its value less `fee` to
-/// `to`.
+/// Prove the claim transaction for one of `claims`' entries (of
+/// `entries`, whose root must be `snapshot_root_expected`), paying its
+/// value less `fee` to `to`.
+pub fn build_claim(
+    chain_id: &Hash512,
+    snapshot_root_expected: &Hash512,
+    entries: &[SnapshotEntry],
+    c: &Claimable,
+    k: &[u8; 32],
+    to: Address,
+    fee: Amount,
+) -> Result<Transaction, ClaimToolError> {
+    if snapshot_root(entries) != *snapshot_root_expected {
+        return Err(ClaimToolError::WrongSnapshot);
+    }
+    secp256k1::scalar(k).ok_or(ClaimToolError::BadKey)?;
+    let value = c
+        .entry
+        .value
+        .checked_sub(fee)
+        .filter(|v| *v > 0)
+        .ok_or(ClaimToolError::BelowFee(c.entry))?;
+    build_claim_tx(
+        chain_id,
+        snapshot_root_expected,
+        c.entry,
+        c.variant,
+        snapshot_proof(entries, c.index),
+        k,
+        vec![TxOut { value, address: to }],
+        0,
+    )
+    .map_err(ClaimToolError::Prove)
+}
+
+/// Prove a claim transaction for each of `claims` ([`build_claim`]); the
+/// first failure fails the batch. Tools that should go on past one entry
+/// (one already claimed, one worth less than the fee) call `build_claim`
+/// per entry.
 pub fn build_claims(
     chain_id: &Hash512,
     snapshot_root_expected: &Hash512,
@@ -154,30 +190,8 @@ pub fn build_claims(
     to: Address,
     fee: Amount,
 ) -> Result<Vec<Transaction>, ClaimToolError> {
-    if snapshot_root(entries) != *snapshot_root_expected {
-        return Err(ClaimToolError::WrongSnapshot);
-    }
-    secp256k1::scalar(k).ok_or(ClaimToolError::BadKey)?;
     claims
         .iter()
-        .map(|c| {
-            let value = c
-                .entry
-                .value
-                .checked_sub(fee)
-                .filter(|v| *v > 0)
-                .ok_or(ClaimToolError::BelowFee(c.entry))?;
-            build_claim_tx(
-                chain_id,
-                snapshot_root_expected,
-                c.entry,
-                c.variant,
-                snapshot_proof(entries, c.index),
-                k,
-                vec![TxOut { value, address: to }],
-                0,
-            )
-            .map_err(ClaimToolError::Prove)
-        })
+        .map(|c| build_claim(chain_id, snapshot_root_expected, entries, c, k, to, fee))
         .collect()
 }

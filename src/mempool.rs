@@ -55,6 +55,12 @@ impl Mempool {
         self.txs.is_empty()
     }
 
+    /// Whether a pooled transaction holds `nullifier` (a claimed snapshot
+    /// entry or a one-time leaf).
+    pub fn holds_nullifier(&self, nullifier: &Hash512) -> bool {
+        self.nullifiers.contains_key(nullifier)
+    }
+
     /// Whether a pooled transaction spends `op`.
     pub fn spends(&self, op: &OutPoint) -> bool {
         self.spent.contains_key(op)

@@ -30,24 +30,29 @@ USAGE:
     Wallet and co-signing (talk to a running node over its RPC; give the
     node's --datadir, which holds the cookie, and --network if not regtest):
     bqpcoin wallet create [--scheme S] | restore [--seed-file F] [--keys N] [--scheme S]
-                   | unlock [SECONDS] | lock | info | address | balance
+                   | unlock [SECONDS] | lock | rescan [--keys N] | info | address | balance
                    | unspent | seed
     bqpcoin send ADDRESS AMOUNT [--fee N]
     bqpcoin descriptor newkey | import DESCRIPTOR | list | coins
-                   | preimage HEX | preimages | sweep OUTPOINT ADDRESS [--fee N]
+                   | preimage [--preimage-file F] | preimages | sweep OUTPOINT ADDRESS [--fee N]
     bqpcoin partial create INPUTS OUTPUTS | sign P | release P INPUT
                    | combine P P... | decode P | finalize P [--no-broadcast]
-    bqpcoin claim  --snapshot FILE [--key-file F] --to ADDRESS [--fee N] [--dry-run]
-    bqpcoin rpc    METHOD [ARG...]          (any method; `rpc help` lists them)
+    bqpcoin claim  --snapshot FILE [--key-file F] --to ADDRESS [--fee N]
+                   [--outpoint TXID:VOUT[,...]] [--dry-run]
+    bqpcoin rpc    METHOD [ARG...]          (any method; `rpc help` lists them;
+                                             `-` reads an argument from stdin)
       common:      [--datadir DIR] [--rpc HOST:PORT] [--network regtest|main]
 
     AMOUNT is in base units (1 coin = 100000000), or coins with a decimal
     point (1.5). P is a partial transaction: hex, @FILE, or - for stdin.
     INPUTS is JSON [[\"TXID:INDEX\", CLAUSE], ...]; OUTPUTS is JSON
     [[\"ADDRESS\", AMOUNT], ...]. Secrets are never arguments: a restored
-    seed and a claim's Bitcoin key (WIF or hex) come from the file option or
-    standard input, and passphrases from BQPCOIN_PASSPHRASE or standard
-    input (after the seed or key).
+    seed, a claim's Bitcoin key (WIF or hex) and a hashlock preimage come
+    from the file option or standard input, and passphrases from
+    BQPCOIN_PASSPHRASE or standard input (after the seed or key). With
+    `rpc`, secret parameters must be `-` and are read from standard input.
+    After restoring before the node has synced, `wallet rescan` finds
+    addresses funded in the blocks that arrived since.
     With --datadir the node serves its RPC (default port: P2P port + 1) and
     keeps its wallet there, encrypted under the passphrase.
 
@@ -608,10 +613,32 @@ mod client {
             "rpc" => {
                 let a = parse(args, &[], &[]);
                 let method = pos(&a, 0, "METHOD");
-                // Each argument as JSON if it parses, else as a string.
+                // Secret parameters never as arguments: these must be `-`,
+                // read (one per line, in order) from standard input.
+                let secret_at: &[usize] = match method.as_str() {
+                    "createwallet" | "walletpassphrase" | "addpreimage" => &[0],
+                    "restorewallet" => &[0, 1],
+                    _ => &[],
+                };
+                for &i in secret_at {
+                    if a.positional.get(i + 1).is_some_and(|x| x != "-") {
+                        die(format!(
+                            "{method}: give parameter {} as - and its value on standard input",
+                            i + 1
+                        ));
+                    }
+                }
+                // Each argument as JSON if it parses, else as a string; `-`
+                // reads a string from standard input.
                 let params: Vec<Value> = a.positional[1..]
                     .iter()
-                    .map(|x| serde_json::from_str(x).unwrap_or_else(|_| json!(x)))
+                    .map(|x| {
+                        if x == "-" {
+                            json!(secret_line("value"))
+                        } else {
+                            serde_json::from_str(x).unwrap_or_else(|_| json!(x))
+                        }
+                    })
                     .collect();
                 print(&connect(&a).call(&method, json!(params)));
             }
@@ -650,6 +677,13 @@ mod client {
                         c.call("walletpassphrase", json!([passphrase(), secs]))
                     }
                     "lock" => c.call("walletlock", json!([])),
+                    "rescan" => {
+                        let keys: Option<u64> = a
+                            .flags
+                            .get("--keys")
+                            .map(|k| k.parse().unwrap_or_else(|_| die("bad --keys")));
+                        c.call("rescanwallet", json!([keys]))
+                    }
                     "info" => c.call("getwalletinfo", json!([])),
                     "address" => c.call("getnewaddress", json!([])),
                     "balance" => c.call("getbalance", json!([])),
@@ -668,7 +702,7 @@ mod client {
                 ));
             }
             "descriptor" => {
-                let a = parse(args, &["--fee"], &[]);
+                let a = parse(args, &["--fee", "--preimage-file"], &[]);
                 let c = connect(&a);
                 let fee = a.flags.get("--fee").map(|f| amount(f));
                 let v = match pos(&a, 0, "a descriptor command").as_str() {
@@ -676,7 +710,17 @@ mod client {
                     "import" => c.call("importdescriptor", json!([pos(&a, 1, "DESCRIPTOR")])),
                     "list" => c.call("listdescriptors", json!([])),
                     "coins" => c.call("listpolicycoins", json!([])),
-                    "preimage" => c.call("addpreimage", json!([pos(&a, 1, "HEX")])),
+                    "preimage" => {
+                        if a.positional.len() > 1 {
+                            die(
+                                "give the preimage on standard input or with --preimage-file, never as an argument",
+                            );
+                        }
+                        c.call(
+                            "addpreimage",
+                            json!([secret(&a, "--preimage-file", "preimage (hex)")]),
+                        )
+                    }
                     "preimages" => c.call("dumppreimages", json!([])),
                     "sweep" => c.call(
                         "sweeppolicy",
@@ -730,7 +774,14 @@ mod client {
         use bqpcoin::claim_tool::*;
         let a = parse(
             args,
-            &["--snapshot", "--key-file", "--to", "--fee", "--key"],
+            &[
+                "--snapshot",
+                "--key-file",
+                "--to",
+                "--fee",
+                "--key",
+                "--outpoint",
+            ],
             &["--dry-run"],
         );
         let need = |f: &str| {
@@ -768,23 +819,72 @@ mod client {
             .get("--fee")
             .map(|f| amount(f))
             .unwrap_or(rpc::DEFAULT_FEE);
-        let claims = claimable(&entries, &k).unwrap_or_else(|| die("bad key"));
-        if claims.is_empty() {
-            die("the snapshot holds no output of this key");
+        let mut claims = claimable(&entries, &k).unwrap_or_else(|| die("bad key"));
+        let label = |e: &bqpcoin::snapshot::SnapshotEntry| {
+            format!(
+                "{}:{}",
+                bqpcoin::hash::to_hex(&e.outpoint.txid),
+                e.outpoint.vout
+            )
+        };
+        // --outpoint TXID:VOUT[,TXID:VOUT...]: only these entries.
+        if let Some(sel) = a.flags.get("--outpoint") {
+            let wanted: Vec<&str> = sel.split(',').collect();
+            claims.retain(|c| wanted.contains(&label(&c.entry).as_str()));
         }
-        eprintln!(
-            "{} claimable output(s); proving (seconds each)...",
-            claims.len()
-        );
-        let txs = build_claims(&chain_id, &root, &entries, &claims, &k, to, fee)
-            .unwrap_or_else(|e| die(format!("{e:?}")));
-        for tx in txs {
+        if claims.is_empty() {
+            die("the snapshot holds no (selected) output of this key");
+        }
+        // Each entry on its own: one already claimed (an interrupted earlier
+        // run), pending, or worth no more than the fee is reported and
+        // skipped, and the rest are still claimed.
+        let nullifiers: Vec<String> = claims
+            .iter()
+            .map(|c| c.entry.nullifier().to_hex())
+            .collect();
+        let status = c.call("claimstatus", json!([nullifiers]));
+        let mut failed = 0;
+        for (i, cl) in claims.iter().enumerate() {
+            let name = label(&cl.entry);
+            if status[i]["claimed"] == true {
+                eprintln!("{name}: already claimed, skipped");
+                continue;
+            }
+            if status[i]["pending"] == true {
+                eprintln!("{name}: a pending transaction claims it, skipped");
+                continue;
+            }
+            if cl.entry.value <= fee {
+                eprintln!(
+                    "{name}: worth {} base units, no more than the fee: skipped",
+                    cl.entry.value
+                );
+                continue;
+            }
+            eprintln!("{name}: proving ({} base units)...", cl.entry.value);
+            let tx = match build_claim(&chain_id, &root, &entries, cl, &k, to, fee) {
+                Ok(tx) => tx,
+                Err(e) => {
+                    eprintln!("{name}: {e:?}");
+                    failed += 1;
+                    continue;
+                }
+            };
             let hex = bqpcoin::hash::to_hex(&tx.to_bytes());
             if a.switches.contains("--dry-run") {
                 println!("{hex}");
-            } else {
-                print(&c.call("sendrawtransaction", json!([hex])));
+                continue;
             }
+            match rpc::call(c.addr, &c.cookie, "sendrawtransaction", json!([hex])) {
+                Ok(v) => print(&v),
+                Err(e) => {
+                    eprintln!("{name}: {} (code {})", e.message, e.code);
+                    failed += 1;
+                }
+            }
+        }
+        if failed > 0 {
+            die(format!("{failed} claim(s) failed"));
         }
     }
 }
