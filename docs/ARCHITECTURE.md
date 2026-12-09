@@ -25,7 +25,7 @@ gives only about 85-bit collision resistance against adversary B's BHT
 attack, below the 512-bit policy used everywhere else. BLAKE3 could still be
 used *inside* the migration STARK if prover speed demands it (§6).
 
-## 2. Consensus signatures: SLH-DSA (FIPS 205) **[built]**
+## 2. Consensus signatures: SLH-DSA (FIPS 205), and an LMS hybrid **[built]**
 
 | Scheme ID | Parameter set | Public key | Signature | NIST category | Mainnet |
 |---|---|---|---|---|---|
@@ -33,6 +33,7 @@ used *inside* the migration STARK if prover speed demands it (§6).
 | `0x04` | SLH-DSA-SHAKE-128s | 32 B | 7,856 B | 1 | **[decision]** |
 | `0x02` | SLH-DSA-SHAKE-192s | 48 B | 16,224 B | 3 | Yes |
 | `0x03` | SLH-DSA-SHAKE-256s | 64 B | 29,792 B | 5 | Yes (wallet default) |
+| `0x05` | LMS-SHAKE-192 (SP 800-208) + SLH-DSA-SHAKE-192s fallback | 96 B | 901 B one-time, 16,225 B fallback | 3 | Yes (opt-in) |
 
 **[decision] Should 128s be spendable on mainnet?** Your v0.1 table chose it
 for its 7.8 KB signatures, which is about 3.8× more transactions per block
@@ -45,12 +46,108 @@ chain is sized at ≥ 170 bits. The code supports either choice: allowing
 commits to the scheme, so outputs locked to 192s/256s are unaffected either
 way.
 
-**SHRINCS and other stateful hybrids.** A stateful path, with ~324 B
-signatures in your figures, is attractive. But stateful hash-based keys are
-broken by state reuse: a restored backup, a cloned VM or a second device.
-If adopted, it should be an *opt-in* scheme ID with a stateless SLH-DSA
-fallback key committed in the same address. That keeps a state-reuse
-accident from being catastrophic. **[planned]**
+### The stateful hybrid (`0x05`) **[built]**
+
+Stateful hash-based keys give much smaller signatures, but they are
+broken by state reuse: a restored backup, a cloned VM or a second device
+signing with the same one-time key. So the stateful path is an *opt-in*
+scheme ID whose address also commits to a **stateless SLH-DSA fallback
+key**, and a signature says which it uses.
+
+* **The stateful key** is LMS (RFC 8554) with NIST SP 800-208's
+  SHAKE256/192 parameter set `LMS_SHAKE_M24_H10` / `LMOTS_SHAKE_N24_W8`
+  (typecodes 0x15 / 0x10): 1,024 one-time keys (leaves) of 26 Winternitz
+  chains each, and a 900-byte signature. Its 192-bit SHAKE256 outputs
+  match the fallback's n, so both paths are category 3, the mainnet
+  policy. LMS was chosen over SHRINCS-style constructions (smaller,
+  ~0.3 KB, but unstandardised and specified at category 1) and over XMSS
+  (standardised too, no smaller, more complex).
+* **The fallback** is SLH-DSA-SHAKE-192s, stateless.
+* **Public key** (96 B): the LMS key (`u32 type ‖ u32 OTS type ‖ I ‖
+  root`), then the fallback's. **Signature**: a tag byte (0 one-time, 1
+  fallback) and that signature: 901 or 16,225 bytes. LMS has no context
+  parameter, so the one-time path signs FIPS 205's pure-mode
+  `0 ‖ |ctx| ‖ ctx ‖ msg`, keeping transaction and P2P contexts apart
+  as for SLH-DSA. A stateful scheme can't be a P2P identity scheme.
+* **Keys** come from the wallet seed by two domain-separated expansions:
+  the LMS identifier and seed (private keys derived as in RFC 8554
+  Appendix A), and the fallback's seeds. Generating the LMS tree is
+  about 6.8 million SHAKE256 calls (a few seconds on every core). Signing
+  is deterministic, the randomizer `C` derived from the seed as in the
+  reference implementation.
+* **Consensus refuses a leaf recorded on the active chain.** A one-time
+  signature's leaf
+  nullifier, a tagged hash of the LMS public key and the leaf number,
+  joins the chain's nullifier set (shared with claimed snapshot entries;
+  different tags, so no collision). A leaf already recorded is refused
+  (`LeafReused`), and so is one leaf twice in a transaction or a block
+  (`DuplicateLeaf`), all before any signature is verified. Two pending
+  transactions with one leaf conflict in the pool, first seen. The set is
+  persisted (`nullifiers` table, format 4). Rules version 5.
+* **What that does and doesn't protect.** While the spend that used a
+  leaf is on the active chain, no other signature from that leaf can be
+  mined, so a forgery from reused signatures is refused. But consensus
+  sees only confirmed spends: a reorg that drops the spend frees the leaf
+  again, and two *pending* signatures from one leaf are public before
+  either confirms, so a forger could race them. Consensus is a backstop;
+  **never signing twice with a leaf is the wallet's job**.
+* **The wallet's signing state** (`signing_state`, after NIST SP 800-208
+  §9.1). The chain can't tell a wallet which leaves it released: a
+  payment it signed and abandoned, or one a reorg removed, still
+  released its leaf. So a wallet signs with a leaf only when it can
+  establish that its state is the current, live record of its own
+  history:
+  * **bound to one wallet:** the state records the wallet's ID (a tagged
+    hash of its seed) and is created only together with a new wallet,
+    from a fresh random seed (`Wallet::generate_with_signing_state`), so
+    a key it doesn't list has never signed. A wallet refuses another
+    wallet's state;
+  * **reserved before signing:** each leaf is written to disk before its
+    signature exists (a temporary file, flushed, renamed over the state,
+    the directory flushed): a crash can waste a reserved leaf, never hand
+    it out twice;
+  * **one writer at a time:** reservations run under an exclusive file
+    lock and reread both files, so wallet instances (threads or
+    processes) sharing one state never get the same leaf;
+  * **bound to its live copy:** the lock file records a random token, the
+    number of reservations, and the device and inode of the current state
+    file; every reservation writes a new state file (a new inode), then
+    the lock file. A copy restored from a backup no longer matches: in a
+    new place the inodes differ, and over the live files the lock's
+    record or the count is older. The one tolerated mismatch is a crash
+    between the two writes (the state exactly one reservation ahead),
+    which is repaired. Both files are checksummed;
+  * **otherwise, the fallback:** without state (any seed-only restore),
+    with another wallet's, a restored, moved, missing, corrupt or
+    unwritable one, or once all 1,024 leaves are reserved, stateful keys
+    sign statelessly. One-time signing resumes only on fresh trees, in a
+    new wallet: sweep to it with the fallback.
+
+  What this can't detect is a rollback of a whole file system with its
+  inodes (restoring a VM snapshot or disk image): stateful keys must not
+  run from snapshots or clones (SP 800-208 §9.1), and should be avoided
+  where that can't be ruled out. Back up the seed, never the state.
+
+  Tests cover a restart after an abandoned payment and before any
+  broadcast, a reorg followed by a restart (consensus frees the leaf,
+  the wallet doesn't), a valid older backup restored to a new place,
+  over the live files and as the state file alone, another wallet's
+  valid state, creation only fresh, four instances reserving at once
+  (100 distinct leaves), exhaustion after leaf 1,023, a crash between
+  the two writes, and missing, corrupt and unwritable state. Each
+  guarantee's test fails without it.
+* **Throughput.** A one-input, two-output payment is 16,499 bytes with
+  192s, **1,224 bytes** with the hybrid's one-time path and 16,548 with
+  its fallback (a test measures them): **13.5× the payments per block**,
+  about 22.8 payments/s at 16 MiB per 600 s before block overhead.
+* **Implementation** (`src/lms.rs`) is generic over the hash. Tests check
+  RFC 8554's Test Case 2 byte for byte (SHA-256: both trees' public keys
+  and the leaf-level signature); NIST's ACVP verification vectors for
+  SHAKE256/192 (`LMS_SHAKE_M24_H5` / `LMOTS_SHAKE_N24_W1`, an accepted and
+  a rejected case); and our parameter set against an independent
+  implementation (`hbs-lms`) both ways: its verifier accepts our
+  signatures, ours accepts its. The SP 800-208 typecodes were confirmed
+  in two independent implementations' tables, and agree with RFC 9858.
 
 Other protections already built: the address commits to the scheme; the
 sighash commits to the chain ID, the spent value and the address; signing is
@@ -181,8 +278,10 @@ critical path) remains. Throughput is better pursued through signature
 size:
 * allowing 128s on mainnet (§2, **[decision]**): 7.9 KB instead of
   16.2 KB per input, about 2× the transactions per block;
-* an opt-in stateful scheme with an SLH-DSA fallback key in the same
-  address (§2, **[planned]**): ~0.3 KB signatures.
+* the opt-in stateful hybrid with an SLH-DSA fallback key in the same
+  address (§2, **[built]**): 901-byte signatures instead of 16.2 KB, so a
+  one-input, two-output payment of 1,224 bytes instead of 16,499, about
+  13.5× the payments per block.
 
 The prototype stays in the tree as measured evidence and as the starting
 point if the hardware or arithmetization picture changes. It is not used
@@ -737,10 +836,11 @@ failure-injection test exercises. The node logs the failure as fatal and
 does not blame the peer that sent the block.
 
 **Tables.** `meta`, `blocks`, `index`, `active` (height → hash),
-`utxos` (outpoint → entry) and `undo`. The database file is locked to one
+`utxos` (outpoint → entry), `undo` and `nullifiers` (claimed snapshot
+entries and used one-time leaves). The database file is locked to one
 opener at a time.
 
-* **`meta`** holds the chain ID, the format version (currently 3), and a
+* **`meta`** holds the chain ID, the format version (currently 4), and a
   versioned digest of **every consensus parameter**
   (`Params::consensus_digest`). Reopening refuses any database created
   under different rules, even with the same network name and genesis.
@@ -1324,10 +1424,10 @@ each taking a slice of the block's claims), never one thread per claim.
 They are cached by context and proof, like signatures, so a mempool claim
 isn't re-verified when mined.
 
-**The claimed set** is held in memory and persisted in a `claimed` redb
-table. Connecting a block records each nullifier with an undo op
-(`UndoOp::Claimed`), so a **reorg un-claims** the entry and the claim can
-be mined again.
+**The claimed set** is held in memory and persisted in the `nullifiers`
+redb table, which also holds used one-time leaves (§2). Connecting a
+block records each nullifier with an undo op (`UndoOp::Nullified`), so a
+**reorg un-claims** the entry and the claim can be mined again.
 
 **Mempool, miner and network.** Two pooled claims of one entry conflict
 (first-seen), and a pooled claim is dropped once its entry is claimed on

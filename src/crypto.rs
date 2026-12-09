@@ -1,15 +1,18 @@
 //! Signatures and addresses.
 //!
-//! The only signature family accepted by consensus is SLH-DSA (FIPS 205,
-//! formerly SPHINCS+) instantiated with SHAKE256. Its security reduces to
-//! properties of the hash function alone — no factoring, discrete logs,
-//! elliptic curves, pairings or lattices — which is the minimal
-//! assumption that survives a world where P = BQP (see
-//! `docs/THREAT_MODEL.md`).
+//! Consensus accepts hash-based signatures only, with SHAKE256: SLH-DSA
+//! (FIPS 205, formerly SPHINCS+), and an opt-in hybrid of LMS (SP 800-208)
+//! with an SLH-DSA fallback key. Their security reduces to properties of
+//! the hash function alone — no factoring, discrete logs, elliptic curves,
+//! pairings or lattices — which is the minimal assumption that survives a
+//! world where P = BQP (see `docs/THREAT_MODEL.md`).
 //!
-//! SLH-DSA is *stateless*: unlike XMSS/LMS, reusing a key never leaks it,
-//! so wallets cannot be broken by a restored backup signing twice from the
-//! same one-time-key index.
+//! SLH-DSA is *stateless*: reusing a key never leaks it, so wallets cannot
+//! be broken by a restored backup signing twice. LMS is *stateful*: each
+//! one-time key (leaf) must sign once only. The hybrid's address also
+//! commits to a stateless fallback key, wallets sign with a leaf only
+//! when durable signing state reserves it first (`signing_state`), and
+//! consensus refuses a leaf already recorded on the active chain.
 
 use crate::encoding::{DecodeError, Reader, Writer};
 use crate::hash::{Hash512, tagged_hash, tagged_xof, to_hex};
@@ -43,10 +46,31 @@ pub enum SigScheme {
     /// NIST category 1, small signatures. 7 856-byte signatures. Not
     /// spendable on mainnet yet: see docs/ARCHITECTURE.md §2.
     SlhDsaShake128s = 0x04,
+    /// A stateful/stateless hybrid (docs/ARCHITECTURE.md §2): an LMS key
+    /// (SP 800-208 `LMS_SHAKE_M24_H10` / `LMOTS_SHAKE_N24_W8`, 1,024
+    /// one-time signatures of 900 bytes) and an SLH-DSA-SHAKE-192s
+    /// fallback key, both committed in the address. Each signature says
+    /// which it uses. Consensus refuses an LMS leaf already used on chain.
+    LmsShake192Hybrid = 0x05,
 }
 
+/// The hybrid's public key: the LMS key, then the fallback's.
+const HYBRID_LMS_PK: usize = 48;
+/// The hybrid's signature tags.
+const HYBRID_ONE_TIME: u8 = 0;
+const HYBRID_FALLBACK: u8 = 1;
+
 impl SigScheme {
-    pub const ALL: [SigScheme; 4] = [
+    pub const ALL: [SigScheme; 5] = [
+        SigScheme::SlhDsaShake128f,
+        SigScheme::SlhDsaShake128s,
+        SigScheme::SlhDsaShake192s,
+        SigScheme::SlhDsaShake256s,
+        SigScheme::LmsShake192Hybrid,
+    ];
+
+    /// The stateless SLH-DSA schemes.
+    pub const SLH_DSA: [SigScheme; 4] = [
         SigScheme::SlhDsaShake128f,
         SigScheme::SlhDsaShake128s,
         SigScheme::SlhDsaShake192s,
@@ -63,6 +87,7 @@ impl SigScheme {
             SigScheme::SlhDsaShake128s => "SLH-DSA-SHAKE-128s",
             SigScheme::SlhDsaShake192s => "SLH-DSA-SHAKE-192s",
             SigScheme::SlhDsaShake256s => "SLH-DSA-SHAKE-256s",
+            SigScheme::LmsShake192Hybrid => "LMS-SHAKE-192 + SLH-DSA-SHAKE-192s",
         }
     }
 
@@ -70,13 +95,23 @@ impl SigScheme {
     pub fn n(self) -> usize {
         match self {
             SigScheme::SlhDsaShake128f | SigScheme::SlhDsaShake128s => 16,
-            SigScheme::SlhDsaShake192s => 24,
+            SigScheme::SlhDsaShake192s | SigScheme::LmsShake192Hybrid => 24,
             SigScheme::SlhDsaShake256s => 32,
         }
     }
 
     pub fn public_key_len(self) -> usize {
-        2 * self.n()
+        match self {
+            SigScheme::LmsShake192Hybrid => {
+                HYBRID_LMS_PK + SigScheme::SlhDsaShake192s.public_key_len()
+            }
+            _ => 2 * self.n(),
+        }
+    }
+
+    /// Whether signatures may be stateful (one-time leaves).
+    pub fn is_stateful(self) -> bool {
+        self == SigScheme::LmsShake192Hybrid
     }
 
     pub fn signature_len(self) -> usize {
@@ -85,7 +120,17 @@ impl SigScheme {
             SigScheme::SlhDsaShake128s => 7_856,
             SigScheme::SlhDsaShake192s => 16_224,
             SigScheme::SlhDsaShake256s => 29_792,
+            // The fallback path, the longer: a tag byte and a 192s
+            // signature. The one-time path is a tag byte and 900 bytes.
+            SigScheme::LmsShake192Hybrid => 1 + 16_224,
         }
+    }
+
+    /// The hybrid's one-time signature length: a tag byte and an LMS
+    /// signature.
+    pub fn one_time_signature_len(self) -> Option<usize> {
+        self.is_stateful()
+            .then(|| 1 + crate::lms::SHAKE_N24_H10_W8.signature_len())
     }
 }
 
@@ -106,8 +151,66 @@ impl PublicKey {
         self.verify_with_context(TX_SIG_CONTEXT, msg, sig)
     }
 
-    /// Verify a FIPS 205 signature under an explicit context string.
+    /// For a hybrid key's one-time signature, the nullifier of the leaf it
+    /// uses: consensus records it and refuses the leaf ever after. Computed
+    /// from the signature's leaf number without verifying it; `None` for any
+    /// other signature.
+    pub fn one_time_nullifier(&self, sig: &[u8]) -> Option<Hash512> {
+        if !self.scheme.is_stateful()
+            || self.bytes.len() != self.scheme.public_key_len()
+            || sig.first() != Some(&HYBRID_ONE_TIME)
+        {
+            return None;
+        }
+        self.leaf_nullifier(crate::lms::signature_leaf(&sig[1..])?)
+    }
+
+    /// A stateful key's identity in signing state: a tagged hash of its
+    /// LMS public key. `None` for a stateless key.
+    pub fn one_time_key_id(&self) -> Option<Hash512> {
+        if !self.scheme.is_stateful() || self.bytes.len() != self.scheme.public_key_len() {
+            return None;
+        }
+        Some(tagged_hash(
+            "BQPCOIN/lms-key/v1",
+            &[&self.bytes[..HYBRID_LMS_PK]],
+        ))
+    }
+
+    /// The nullifier of one-time leaf `q` of a stateful key, as consensus
+    /// records it: a tagged hash of the LMS public key and `q`.
+    pub fn leaf_nullifier(&self, q: u32) -> Option<Hash512> {
+        if !self.scheme.is_stateful() || self.bytes.len() != self.scheme.public_key_len() {
+            return None;
+        }
+        Some(tagged_hash(
+            "BQPCOIN/lms-leaf/v1",
+            &[&self.bytes[..HYBRID_LMS_PK], &q.to_be_bytes()],
+        ))
+    }
+
+    /// Verify a signature under an explicit context string: FIPS 205's for
+    /// SLH-DSA. LMS has no context parameter, so a hybrid's one-time
+    /// signature signs FIPS 205's pure-mode encoding `0 ‖ |ctx| ‖ ctx ‖ msg`
+    /// instead.
     pub fn verify_with_context(&self, ctx: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+        if self.scheme.is_stateful() {
+            if self.bytes.len() != self.scheme.public_key_len() || ctx.len() > 255 {
+                return false;
+            }
+            let (lms_pk, fallback_pk) = self.bytes.split_at(HYBRID_LMS_PK);
+            return match sig.split_first() {
+                Some((&HYBRID_ONE_TIME, rest)) => {
+                    crate::lms::verify(lms_pk, &one_time_message(ctx, msg), rest)
+                }
+                Some((&HYBRID_FALLBACK, rest)) => PublicKey {
+                    scheme: SigScheme::SlhDsaShake192s,
+                    bytes: fallback_pk.to_vec(),
+                }
+                .verify_with_context(ctx, msg, rest),
+                _ => false,
+            };
+        }
         fn go<P: ParameterSet>(ctx: &[u8], pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
             let Ok(vk) = VerifyingKey::<P>::try_from(pk) else {
                 return false;
@@ -127,8 +230,15 @@ impl PublicKey {
             SigScheme::SlhDsaShake128s => go::<Shake128s>(ctx, &self.bytes, msg, sig),
             SigScheme::SlhDsaShake192s => go::<Shake192s>(ctx, &self.bytes, msg, sig),
             SigScheme::SlhDsaShake256s => go::<Shake256s>(ctx, &self.bytes, msg, sig),
+            SigScheme::LmsShake192Hybrid => unreachable!("handled above"),
         }
     }
+}
+
+/// What a hybrid's one-time signature signs: FIPS 205's pure-mode
+/// `0 ‖ |ctx| ‖ ctx ‖ msg`, so contexts stay separated as for SLH-DSA.
+fn one_time_message(ctx: &[u8], msg: &[u8]) -> Vec<u8> {
+    [&[0u8, ctx.len() as u8][..], ctx, msg].concat()
 }
 
 impl fmt::Debug for PublicKey {
@@ -147,6 +257,10 @@ enum SecretInner {
     S128s(SigningKey<Shake128s>),
     S192s(SigningKey<Shake192s>),
     S256s(SigningKey<Shake256s>),
+    Hybrid {
+        lms: Box<crate::lms::SigningKey<crate::lms::Shake256_192>>,
+        fallback: SigningKey<Shake192s>,
+    },
 }
 
 /// An SLH-DSA signing key. Zeroised on drop by the underlying crate.
@@ -162,6 +276,9 @@ impl KeyPair {
     /// `seed` with domain-separated SHAKE256, so a wallet only needs to
     /// back up a single master secret.
     pub fn from_seed(scheme: SigScheme, seed: &[u8]) -> Self {
+        if scheme.is_stateful() {
+            return Self::hybrid_from_seed(seed);
+        }
         let n = scheme.n();
         let mut material = vec![0u8; 3 * n];
         tagged_xof("BQPCOIN/keygen/v1", &[&[scheme as u8], seed], &mut material);
@@ -188,12 +305,72 @@ impl KeyPair {
                 let pk = k.as_ref().to_vec();
                 (SecretInner::S256s(k), pk)
             }
+            SigScheme::LmsShake192Hybrid => unreachable!("handled above"),
         };
         material.iter_mut().for_each(|b| *b = 0);
         KeyPair {
             inner,
             public: PublicKey { scheme, bytes: pk },
         }
+    }
+
+    /// The hybrid: an LMS key (its identifier and seed) and a 192s fallback
+    /// key, each from its own domain-separated expansion of `seed`.
+    /// Computing the LMS tree takes about 6.8 million hashes (a few
+    /// seconds, on every core).
+    fn hybrid_from_seed(seed: &[u8]) -> Self {
+        let scheme = SigScheme::LmsShake192Hybrid;
+        let mut material = [0u8; crate::lms::ID_LEN + 24];
+        tagged_xof("BQPCOIN/keygen/v1", &[&[scheme as u8], seed], &mut material);
+        let (id, lms_seed) = material.split_at(crate::lms::ID_LEN);
+        let lms = crate::lms::SigningKey::<crate::lms::Shake256_192>::new(
+            crate::lms::SHAKE_N24_H10_W8,
+            id.try_into().unwrap(),
+            lms_seed,
+        );
+        material.iter_mut().for_each(|b| *b = 0);
+        let mut fb = vec![0u8; 3 * 24];
+        tagged_xof(
+            "BQPCOIN/keygen-fallback/v1",
+            &[&[scheme as u8], seed],
+            &mut fb,
+        );
+        let fallback =
+            SigningKey::<Shake192s>::slh_keygen_internal(&fb[..24], &fb[24..48], &fb[48..]);
+        fb.iter_mut().for_each(|b| *b = 0);
+        let mut pk = lms.public_key();
+        pk.extend(fallback.as_ref().to_vec());
+        KeyPair {
+            inner: SecretInner::Hybrid {
+                lms: Box::new(lms),
+                fallback,
+            },
+            public: PublicKey { scheme, bytes: pk },
+        }
+    }
+
+    /// One-time keys of a stateful key (1,024 for the hybrid), else 0.
+    pub fn one_time_keys(&self) -> u32 {
+        match &self.inner {
+            SecretInner::Hybrid { lms, .. } => lms.params().leaves(),
+            _ => 0,
+        }
+    }
+
+    /// Sign with one-time key `leaf` of a stateful key, under the BQPCoin
+    /// context string. `None` for a stateless key or a leaf past the tree.
+    ///
+    /// **A leaf must never sign twice**: two signatures from one leaf let
+    /// anyone forge a third. Consensus refuses a leaf already used on
+    /// chain, but not two pending transactions; the wallet must never
+    /// reuse one. When unsure (a restored backup, a second device), use
+    /// [`Self::sign`], which takes the stateless fallback.
+    pub fn sign_one_time(&self, leaf: u32, msg: &[u8]) -> Option<Vec<u8>> {
+        let SecretInner::Hybrid { lms, .. } = &self.inner else {
+            return None;
+        };
+        let sig = lms.sign(leaf, &one_time_message(TX_SIG_CONTEXT, msg))?;
+        Some([&[HYBRID_ONE_TIME][..], &sig].concat())
     }
 
     /// Generate a fresh key pair from the operating system's CSPRNG.
@@ -215,7 +392,9 @@ impl KeyPair {
 
     /// Sign with the BQPCoin context string. Signing is deterministic
     /// (FIPS 205 "deterministic variant"), which removes any dependence on
-    /// signing-time randomness quality.
+    /// signing-time randomness quality. Always stateless: a hybrid key
+    /// signs with its SLH-DSA fallback ([`Self::sign_one_time`] uses a
+    /// leaf).
     pub fn sign(&self, msg: &[u8]) -> Vec<u8> {
         self.sign_with_context(TX_SIG_CONTEXT, msg)
     }
@@ -227,6 +406,10 @@ impl KeyPair {
             SecretInner::S128s(k) => k.try_sign_with_context(msg, ctx, None).unwrap().to_vec(),
             SecretInner::S192s(k) => k.try_sign_with_context(msg, ctx, None).unwrap().to_vec(),
             SecretInner::S256s(k) => k.try_sign_with_context(msg, ctx, None).unwrap().to_vec(),
+            SecretInner::Hybrid { fallback, .. } => {
+                let sig = fallback.try_sign_with_context(msg, ctx, None).unwrap();
+                [&[HYBRID_FALLBACK][..], &sig.to_vec()].concat()
+            }
         }
     }
 }

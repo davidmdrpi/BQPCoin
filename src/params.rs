@@ -13,7 +13,8 @@ use crate::tx::{Amount, COIN};
 /// v3: claim transactions (BTC snapshot claims, ARCHITECTURE.md §6).
 /// v4: smaller claim proofs (proof system v2: rate 1/64, base-16 digits),
 ///     replacing v3's, which no network ever activated.
-pub const CONSENSUS_RULES_VERSION: u32 = 4;
+/// v5: the LMS/SLH-DSA hybrid scheme, and the used one-time leaf set.
+pub const CONSENSUS_RULES_VERSION: u32 = 5;
 
 /// The default ceiling on a claim's proof. The default-profile claim
 /// proofs measure about 0.66-0.85 MB, so this leaves room without letting
@@ -119,11 +120,17 @@ pub struct Params {
 impl Params {
     /// Production parameters. Only category-3 and category-5 schemes
     /// are spendable: 128-bit-category keys give ~64-bit security against
-    /// a Grover-capable adversary, which this chain does not accept.
+    /// a Grover-capable adversary, which this chain does not accept. The
+    /// LMS hybrid is category 3 on both paths (192-bit SHAKE256 outputs,
+    /// and an SLH-DSA-SHAKE-192s fallback).
     pub fn mainnet() -> Self {
         Params {
             network: "bqpcoin-main",
-            allowed_schemes: vec![SigScheme::SlhDsaShake192s, SigScheme::SlhDsaShake256s],
+            allowed_schemes: vec![
+                SigScheme::SlhDsaShake192s,
+                SigScheme::LmsShake192Hybrid,
+                SigScheme::SlhDsaShake256s,
+            ],
             initial_subsidy: 50 * COIN,
             halving_interval: 210_000,
             coinbase_maturity: 100,
@@ -278,6 +285,9 @@ impl Params {
         }
         if self.pow.memory_blocks == 0 {
             return fail("pow.memory_blocks must be positive");
+        }
+        if self.p2p_identity_scheme.is_stateful() {
+            return fail("p2p_identity_scheme must be stateless");
         }
         if self.allowed_schemes.is_empty() {
             return fail("allowed_schemes must not be empty");

@@ -155,6 +155,27 @@ impl Transaction {
     /// whole witness-free transaction, which input is being signed, and the
     /// value and address of the output being spent (so an offline signer
     /// cannot be lied to about fees).
+    /// Nullifiers of the stateful keys' one-time leaves this transaction's
+    /// signatures use (none for stateless signatures).
+    pub fn one_time_nullifiers(&self) -> Vec<Hash512> {
+        self.inputs
+            .iter()
+            .filter_map(|i| {
+                i.witness
+                    .public_key
+                    .one_time_nullifier(&i.witness.signature)
+            })
+            .collect()
+    }
+
+    /// Every one-time nullifier this transaction records on chain: its
+    /// claimed snapshot entry, if any, and its one-time leaves.
+    pub fn nullifiers(&self) -> Vec<Hash512> {
+        let mut v: Vec<Hash512> = self.claim.iter().map(|c| c.entry.nullifier()).collect();
+        v.extend(self.one_time_nullifiers());
+        v
+    }
+
     pub fn sighash(&self, chain_id: &Hash512, index: usize, spent: &TxOut) -> Hash512 {
         let mut w = Writer::new();
         w.raw(chain_id.as_bytes())

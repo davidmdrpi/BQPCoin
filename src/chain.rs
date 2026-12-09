@@ -76,6 +76,10 @@ pub enum ChainError {
     BadSnapshotProof,
     /// The snapshot entry was already claimed.
     AlreadyClaimed,
+    /// A stateful key's one-time leaf already signed on chain.
+    LeafReused,
+    /// One one-time leaf signs twice in a transaction or a block.
+    DuplicateLeaf,
     /// Two transactions in one block claim the same entry.
     DuplicateClaim,
     /// The claim's proof is larger than `Params::max_claim_proof_bytes`.
@@ -194,15 +198,17 @@ pub struct Chain {
     /// Active chain: `active[h]` is the hash of the block at height `h`.
     active: Vec<Hash512>,
     utxos: HashMap<OutPoint, UtxoEntry>,
-    /// Nullifiers (leaf hashes) of claimed snapshot entries.
-    claimed: HashSet<Hash512>,
+    /// One-time nullifiers: claimed snapshot entries and used LMS leaves.
+    /// Their tags differ (`BQPCOIN/snapshot-nullifier/v1`,
+    /// `BQPCOIN/lms-leaf/v1`), so the two kinds never collide.
+    nullifiers: HashSet<Hash512>,
     store: Box<dyn Store>,
     // Changes not yet committed to the store.
     pending_blocks: HashMap<Hash512, Block>,
     pending_undo: HashMap<Hash512, Option<Undo>>,
     dirty_entries: HashSet<Hash512>,
     dirty_utxos: HashSet<OutPoint>,
-    dirty_claimed: HashSet<Hash512>,
+    dirty_nullifiers: HashSet<Hash512>,
     active_dirty_from: Option<usize>,
     pending_meta: Vec<(&'static str, Vec<u8>)>,
     /// Set on the first storage failure.
@@ -257,13 +263,13 @@ impl Chain {
             entries: HashMap::new(),
             active: vec![],
             utxos: HashMap::new(),
-            claimed: HashSet::new(),
+            nullifiers: HashSet::new(),
             store,
             pending_blocks: HashMap::new(),
             pending_undo: HashMap::new(),
             dirty_entries: HashSet::new(),
             dirty_utxos: HashSet::new(),
-            dirty_claimed: HashSet::new(),
+            dirty_nullifiers: HashSet::new(),
             active_dirty_from: None,
             pending_meta: vec![],
             failed: None,
@@ -281,7 +287,7 @@ impl Chain {
                 chain.entries = snap.entries.into_iter().collect();
                 chain.active = snap.active;
                 chain.utxos = snap.utxos.into_iter().collect();
-                chain.claimed = snap.claimed.into_iter().collect();
+                chain.nullifiers = snap.nullifiers.into_iter().collect();
                 if snap.consensus != chain.params.consensus_digest() {
                     return Err(StoreError(
                         "database was created under different consensus parameters".into(),
@@ -371,14 +377,14 @@ impl Chain {
         self.utxos.remove(op)
     }
 
-    fn claim_insert(&mut self, nullifier: Hash512) {
-        self.claimed.insert(nullifier);
-        self.dirty_claimed.insert(nullifier);
+    fn nullify(&mut self, nullifier: Hash512) {
+        self.nullifiers.insert(nullifier);
+        self.dirty_nullifiers.insert(nullifier);
     }
 
-    fn claim_remove(&mut self, nullifier: &Hash512) {
-        self.claimed.remove(nullifier);
-        self.dirty_claimed.insert(*nullifier);
+    fn unnullify(&mut self, nullifier: &Hash512) {
+        self.nullifiers.remove(nullifier);
+        self.dirty_nullifiers.insert(*nullifier);
     }
 
     fn active_push(&mut self, hash: Hash512) {
@@ -443,10 +449,10 @@ impl Chain {
             .drain()
             .map(|op| (op, self.utxos.get(&op).cloned()))
             .collect();
-        batch.claimed = self
-            .dirty_claimed
+        batch.nullifiers = self
+            .dirty_nullifiers
             .drain()
-            .map(|n| (n, self.claimed.contains(&n)))
+            .map(|n| (n, self.nullifiers.contains(&n)))
             .collect();
         if let Some(from) = self.active_dirty_from.take() {
             batch.active_from = Some(from as u32);
@@ -502,7 +508,20 @@ impl Chain {
     /// Whether the snapshot entry with this nullifier (the hash of its BTC
     /// outpoint) was claimed on the active chain.
     pub fn is_claimed(&self, nullifier: &Hash512) -> bool {
-        self.claimed.contains(nullifier)
+        self.nullifiers.contains(nullifier)
+    }
+
+    /// Whether a one-time nullifier (a claimed entry or a used leaf) is
+    /// recorded on the active chain.
+    pub fn is_nullified(&self, nullifier: &Hash512) -> bool {
+        self.nullifiers.contains(nullifier)
+    }
+
+    /// Whether one-time key `leaf` of the stateful key `pk` has signed on
+    /// the active chain. Such a leaf can never sign again.
+    pub fn is_leaf_used(&self, pk: &crate::crypto::PublicKey, leaf: u32) -> bool {
+        pk.leaf_nullifier(leaf)
+            .is_some_and(|n| self.nullifiers.contains(&n))
     }
 
     /// Claim-proof verification work done so far (for monitoring and tests).
@@ -784,6 +803,11 @@ impl Chain {
             {
                 return Err(ChainError::DuplicateClaim);
             }
+            for n in tx.one_time_nullifiers() {
+                if !claims.insert(n) {
+                    return Err(ChainError::DuplicateLeaf);
+                }
+            }
         }
         let leaves: Vec<_> = block.txs.iter().map(|t| t.wtxid()).collect();
         if merkle_root(&leaves) != h.merkle_root {
@@ -996,7 +1020,7 @@ impl Chain {
                     self.utxo_remove(&o);
                 }
                 UndoOp::Spent(o, entry) => self.utxo_insert(o, entry),
-                UndoOp::Claimed(n) => self.claim_remove(&n),
+                UndoOp::Nullified(n) => self.unnullify(&n),
             }
         }
     }
@@ -1021,7 +1045,7 @@ impl Chain {
                 &self.params,
                 &self.chain_id,
                 |op| self.utxos.get(op).cloned(),
-                |n| self.claimed.contains(n),
+                |n| self.nullifiers.contains(n),
             )?;
             fees = fees
                 .checked_add(checks.fee)
@@ -1033,10 +1057,9 @@ impl Chain {
                 let spent = self.utxo_remove(&i.prev).expect("checked above");
                 undo.ops.push(UndoOp::Spent(i.prev, spent));
             }
-            if let Some(c) = &tx.claim {
-                let nullifier = c.entry.nullifier();
-                self.claim_insert(nullifier);
-                undo.ops.push(UndoOp::Claimed(nullifier));
+            for nullifier in tx.nullifiers() {
+                self.nullify(nullifier);
+                undo.ops.push(UndoOp::Nullified(nullifier));
             }
             self.add_outputs(tx, txid, height, undo);
         }
@@ -1085,7 +1108,7 @@ impl Chain {
             &self.params,
             &self.chain_id,
             |op| self.utxos.get(op).cloned(),
-            |n| self.claimed.contains(n),
+            |n| self.nullifiers.contains(n),
         )?;
         verify_signatures(checks.sigs, &mut self.sig_cache)?;
         verify_claims(
@@ -1124,19 +1147,21 @@ pub fn check_tx_sanity(tx: &Transaction) -> Result<(), ChainError> {
 }
 
 /// Check a transaction's inputs (and claim) against a UTXO view and the
-/// claimed set. Does not verify signatures or claim proofs; returns the fee
-/// and the verifications still to be done.
+/// nullifier set (claimed entries, used one-time leaves). Does not verify
+/// signatures or claim proofs; returns the fee and the verifications still
+/// to be done.
 pub(crate) fn check_tx_inputs<'a>(
     tx: &'a Transaction,
     spend_height: u32,
     params: &Params,
     chain_id: &Hash512,
     view: impl Fn(&OutPoint) -> Option<UtxoEntry>,
-    claimed: impl Fn(&Hash512) -> bool,
+    nullified: impl Fn(&Hash512) -> bool,
 ) -> Result<InputChecks<'a>, ChainError> {
     let mut total_in: Amount = 0;
     let mut jobs = vec![];
     let mut claim_job = None;
+    let mut leaves = HashSet::new();
     if let Some(c) = &tx.claim {
         let root = params.snapshot_root.ok_or(ChainError::ClaimsDisabled)?;
         if c.proof.len() > params.max_claim_proof_bytes {
@@ -1145,7 +1170,7 @@ pub(crate) fn check_tx_inputs<'a>(
         if !crate::snapshot::verify_snapshot_proof(&c.entry, &c.path, &root) {
             return Err(ChainError::BadSnapshotProof);
         }
-        if claimed(&c.entry.nullifier()) {
+        if nullified(&c.entry.nullifier()) {
             return Err(ChainError::AlreadyClaimed);
         }
         if c.entry.value > MAX_MONEY {
@@ -1176,6 +1201,16 @@ pub(crate) fn check_tx_inputs<'a>(
         }
         if pk.address() != utxo.output.address {
             return Err(ChainError::AddressMismatch);
+        }
+        // A one-time leaf signs once, ever: refuse one used on chain, or
+        // twice in this transaction, before any signature is verified.
+        if let Some(n) = pk.one_time_nullifier(&input.witness.signature) {
+            if nullified(&n) {
+                return Err(ChainError::LeafReused);
+            }
+            if !leaves.insert(n) {
+                return Err(ChainError::DuplicateLeaf);
+            }
         }
         total_in = total_in
             .checked_add(utxo.output.value)

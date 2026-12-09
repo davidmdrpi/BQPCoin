@@ -40,14 +40,16 @@ pub struct Params {
 }
 
 impl Params {
-    pub fn of(scheme: SigScheme) -> Self {
+    /// An SLH-DSA scheme's parameters; `None` for any other scheme.
+    pub fn of(scheme: SigScheme) -> Option<Self> {
         let (n, h, d, hp, a, k, m) = match scheme {
             SigScheme::SlhDsaShake128s => (16, 63, 7, 9, 12, 14, 30),
             SigScheme::SlhDsaShake128f => (16, 66, 22, 3, 6, 33, 34),
             SigScheme::SlhDsaShake192s => (24, 63, 7, 9, 14, 17, 39),
             SigScheme::SlhDsaShake256s => (32, 64, 8, 8, 14, 22, 47),
+            SigScheme::LmsShake192Hybrid => return None,
         };
-        Params {
+        Some(Params {
             n,
             h,
             d,
@@ -55,7 +57,7 @@ impl Params {
             a,
             k,
             m,
-        }
+        })
     }
 
     /// WOTS+ message digits (8n / lg_w).
@@ -343,7 +345,7 @@ pub fn verify(
     msg: &[u8],
     sig: &[u8],
 ) -> Option<Transcript> {
-    let p = Params::of(scheme);
+    let p = Params::of(scheme)?;
     let n = p.n;
     if pk.len() != 2 * n || sig.len() != p.signature_len() || ctx.len() > 255 {
         return None;

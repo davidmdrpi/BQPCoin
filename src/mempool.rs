@@ -2,7 +2,8 @@
 //!
 //! Only spends of confirmed outputs are accepted (no unconfirmed chains),
 //! and conflicting spends are rejected first-seen, as are two claims of the
-//! same snapshot entry. Transactions are
+//! same snapshot entry and two signatures from one stateful key's one-time
+//! leaf. Transactions are
 //! prioritised by fee per byte — the right metric when signatures dominate
 //! transaction size.
 
@@ -17,6 +18,8 @@ pub enum MempoolError {
     Conflict(OutPoint),
     /// Another pooled transaction claims the same snapshot entry.
     ConflictingClaim,
+    /// Another pooled transaction signs with the same one-time leaf.
+    ConflictingLeaf,
     Invalid(ChainError),
 }
 
@@ -33,8 +36,9 @@ struct PoolEntry {
 pub struct Mempool {
     txs: HashMap<Hash512, PoolEntry>,
     spent: HashMap<OutPoint, Hash512>,
-    /// Nullifiers of the snapshot entries pooled transactions claim.
-    claims: HashMap<Hash512, Hash512>,
+    /// One-time nullifiers (claimed entries, one-time leaves) of pooled
+    /// transactions, and which transaction holds each.
+    nullifiers: HashMap<Hash512, Hash512>,
     next_seq: u64,
 }
 
@@ -74,9 +78,17 @@ impl Mempool {
         if let Some(i) = tx.inputs.iter().find(|i| self.spent.contains_key(&i.prev)) {
             return Err(MempoolError::Conflict(i.prev));
         }
-        let nullifier = tx.claim.as_ref().map(|c| c.entry.nullifier());
-        if nullifier.is_some_and(|n| self.claims.contains_key(&n)) {
+        if let Some(c) = &tx.claim
+            && self.nullifiers.contains_key(&c.entry.nullifier())
+        {
             return Err(MempoolError::ConflictingClaim);
+        }
+        if tx
+            .one_time_nullifiers()
+            .iter()
+            .any(|n| self.nullifiers.contains_key(n))
+        {
+            return Err(MempoolError::ConflictingLeaf);
         }
         let fee = chain
             .check_transaction(&tx)
@@ -84,8 +96,8 @@ impl Mempool {
         for i in &tx.inputs {
             self.spent.insert(i.prev, txid);
         }
-        if let Some(n) = nullifier {
-            self.claims.insert(n, txid);
+        for n in tx.nullifiers() {
+            self.nullifiers.insert(n, txid);
         }
         let size = tx.serialized_size();
         let seq = self.next_seq;
@@ -113,17 +125,15 @@ impl Mempool {
     }
 
     /// Drop transactions that were confirmed, whose inputs are gone, or
-    /// whose snapshot entry was claimed.
+    /// one of whose nullifiers (a claimed entry, a one-time leaf) is now
+    /// recorded on chain.
     pub fn sync_with_chain(&mut self, chain: &Chain) {
         let stale: HashSet<Hash512> = self
             .txs
             .iter()
             .filter(|(_, e)| {
                 e.tx.inputs.iter().any(|i| chain.utxo(&i.prev).is_none())
-                    || e.tx
-                        .claim
-                        .as_ref()
-                        .is_some_and(|c| chain.is_claimed(&c.entry.nullifier()))
+                    || e.tx.nullifiers().iter().any(|n| chain.is_nullified(n))
             })
             .map(|(h, _)| *h)
             .collect();
@@ -132,8 +142,8 @@ impl Mempool {
                 for i in &e.tx.inputs {
                     self.spent.remove(&i.prev);
                 }
-                if let Some(c) = &e.tx.claim {
-                    self.claims.remove(&c.entry.nullifier());
+                for n in e.tx.nullifiers() {
+                    self.nullifiers.remove(&n);
                 }
             }
         }

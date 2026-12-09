@@ -72,6 +72,7 @@ design; see ARCHITECTURE.md §4).
 | ChaCha20-Poly1305 | No speed-up | Grover: 256-bit key → 128-bit | Transport record layer |
 | SHAKE256 / SHA-3 | No speed-up | Grover on preimages, BHT on collisions | **The only consensus primitive** |
 | SLH-DSA (SPHINCS+) | Secure if the hash is | Grover halves preimage security | **The consensus signature** |
+| LMS (SP 800-208), stateful | Secure if the hash is, **and no one-time key signs twice** | Grover halves preimage security | Opt-in, with an SLH-DSA fallback key in the same address; consensus refuses a one-time key used before |
 | Unstructured-search PoW | No speed-up | Grover √N | Sequential-memory PoW (ARCHITECTURE.md §4) |
 
 For existing chains the important point is this: **an ECC signature
@@ -85,6 +86,7 @@ See ARCHITECTURE.md §6 for claims based on seed knowledge instead.
 | txid, wtxid, block id, Merkle nodes, addresses, PoW digest | 512 bits | 256-bit collision | ≥ 170-bit collision (BHT), 256-bit preimage (Grover) |
 | SLH-DSA-SHAKE-256s (mainnet default) | n = 32 B | Category 5 | Category 5 |
 | SLH-DSA-SHAKE-192s (mainnet allowed) | n = 24 B | Category 3 | Category 3 |
+| LMS-SHAKE-192 hybrid (mainnet allowed, opt-in) | n = 24 B, both paths | Category 3 | Category 3 |
 | SLH-DSA-SHAKE-128s / 128f | n = 16 B | Category 1 | Category 1 (AES-128 equivalent). Not spendable on mainnet; see ARCHITECTURE.md §2 |
 
 **On the BHT figure.** "≥ 170-bit" is the *query* bound for
