@@ -46,6 +46,40 @@ impl Wallet {
         Self::from_seed(seed, scheme)
     }
 
+    /// A new wallet (a fresh random seed) with new signing state at `path`,
+    /// attached: the only way to create signing state, since only a new
+    /// seed's keys are known never to have signed. Back up the seed
+    /// ([`Self::seed`]); never back up or copy the state, which a restore
+    /// would make stale (`signing_state`).
+    pub fn generate_with_signing_state(
+        scheme: SigScheme,
+        path: &std::path::Path,
+    ) -> std::io::Result<Self> {
+        let mut w = Self::generate(scheme);
+        let state = SigningState::create(path, w.id())?;
+        w.signing_state = Some(state);
+        Ok(w)
+    }
+
+    /// The wallet's ID: a tagged hash of its seed, which signing state
+    /// records so that it is never used by another wallet.
+    pub fn id(&self) -> crate::hash::Hash512 {
+        crate::hash::tagged_hash("BQPCOIN/wallet-id/v1", &[&self.seed])
+    }
+
+    /// The signing-state ID of the primary key, if it is stateful.
+    pub fn primary_key_id(&self) -> crate::hash::Hash512 {
+        self.keys[0]
+            .public_key()
+            .one_time_key_id()
+            .expect("a stateful key")
+    }
+
+    /// The seed, for the wallet's backup. Secret.
+    pub fn seed(&self) -> [u8; 64] {
+        self.seed
+    }
+
     /// Derive the next key. SLH-DSA keys are stateless and may be reused
     /// safely, but fresh addresses are still better for privacy.
     pub fn new_address(&mut self) -> Address {
@@ -61,13 +95,22 @@ impl Wallet {
     }
 
     /// Let stateful keys sign with one-time leaves, each reserved in
-    /// `state` before its signature exists (`signing_state`). Without it,
-    /// as after any seed-only restore, they sign with their stateless
-    /// fallback: the chain can't say which leaves this wallet's copies
-    /// released (abandoned payments, spends a reorg removed), so only
-    /// durable state makes a leaf safe to use.
-    pub fn attach_signing_state(&mut self, state: SigningState) {
+    /// `state` before its signature exists (`signing_state`). Refused, and
+    /// the wallet keeps signing with its stateless fallback, unless the
+    /// state is this wallet's own (and, as `SigningState::open` checks,
+    /// its live copy). Without state, as after any seed-only restore,
+    /// stateful keys sign with their fallback: the chain can't say which
+    /// leaves this wallet released (abandoned payments, spends a reorg
+    /// removed), so only its own live state makes a leaf safe to use.
+    pub fn attach_signing_state(&mut self, state: SigningState) -> std::io::Result<()> {
+        if state.wallet_id()? != self.id() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "signing state belongs to another wallet",
+            ));
+        }
         self.signing_state = Some(state);
+        Ok(())
     }
 
     /// Sign statelessly from now on.

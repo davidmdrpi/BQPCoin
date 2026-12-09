@@ -289,15 +289,13 @@ fn a_reorg_frees_the_leaf_and_a_restart_keeps_it() {
 }
 
 // ---------------------------------------------------------------------------
-// The wallet's signing state (PR #13 review)
+// The wallet's signing state (PR #13 reviews)
 // ---------------------------------------------------------------------------
 
 use bqpcoin::signing_state::SigningState;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-const SEED: [u8; 64] = [3; 64];
-
-/// A fresh directory for one test's state file.
+/// A fresh directory for one test's state files.
 fn state_dir(tag: &str) -> PathBuf {
     let mut rnd = [0u8; 8];
     getrandom::fill(&mut rnd).unwrap();
@@ -333,37 +331,52 @@ fn pay(w: &Wallet, chain: &Chain) -> Transaction {
     w.pay(chain, other(), 10 * COIN, 1_000).unwrap()
 }
 
+/// The same wallet, restarted from its seed with the state at `path`
+/// (attached if it opens and is the wallet's own).
+fn restart(seed: [u8; 64], path: &Path) -> (Wallet, std::io::Result<()>) {
+    let mut w = Wallet::from_seed(seed, HYBRID);
+    let attached = SigningState::open(path).and_then(|s| w.attach_signing_state(s));
+    (w, attached)
+}
+
+/// Copy the state and its lock file from `from` to `to` (paths of the
+/// state file).
+fn copy_state(from: &Path, to: &Path) {
+    let lock = |p: &Path| PathBuf::from(format!("{}.lock", p.display()));
+    std::fs::copy(from, to).unwrap();
+    std::fs::copy(lock(from), lock(to)).unwrap();
+}
+
 /// A wallet with no signing state, as after any seed-only restore, never
 /// signs with a leaf: it can't know which leaves its other copies
 /// released.
 #[test]
 fn a_wallet_without_signing_state_signs_statelessly() {
-    let w = Wallet::from_seed(SEED, HYBRID);
+    let w = Wallet::from_seed([3; 64], HYBRID);
     let mut chain = chain_paying(w.primary_address(), 1);
     let tx = pay(&w, &chain);
     assert_eq!(leaf_of(&tx), None);
     assert_eq!(chain.check_transaction(&tx), Ok(1_000));
 }
 
-/// With durable state, each payment reserves a fresh leaf before signing.
+/// With its live state, each payment reserves a fresh leaf before signing.
 /// A signature released and abandoned, or a restart before anything was
-/// broadcast, still counts: a restarted wallet never offers that leaf
+/// broadcast, still counts: the restarted wallet never offers that leaf
 /// again.
 #[test]
 fn abandoned_payments_and_restarts_never_reuse_a_leaf() {
     let dir = state_dir("abandon");
     let path = dir.join("signing-state");
-    let mut w = Wallet::from_seed(SEED, HYBRID);
-    w.attach_signing_state(SigningState::create(&path).unwrap());
+    let w = Wallet::generate_with_signing_state(HYBRID, &path).unwrap();
+    let seed = w.seed();
     let mut chain = chain_paying(w.primary_address(), 1);
     let t1 = pay(&w, &chain);
     let t2 = pay(&w, &chain); // abandoned: never broadcast
     assert_eq!((leaf_of(&t1), leaf_of(&t2)), (Some(0), Some(1)));
     assert_eq!(chain.check_transaction(&t1), Ok(1_000));
     drop(w);
-    // Restart: the same seed and the same state.
-    let mut w = Wallet::from_seed(SEED, HYBRID);
-    w.attach_signing_state(SigningState::open(&path).unwrap());
+    let (w, attached) = restart(seed, &path);
+    attached.unwrap();
     assert_eq!(leaf_of(&pay(&w, &chain)), Some(2));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -375,8 +388,8 @@ fn abandoned_payments_and_restarts_never_reuse_a_leaf() {
 fn a_reorg_and_restart_never_free_a_leaf_in_the_wallet() {
     let dir = state_dir("reorg");
     let path = dir.join("signing-state");
-    let mut w = Wallet::from_seed(SEED, HYBRID);
-    w.attach_signing_state(SigningState::create(&path).unwrap());
+    let w = Wallet::generate_with_signing_state(HYBRID, &path).unwrap();
+    let seed = w.seed();
     let mut chain = chain_paying(w.primary_address(), 1);
     let t1 = pay(&w, &chain);
     assert_eq!(leaf_of(&t1), Some(0));
@@ -391,20 +404,94 @@ fn a_reorg_and_restart_never_free_a_leaf_in_the_wallet() {
     chain.submit_block(c2, None).unwrap();
     assert!(!chain.is_leaf_used(&pk, 0), "consensus freed the leaf");
     drop(w);
-    let mut w = Wallet::from_seed(SEED, HYBRID);
-    w.attach_signing_state(SigningState::open(&path).unwrap());
+    let (w, attached) = restart(seed, &path);
+    attached.unwrap();
     assert_eq!(leaf_of(&pay(&w, &chain)), Some(1), "the wallet did not");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Wallet instances sharing one state never get the same leaf, even
-/// signing at once from several threads.
+/// A valid older backup of the state is never trusted: restored to a new
+/// place, over the live files, or as the state file alone, it no longer
+/// matches the live record, and the wallet signs with its fallback
+/// instead of re-signing leaf 1, which it released after the backup.
+#[test]
+fn a_restored_older_backup_means_the_fallback() {
+    let dir = state_dir("backup");
+    let path = dir.join("signing-state");
+    let w = Wallet::generate_with_signing_state(HYBRID, &path).unwrap();
+    let seed = w.seed();
+    let chain = chain_paying(w.primary_address(), 1);
+    assert_eq!(leaf_of(&pay(&w, &chain)), Some(0));
+    // A backup, valid in every byte, taken now...
+    let backup = dir.join("backup");
+    copy_state(&path, &backup);
+    assert!(
+        SigningState::open(&backup).is_err(),
+        "a copy elsewhere is not live"
+    );
+    // ...then leaf 1 released and abandoned.
+    assert_eq!(leaf_of(&pay(&w, &chain)), Some(1));
+    drop(w);
+    // Restored to a new place.
+    let elsewhere = state_dir("restored").join("signing-state");
+    copy_state(&backup, &elsewhere);
+    let (w, attached) = restart(seed, &elsewhere);
+    assert!(attached.is_err());
+    assert_eq!(leaf_of(&pay(&w, &chain)), None);
+    // Restored over the live files.
+    let live = dir.join("live");
+    copy_state(&path, &live);
+    copy_state(&backup, &path);
+    let (w, attached) = restart(seed, &path);
+    assert!(attached.is_err());
+    assert_eq!(leaf_of(&pay(&w, &chain)), None);
+    // Only the state file restored, over the live one.
+    copy_state(&live, &path);
+    std::fs::copy(&backup, &path).unwrap();
+    let (w, attached) = restart(seed, &path);
+    assert!(attached.is_err());
+    assert_eq!(leaf_of(&pay(&w, &chain)), None);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(elsewhere.parent().unwrap());
+}
+
+/// Another wallet's valid, live state is refused: a wallet signs with a
+/// leaf only from its own history.
+#[test]
+fn another_wallets_state_is_refused() {
+    let dir = state_dir("other");
+    let path = dir.join("signing-state");
+    let theirs = Wallet::generate_with_signing_state(HYBRID, &path).unwrap();
+    let chain = chain_paying(theirs.primary_address(), 1);
+    assert_eq!(leaf_of(&pay(&theirs, &chain)), Some(0));
+    let mut mine = Wallet::generate(HYBRID);
+    let err = mine
+        .attach_signing_state(SigningState::open(&path).unwrap())
+        .unwrap_err();
+    assert!(err.to_string().contains("another wallet"), "{err}");
+    let chain = chain_paying(mine.primary_address(), 1);
+    assert_eq!(leaf_of(&pay(&mine, &chain)), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// State is created only with a new wallet, never over an existing file.
+#[test]
+fn state_is_only_ever_created_fresh() {
+    let dir = state_dir("fresh");
+    let path = dir.join("signing-state");
+    Wallet::generate_with_signing_state(HYBRID, &path).unwrap();
+    assert!(Wallet::generate_with_signing_state(HYBRID, &path).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Wallet instances sharing one live state never get the same leaf, even
+/// reserving at once from several threads.
 #[test]
 fn instances_sharing_state_never_share_a_leaf() {
     let dir = state_dir("shared");
     let path = dir.join("signing-state");
-    SigningState::create(&path).unwrap();
-    let id = key().public_key().one_time_key_id().unwrap();
+    let w = Wallet::generate_with_signing_state(HYBRID, &path).unwrap();
+    let id = w.primary_key_id();
     let mut leaves: Vec<u32> = std::thread::scope(|s| {
         let handles: Vec<_> = (0..4)
             .map(|_| {
@@ -432,46 +519,69 @@ fn instances_sharing_state_never_share_a_leaf() {
 fn an_exhausted_tree_falls_back() {
     let dir = state_dir("exhaust");
     let path = dir.join("signing-state");
-    let state = SigningState::create(&path).unwrap();
-    let w0 = Wallet::from_seed(SEED, HYBRID);
-    let chain = chain_paying(w0.primary_address(), 1);
-    // The wallet's key is the primary key derived from SEED; reserve all
-    // but its last leaf.
-    let pk = pay(&w0, &chain).inputs[0].witness.public_key.clone();
-    let id = pk.one_time_key_id().unwrap();
+    let w = Wallet::generate_with_signing_state(HYBRID, &path).unwrap();
+    let chain = chain_paying(w.primary_address(), 1);
+    let state = SigningState::open(&path).unwrap();
     for q in 0..1023 {
-        assert_eq!(state.reserve(&id, 1024).unwrap(), Some(q));
+        assert_eq!(state.reserve(&w.primary_key_id(), 1024).unwrap(), Some(q));
     }
-    let mut w = Wallet::from_seed(SEED, HYBRID);
-    w.attach_signing_state(state);
     assert_eq!(leaf_of(&pay(&w, &chain)), Some(1023));
     assert_eq!(leaf_of(&pay(&w, &chain)), None, "exhausted: the fallback");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// State is never silently recreated, and a wallet whose state can't be
-/// read or written signs statelessly.
+/// A crash between writing the state and its lock file (the state one
+/// reservation ahead) is repaired, and nothing is reused.
+#[test]
+fn a_crash_between_the_two_writes_is_repaired() {
+    let dir = state_dir("crash");
+    let path = dir.join("signing-state");
+    let w = Wallet::generate_with_signing_state(HYBRID, &path).unwrap();
+    let seed = w.seed();
+    let chain = chain_paying(w.primary_address(), 1);
+    assert_eq!(leaf_of(&pay(&w, &chain)), Some(0));
+    // Keep the lock file as it was, reserve once more, then put the old
+    // lock file back: the state is now one reservation ahead of it.
+    let lock = PathBuf::from(format!("{}.lock", path.display()));
+    let old_lock = std::fs::read(&lock).unwrap();
+    assert_eq!(leaf_of(&pay(&w, &chain)), Some(1));
+    drop(w);
+    std::fs::write(&lock, old_lock).unwrap();
+    let (w, attached) = restart(seed, &path);
+    attached.unwrap();
+    assert_eq!(leaf_of(&pay(&w, &chain)), Some(2));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Missing, corrupt or unwritable state means the fallback.
 #[test]
 fn missing_corrupt_or_unwritable_state_means_the_fallback() {
     let dir = state_dir("broken");
     let path = dir.join("signing-state");
     assert!(SigningState::open(&path).is_err(), "missing");
-    let state = SigningState::create(&path).unwrap();
-    assert!(SigningState::create(&path).is_err(), "never recreated");
-    // One reservation, then a stored counter altered: the lengths stay
-    // valid, so only the checksum can tell.
-    let id = key().public_key().one_time_key_id().unwrap();
-    assert_eq!(state.reserve(&id, 1024).unwrap(), Some(0));
-    let mut bytes = std::fs::read(&path).unwrap();
-    bytes[8 + 4 + 64] ^= 1;
-    let corrupt = dir.join("corrupt");
-    std::fs::write(&corrupt, &bytes).unwrap();
-    assert!(SigningState::open(&corrupt).is_err(), "corrupt");
+    let w = Wallet::generate_with_signing_state(HYBRID, &path).unwrap();
+    let seed = w.seed();
+    let chain = chain_paying(w.primary_address(), 1);
+    assert_eq!(leaf_of(&pay(&w, &chain)), Some(0));
+    drop(w);
+    // A stored counter altered: the lengths stay valid, so only the
+    // checksum can tell.
+    let live = std::fs::read(&path).unwrap();
+    let mut bad = live.clone();
+    bad[8 + 64 + 32 + 8 + 4 + 64] ^= 1;
+    std::fs::write(&path, &bad).unwrap();
+    assert!(SigningState::open(&path).is_err(), "corrupt");
+    // The lock file missing.
+    std::fs::write(&path, &live).unwrap();
+    let lock = PathBuf::from(format!("{}.lock", path.display()));
+    let lock_bytes = std::fs::read(&lock).unwrap();
+    std::fs::remove_file(&lock).unwrap();
+    assert!(SigningState::open(&path).is_err(), "no lock file");
+    std::fs::write(&lock, &lock_bytes).unwrap();
     // Attached, then its directory removed: reservations fail, so the
     // payment is signed with the fallback.
-    let mut w = Wallet::from_seed(SEED, HYBRID);
-    w.attach_signing_state(SigningState::open(&path).unwrap());
-    let chain = chain_paying(w.primary_address(), 1);
+    let (mut w, attached) = restart(seed, &path);
+    let _ = attached;
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(leaf_of(&pay(&w, &chain)), None);
     w.detach_signing_state();

@@ -41,9 +41,10 @@ Mainnet consensus currently accepts `0x02` (192s), `0x05` (the hybrid,
 category 3 on both paths) and `0x03` (256s). This is a validity rule
 (`Params::allowed_schemes`), not mempool policy. `0x01` (128f) and `0x04`
 (128s) are enabled on regtest only, where the tests use 128f because it
-signs fastest. A hybrid key signs with a one-time leaf only when its
-wallet has durable signing state (`SigningState`); otherwise it uses the
-fallback.
+signs fastest. A hybrid key signs with a one-time leaf only through its
+wallet's own live signing state (`SigningState`, created with the wallet);
+after a seed-only restore, from a restored backup, or with any doubt, it
+uses the fallback.
 
 New schemes can be added as new IDs without touching existing outputs, and
 an output can never be reinterpreted under a different parameter set.
@@ -129,7 +130,7 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `src/mempool.rs` | Fee-rate-ordered transaction pool |
 | `src/miner.rs` | Block templates and nonce search |
 | `src/wallet.rs` | Deterministic single-seed wallet, coin selection, signing; hybrid keys sign with a leaf only through durable signing state, else with their fallback |
-| `src/signing_state.rs` | Durable, locked, checksummed one-time leaf reservations (NIST SP 800-208 §9.1), never rolled back |
+| `src/signing_state.rs` | One-time leaf reservations (NIST SP 800-208 §9.1): durable, locked, checksummed, bound to one wallet and to its live copy, so a restored backup or another wallet's state is refused |
 | `src/net/kem.rs` | Hybrid FrodoKEM-976-SHAKE ⊕ HQC-192 KEM |
 | `src/net/handshake.rs` | Mutually authenticated, forward-secret handshake (SLH-DSA identities) |
 | `src/net/transport.rs` | ChaCha20-Poly1305 record layer |
@@ -148,7 +149,7 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `src/sigagg/` | Signature-aggregation feasibility prototype (not consensus): a reference SLH-DSA-SHAKE verifier that records every hash call, WOTS+ chains on Plonky3's Keccak-f AIR, a non-hiding proof configuration |
 | `src/stark/hash160.rs` | HASH160 = RIPEMD-160(SHA-256) of a 33-byte input: the composed AIR, and knowledge of a 33-byte HASH160 preimage (key validity not checked) |
 | `tests/lms.rs` | LMS: RFC 8554 Test Case 2 byte for byte, NIST ACVP SHAKE256/192 vectors, chain counts, SHAKE256/192 signatures against `hbs-lms` both ways, tampering |
-| `tests/stateful.rs` | The hybrid: both signing paths and contexts, a one-time spend recorded, a leaf used on the active chain refused, one leaf twice in a transaction or block, pending conflicts, reorg and restart; the wallet's durable signing state (fallback without it, abandoned payments, restarts, reorgs, shared instances, exhaustion, broken state); payment sizes; mainnet policy |
+| `tests/stateful.rs` | The hybrid: both signing paths and contexts, a one-time spend recorded, a leaf used on the active chain refused, one leaf twice in a transaction or block, pending conflicts, reorg and restart; the wallet's signing state (fallback without it, abandoned payments, restarts, reorgs, restored backups, another wallet's state, shared instances, exhaustion, a crash between writes, broken state); payment sizes; mainnet policy |
 | `tests/chain.rs` | Tests: payments, double-spends, forgeries, replay, reorgs, invalid branches, bad PoW, retargeting, sync helpers |
 | `tests/storage.rs` | Persistence: restart, reorg after restart, invalid status, failure injection, network binding |
 | `tests/stark.rs` | Claim proofs: SHA-256 against `sha2`, AIR soundness under tampering, statement and profile binding, security estimates, hiding budget, proof height and encoding, timings |

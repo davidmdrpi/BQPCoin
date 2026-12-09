@@ -94,28 +94,48 @@ key**, and a signature says which it uses.
 * **The wallet's signing state** (`signing_state`, after NIST SP 800-208
   §9.1). The chain can't tell a wallet which leaves it released: a
   payment it signed and abandoned, or one a reorg removed, still
-  released its leaf. So a wallet signs with a leaf only through durable
-  state that it never rolls back:
-  * each leaf is **reserved on disk before its signature exists**
-    (written to a temporary file, flushed, renamed over the state, the
-    directory flushed): a crash can waste a reserved leaf, never hand it
-    out twice;
-  * reservations run under an **exclusive file lock** and reread the
-    state inside it, so wallet instances (threads or processes) sharing
-    one state never get the same leaf;
-  * the state is checksummed; creating it **refuses an existing file**,
-    and opening fails on a missing or corrupt one, so lost history never
-    looks like a fresh start;
-  * **without state, the fallback.** A wallet with no state, which
-    includes any seed-only restore, signs statelessly; so does one whose
-    state can't be read or written, and one whose 1,024 leaves are all
-    reserved. The fallback is always safe.
+  released its leaf. So a wallet signs with a leaf only when it can
+  establish that its state is the current, live record of its own
+  history:
+  * **bound to one wallet:** the state records the wallet's ID (a tagged
+    hash of its seed) and is created only together with a new wallet,
+    from a fresh random seed (`Wallet::generate_with_signing_state`), so
+    a key it doesn't list has never signed. A wallet refuses another
+    wallet's state;
+  * **reserved before signing:** each leaf is written to disk before its
+    signature exists (a temporary file, flushed, renamed over the state,
+    the directory flushed): a crash can waste a reserved leaf, never hand
+    it out twice;
+  * **one writer at a time:** reservations run under an exclusive file
+    lock and reread both files, so wallet instances (threads or
+    processes) sharing one state never get the same leaf;
+  * **bound to its live copy:** the lock file records a random token, the
+    number of reservations, and the device and inode of the current state
+    file; every reservation writes a new state file (a new inode), then
+    the lock file. A copy restored from a backup no longer matches: in a
+    new place the inodes differ, and over the live files the lock's
+    record or the count is older. The one tolerated mismatch is a crash
+    between the two writes (the state exactly one reservation ahead),
+    which is repaired. Both files are checksummed;
+  * **otherwise, the fallback:** without state (any seed-only restore),
+    with another wallet's, a restored, moved, missing, corrupt or
+    unwritable one, or once all 1,024 leaves are reserved, stateful keys
+    sign statelessly. One-time signing resumes only on fresh trees, in a
+    new wallet: sweep to it with the fallback.
+
+  What this can't detect is a rollback of a whole file system with its
+  inodes (restoring a VM snapshot or disk image): stateful keys must not
+  run from snapshots or clones (SP 800-208 §9.1), and should be avoided
+  where that can't be ruled out. Back up the seed, never the state.
 
   Tests cover a restart after an abandoned payment and before any
   broadcast, a reorg followed by a restart (consensus frees the leaf,
-  the wallet doesn't), four instances reserving at once (100 distinct
-  leaves), exhaustion after leaf 1,023, and missing, corrupt and
-  unwritable state; each guarantee's test fails without it.
+  the wallet doesn't), a valid older backup restored to a new place,
+  over the live files and as the state file alone, another wallet's
+  valid state, creation only fresh, four instances reserving at once
+  (100 distinct leaves), exhaustion after leaf 1,023, a crash between
+  the two writes, and missing, corrupt and unwritable state. Each
+  guarantee's test fails without it.
 * **Throughput.** A one-input, two-output payment is 16,499 bytes with
   192s, **1,224 bytes** with the hybrid's one-time path and 16,548 with
   its fallback (a test measures them): **13.5× the payments per block**,
