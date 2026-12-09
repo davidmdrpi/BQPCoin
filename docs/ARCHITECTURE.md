@@ -341,6 +341,90 @@ refused before anyone signs, so no leaf is reserved. Each guarantee's
 test fails without it (checked by mutation). Each rule's test fails without
 it (checked by mutation).
 
+## 2c. Wallet interface: RPC, wallet file, command line **[built]**
+
+A node with `--datadir` serves a **JSON-RPC** interface (`src/rpc.rs`) and
+keeps a **wallet** in its data directory. The command line's wallet
+subcommands (`wallet`, `send`, `descriptor`, `partial`, `claim`, `rpc`)
+are clients of it.
+
+* **Transport and access.** JSON-RPC 1.0-style requests (positional
+  params) over HTTP/1.1 `POST`, on **loopback addresses only** (default
+  port: the P2P port + 1). Each request is authenticated with HTTP Basic
+  against a random cookie the node writes owner-only to
+  `<datadir>/rpc.cookie` at start and removes at shutdown, compared in
+  constant time; whoever can read the data directory can drive the node.
+  A request's head is read within a 16 KiB budget (each line bounded),
+  and its body (at most 64 MiB, for hex claim proofs and partial
+  transactions) only after authentication; at most 16 connections at
+  once.
+* **The wallet file** (`src/wallet_file.rs`, `<datadir>/wallet.dat`):
+  * a **public section** in the clear: scheme, wallet ID and fingerprint,
+    derived public keys, tracked descriptors, the hashes of known
+    preimages. A **locked** wallet keeps only this, which is enough to
+    track every output and report balances and policy coins;
+  * a **secret section**: the seed and the preimages, sealed with
+    ChaCha20-Poly1305 under a key derived from the passphrase by
+    **Argon2id** (64 MiB, 3 passes, a random salt), with a fresh random
+    nonce at every write. The associated data binds it to the wallet's ID
+    and KDF parameters, so it opens under its own public section only.
+    A wrong passphrase or any change fails authentication;
+  * a checksum over the whole file, and on unlock every stored public key
+    is derived from the seed again and must match (`KeyMismatch`), so a
+    forged public section can't make the wallet sign for a key that
+    isn't its own;
+  * written atomically (a temporary file, flushed, renamed over),
+    owner-only.
+* **Locking.** `walletpassphrase` unlocks for a number of seconds, then the
+  node locks the wallet again by itself (seed, key pairs, preimages and
+  the sealing key dropped and zeroed). While locked, anything needing the
+  seed (new keys, signing, preimages, the seed itself) returns
+  `WalletLocked`; a descriptor whose keys the wallet already has imports
+  and saves while locked.
+* **Stateful wallets.** `createwallet` with the `hybrid` scheme creates the
+  wallet's one-time signing state (`<datadir>/wallet.signing-state`) with
+  it, the only way state is ever created (§2); the node reattaches it at
+  start if it is live and the wallet's own. A restored wallet has none
+  and signs with its fallback.
+* **Methods.** Node: `getinfo`, `sendrawtransaction`, `getrawmempool`,
+  `generatetoaddress` (regtest only). Wallet: `createwallet` (returns the
+  seed once, to back up), `restorewallet`, `walletpassphrase`,
+  `walletlock`, `getwalletinfo`, `getnewaddress`, `getbalance`,
+  `listunspent`, `send`, `dumpseed`. Policies: `newpolicykey`,
+  `importdescriptor`, `listdescriptors`, `listpolicycoins`, `addpreimage`,
+  `dumppreimages`, `sweeppolicy`. Co-signing: `partialcreate`,
+  `partialsign`, `partialrelease` (the explicit preimage release, §2b),
+  `partialcombine`, `partialdecode`, `partialfinalize`. Amounts are
+  integers in base units; transactions and partial transactions travel
+  as hex.
+* **Claims** (`src/claim_tool.rs`, `bqpcoin claim`): the snapshot's entries
+  as a file (`BQPSNAP1`), a Bitcoin private key as WIF or hex. The tool
+  finds every entry the key determines in each format (compressed and
+  uncompressed P2PKH, P2WPKH, P2SH-P2WPKH, from `outputs_of_key`), checks
+  the file's root against the node's (`getinfo`), proves one claim per
+  entry (seconds each) paying its value less a fee to a BQPCoin address,
+  and submits them (`sendrawtransaction`), or prints them with
+  `--dry-run`. On regtest, `node --snapshot FILE` sets the snapshot root
+  from a file, for testing claims end to end.
+
+What it doesn't do yet: the mempool isn't persisted across restarts, and
+there is no mainnet seed list (the next two steps). The key derivation
+is fixed per wallet file; changing the passphrase means a new file.
+
+*Tests:* `tests/wallet_file.rs` (round trip, locked wallets refusing
+everything secret, wrong passphrases, no secret in the clear, owner-only
+permissions, tampered sections, a secret section moved under another
+wallet, saving locked and unlocked, unlock checking the seed against the
+stored keys); `tests/rpc.rs` (the cookie, JSON-RPC errors, loopback only,
+an unauthenticated request answered without reading its body, the
+wallet's create/lock/unlock/relock/restart/restore cycle and payments,
+and three nodes co-signing a 2-of-3 over the RPC); `tests/claim_tool.rs`
+(the Bitcoin wiki's WIF vectors, snapshot files, a key's entries in every
+format, claims built for the right snapshot and accepted); `tests/cli.rs`
+(the binary: a node with its RPC and a regtest snapshot, driven by the
+wallet, send, rpc and claim subcommands, four outputs claimed). Each
+guarantee's test fails without it (checked by mutation).
+
 ## 3. Throughput and signature aggregation **[open: aggregation measured, not viable as designed]**
 
 | Scheme | ≈ 1-in/2-out tx | Per 16 MiB block | At 600 s spacing |

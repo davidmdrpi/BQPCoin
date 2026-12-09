@@ -11,6 +11,7 @@
 
 pub mod block;
 pub mod chain;
+pub mod claim_tool;
 pub mod claims;
 pub mod crypto;
 pub mod descriptor;
@@ -24,6 +25,7 @@ pub mod params;
 pub mod partial;
 pub mod policy;
 pub mod pow;
+pub mod rpc;
 pub mod sigagg;
 pub mod signing_state;
 pub mod snapshot;
@@ -31,6 +33,7 @@ pub mod stark;
 pub mod store;
 pub mod tx;
 pub mod wallet;
+pub mod wallet_file;
 
 pub use block::{Block, BlockHeader};
 pub use chain::{Accepted, Chain, ChainError};

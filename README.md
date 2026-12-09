@@ -112,6 +112,27 @@ nodes started the same way discover each other automatically:
 cargo run --release -- node --listen 127.0.0.1:19445 --datadir ./node-b --seed <node id>@127.0.0.1:19444
 ```
 
+A node with `--datadir` also serves its RPC (on the P2P port + 1) and
+keeps a wallet there, encrypted under a passphrase (ARCHITECTURE §2c).
+The wallet subcommands talk to it, given the node's data directory:
+
+```bash
+cargo run --release -- wallet create --datadir ./node-a
+```
+
+```bash
+cargo run --release -- wallet unlock 600 --datadir ./node-a
+```
+
+```bash
+cargo run --release -- send <bqp1… address> 1.5 --datadir ./node-a
+```
+
+`descriptor` and `partial` do policies and co-signing, `claim` proves
+claims of BTC snapshot outputs from a WIF key, and `rpc METHOD` reaches
+any method (`rpc help` lists them). Passphrases come from
+`BQPCOIN_PASSPHRASE` or standard input.
+
 Example `demo` output (SLH-DSA-SHAKE-256s, release build):
 
 ```
@@ -137,6 +158,9 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `src/mempool.rs` | Fee-rate-ordered transaction pool |
 | `src/miner.rs` | Block templates and nonce search |
 | `src/wallet.rs` | Deterministic single-seed wallet, coin selection, signing; hybrid keys sign with a leaf only through durable signing state, else with their fallback; tracks imported policies (per-clause status, balance by spendability), spends them alone or co-signs |
+| `src/rpc.rs` | The node's JSON-RPC: HTTP on loopback with a cookie, the wallet (lock/unlock with a timeout), policies, co-signing, raw transactions; and its client |
+| `src/wallet_file.rs` | The wallet file: public data in the clear, seed and preimages sealed with ChaCha20-Poly1305 under an Argon2id passphrase key |
+| `src/claim_tool.rs` | Claiming BTC snapshot outputs: WIF/hex keys, snapshot files, a key's entries in every format, claim transactions |
 | `src/descriptor.rs` | Policy descriptors: the canonical, checksummed text form of a policy, with key origins for restoring from the seed |
 | `src/partial.rs` | Partially signed policy spends: carry what co-signers need, check every signature and preimage on the way in, finalize at the threshold |
 | `src/policy.rs` | Spending policies: a SHAKE256 MAST of flat clauses (k-of-n keys, height/time/relative timelocks, hashlocks), witnesses and their checks |
@@ -161,6 +185,10 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `tests/policy.rs` | Policies: tree paths, malformed policies, encodings, multisig, clause-bound signatures, clauses outside the tree, height/time/relative timelocks, HTLCs, LMS keys in policies, schemes, reorg eviction, keys sharing a signing key, path depth at validation and decoding, relative locks inside a block |
 | `tests/lms.rs` | LMS: RFC 8554 Test Case 2 byte for byte, NIST ACVP SHAKE256/192 vectors, chain counts, SHAKE256/192 signatures against `hbs-lms` both ways, tampering |
 | `tests/wallet_policy.rs` | Wallet policies: descriptor round trips and malformed descriptors, restoring keys from origins, per-clause status through timelocks, preimages and maturity, 2-of-3 co-signing serially and in parallel, partial-transaction checks (repeated inputs and checked amounts among them), preimages released only explicitly and backed up separately, one-time leaves in policies (and an abandoned partial's) |
+| `tests/wallet_file.rs` | The wallet file: round trip, locked wallets, passphrases, nothing secret in the clear, tampering, sections bound to their wallet, saving, unlock checks |
+| `tests/rpc.rs` | The RPC: the cookie, errors, loopback only, unauthenticated bodies never read, the wallet's lock cycle and restart, payments, three nodes co-signing |
+| `tests/claim_tool.rs` | The claim tool: WIF vectors, snapshot files, a key's entries in every format, claims accepted |
+| `tests/cli.rs` | The binary end to end: node, RPC, wallet, send and claim subcommands |
 | `tests/stateful.rs` | The hybrid: both signing paths and contexts, a one-time spend recorded, a leaf used on the active chain refused, one leaf twice in a transaction or block, pending conflicts, reorg and restart; the wallet's signing state (fallback without it, abandoned payments, restarts, reorgs, restored backups (one on a reused inode, one taken between a reservation's writes), a crash or hard-link restore before the rename (the pending leaf kept consumed), file systems without inode generations, another wallet's state, shared instances, exhaustion, a crash between writes, broken state); payment sizes; mainnet policy |
 | `tests/chain.rs` | Tests: payments, double-spends, forgeries, replay, reorgs, invalid branches, bad PoW, retargeting, sync helpers |
 | `tests/storage.rs` | Persistence: restart, reorg after restart, invalid status, failure injection, network binding |
@@ -179,8 +207,9 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 This is a working prototype, **not audited and not for real value**.
 What exists: consensus rules, validation, reorgs, wallet, mempool, miner,
 crash-safe persistent storage, and an encrypted, authenticated P2P network
-with header-first sync and peer discovery. What does not exist yet: a
-persisted mempool, a mainnet seed list and an RPC/wallet interface.
+with header-first sync and peer discovery, and a wallet with an
+encrypted wallet file, a JSON-RPC interface and command-line clients. What
+does not exist yet: a persisted mempool and a mainnet seed list.
 
 The P2P KEM crates (`frodo-kem-rs`, and `hqc-kem`, a release candidate)
 are pure Rust and unaudited. Their Fujisaki–Okamoto re-encryption checks use

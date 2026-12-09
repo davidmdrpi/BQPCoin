@@ -368,7 +368,7 @@ fn abandoned_payments_and_restarts_never_reuse_a_leaf() {
     let dir = state_dir("abandon");
     let path = dir.join("signing-state");
     let w = Wallet::generate_with_signing_state(HYBRID, &path).unwrap();
-    let seed = w.seed();
+    let seed = w.seed().unwrap();
     let mut chain = chain_paying(w.primary_address(), 1);
     let t1 = pay(&w, &chain);
     let t2 = pay(&w, &chain); // abandoned: never broadcast
@@ -389,7 +389,7 @@ fn a_reorg_and_restart_never_free_a_leaf_in_the_wallet() {
     let dir = state_dir("reorg");
     let path = dir.join("signing-state");
     let w = Wallet::generate_with_signing_state(HYBRID, &path).unwrap();
-    let seed = w.seed();
+    let seed = w.seed().unwrap();
     let mut chain = chain_paying(w.primary_address(), 1);
     let t1 = pay(&w, &chain);
     assert_eq!(leaf_of(&t1), Some(0));
@@ -419,7 +419,7 @@ fn a_restored_older_backup_means_the_fallback() {
     let dir = state_dir("backup");
     let path = dir.join("signing-state");
     let w = Wallet::generate_with_signing_state(HYBRID, &path).unwrap();
-    let seed = w.seed();
+    let seed = w.seed().unwrap();
     let chain = chain_paying(w.primary_address(), 1);
     assert_eq!(leaf_of(&pay(&w, &chain)), Some(0));
     // A backup, valid in every byte, taken now...
@@ -539,7 +539,7 @@ fn a_state_ahead_of_its_lock_means_the_fallback() {
     let dir = state_dir("crash");
     let path = dir.join("signing-state");
     let w = Wallet::generate_with_signing_state(HYBRID, &path).unwrap();
-    let seed = w.seed();
+    let seed = w.seed().unwrap();
     let chain = chain_paying(w.primary_address(), 1);
     assert_eq!(leaf_of(&pay(&w, &chain)), Some(0));
     // Keep the lock file as it was, reserve once more, then put the old
@@ -562,7 +562,7 @@ fn missing_corrupt_or_unwritable_state_means_the_fallback() {
     let path = dir.join("signing-state");
     assert!(SigningState::open(&path).is_err(), "missing");
     let w = Wallet::generate_with_signing_state(HYBRID, &path).unwrap();
-    let seed = w.seed();
+    let seed = w.seed().unwrap();
     let chain = chain_paying(w.primary_address(), 1);
     assert_eq!(leaf_of(&pay(&w, &chain)), Some(0));
     drop(w);
