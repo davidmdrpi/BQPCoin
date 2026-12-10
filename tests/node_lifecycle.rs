@@ -155,3 +155,87 @@ fn a_node_whose_output_is_closed_keeps_running() {
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// `stop` with an idle RPC connection open: the connection is closed
+/// rather than waited out (its read would otherwise block for a minute),
+/// and the node exits promptly, its pool saved.
+#[test]
+fn stop_closes_idle_rpc_connections() {
+    use std::io::Write;
+    let d = dir("idle");
+    let (mut child, addr) = spawn(&d);
+    call(&d, &addr, "createwallet", json!(["pass"]));
+    call(&d, &addr, "walletpassphrase", json!(["pass", 600]));
+    let me = call(&d, &addr, "getnewaddress", json!([]));
+    call(&d, &addr, "generatetoaddress", json!([4, me]));
+    let payee = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"payee")
+        .address()
+        .to_string();
+    let tx = call(&d, &addr, "send", json!([payee, COIN]));
+    // A connection that started a request and went quiet.
+    let mut idle = std::net::TcpStream::connect(&addr).unwrap();
+    idle.write_all(b"POST / HTTP/1.1\r\n").unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    let asked = Instant::now();
+    call(&d, &addr, "stop", json!([]));
+    assert!(wait_exit(&mut child).success());
+    assert!(
+        asked.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        asked.elapsed()
+    );
+    drop(idle);
+    let (mut child, addr) = spawn(&d);
+    assert_eq!(pool(&d, &addr), vec![tx]);
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A verbose restart (which logs reloading the saved mempool before the
+/// RPC is up) with its output closed keeps running too.
+#[test]
+fn a_verbose_restart_with_output_closed_keeps_running() {
+    let d = dir("verbose");
+    let (mut child, addr) = spawn(&d);
+    call(&d, &addr, "stop", json!([]));
+    assert!(wait_exit(&mut child).success());
+    assert!(d.join("mempool.dat").exists());
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let addr = format!("127.0.0.1:{port}");
+    let mut child = Command::new(BIN)
+        .args([
+            "node",
+            "--verbose",
+            "--listen",
+            "127.0.0.1:0",
+            "--rpc",
+            &addr,
+            "--max-outbound",
+            "0",
+        ])
+        .arg("--datadir")
+        .arg(&d)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    drop(child.stderr.take());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !d.join(rpc::COOKIE_FILE).exists() {
+        assert!(Instant::now() < deadline, "the node never served its RPC");
+        assert!(child.try_wait().unwrap().is_none(), "the node exited");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(child.try_wait().unwrap().is_none(), "the node exited");
+    assert_eq!(call(&d, &addr, "getinfo", json!([]))["height"], 0);
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&d);
+}

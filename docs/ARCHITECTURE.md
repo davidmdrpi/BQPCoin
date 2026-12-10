@@ -1225,7 +1225,10 @@ A node with a data directory keeps its pool in `<datadir>/mempool.dat`:
   unconfirmed chains), so any order loads; arrival order would also put a
   parent before its child.
 * **Saving:** at shutdown and every ten minutes, written atomically (a
-  temporary file, flushed, renamed over) and owner-only.
+  temporary file, flushed, renamed over) and owner-only. The pool is
+  copied under the state lock and encoded, hashed and written without it,
+  so block processing and admission never wait on the disk; writers are
+  serialized, so snapshots reach the file in the order taken.
 * **Loading:** at start, **every transaction is checked again as if new**,
   through the pool's own admission path: one spent, confirmed or
   double-spent while the node was down, an LMS leaf or a snapshot entry
@@ -1233,30 +1236,50 @@ A node with a data directory keeps its pool in `<datadir>/mempool.dat`:
   the budget no longer fits is skipped and counted (`LoadReport`). The
   whole file is refused, with nothing added and the start going on, if it
   is larger than the budget allows (not even read), not a mempool file of
-  this version, saved for another chain, truncated or damaged.
+  this version, saved for another chain, truncated or damaged. It is read
+  through one handle and a limit (the size checked is the size read), its
+  framing checked before anything is allocated per entry, and every
+  transaction decoded before any is added.
 * **Relay:** when a full-relay peer's handshake completes, the node
   announces its pool (`InvTx`, in batches of `MAX_INV`), and the peer
   fetches what it lacks. A restarted node's reloaded transactions reach
-  the network that way; so does any pool to a newly connected peer.
-* **A clean stop** saves the pool and closes the chain database: Ctrl-C or
-  SIGTERM (on Linux; the handler only sets an atomic flag, the code base's
-  second `unsafe`), or the `stop` RPC. A node killed otherwise loses at
-  most the last ten minutes of its pool; the chain database is crash-safe
-  regardless.
-* **Output:** the node's status lines ignore a closed standard output or
-  error, so a node in the background, its output piped to something that
-  exits, keeps running (`println!` would panic on the broken pipe).
+  the network that way; so does any pool to a newly connected peer. A
+  peer still catching up gets the announcement before the blocks that
+  fund those transactions: what it rejects for a missing input it
+  remembers (at most 4,000 per peer) and asks for again once that peer has
+  no blocks left to send it (at most three times each).
+* **A clean stop** (Ctrl-C or SIGTERM on Linux, or the `stop` RPC) runs in
+  one order, owned by `Node::shutdown`: the RPC first (no new connections,
+  open ones closed and drained), then admission stops (checked under the
+  state lock, so nothing enters the pool after), peers are disconnected
+  and the node's threads joined, then **one** final mempool save, then
+  the chain database is closed. A failed final save is an error exit
+  (status 1). The signal handler only sets an atomic flag (the code
+  base's second `unsafe`), which the main loop checks every 200 ms; a
+  regtest `--mine-to` search in progress finishes first. A node killed
+  otherwise loses at most the last ten minutes of its pool; the chain
+  database is crash-safe regardless.
+* **Output:** the node's status lines and its `--verbose` log ignore a
+  closed standard output or error, so a node in the background, its
+  output piped to something that exits, keeps running (`println!` and
+  `eprintln!` would panic on the broken pipe).
 
 *Tests:* `tests/mempool.rs` (a round trip in arrival order, owner-only
 and atomic; transactions confirmed or double-spent meanwhile skipped and
 counted; another chain's, damaged, truncated, foreign, other-version and
 over-budget files refused whole; the budget evicting the lowest rates and
-refusing a lower one or one larger than the budget);
+refusing a lower one or one larger than the budget; eviction all or
+nothing; an evicted LMS transaction's one-time leaf freed and the
+transaction taken again later);
 `tests/node_mempool.rs` (a node restarted from its data directory reloads
 its pool and announces it to a reconnecting peer, which fetches the
-payment it missed; a damaged file ignored); `tests/node_lifecycle.rs`
+payment it missed; a damaged file ignored; a peer still behind the
+funding block getting the payment once caught up; shutdown saving
+everything accepted and accepting nothing after); `tests/node_lifecycle.rs`
 (the binary: `stop` and SIGTERM each save the pool for the next start,
-and a node started with its output closed keeps running). Each guarantee's
+`stop` closing an idle RPC connection rather than waiting it out, and a
+node started, or restarted verbose, with its output closed keeps
+running). Each guarantee's
 test fails without it (checked by mutation).
 
 ## 6. Migrating BTC value: claim proofs **[in progress]**

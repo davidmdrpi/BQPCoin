@@ -231,6 +231,10 @@ struct Ctx {
     connections: AtomicUsize,
     /// Set by the `stop` method: the node's owner should shut down.
     stop: AtomicBool,
+    /// Open connections, so shutdown can close them (ending reads that
+    /// would otherwise wait for their timeout).
+    streams: Mutex<std::collections::HashMap<u64, TcpStream>>,
+    next_stream: std::sync::atomic::AtomicU64,
 }
 
 /// A running JSON-RPC server; stops when shut down or dropped.
@@ -275,6 +279,8 @@ impl RpcServer {
             shutdown: AtomicBool::new(false),
             connections: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
+            streams: Mutex::new(std::collections::HashMap::new()),
+            next_stream: std::sync::atomic::AtomicU64::new(0),
         });
         let mut threads = vec![];
         let c = ctx.clone();
@@ -299,10 +305,26 @@ impl RpcServer {
         self.ctx.stop.load(Ordering::SeqCst)
     }
 
+    /// Stop serving: no new connections, open ones closed (a request being
+    /// handled finishes, but can't answer), and their threads waited for,
+    /// up to ten seconds. Then the wallet is locked and the cookie removed.
     pub fn shutdown(&mut self) {
         self.ctx.shutdown.store(true, Ordering::SeqCst);
         for t in self.threads.drain(..) {
             let _ = t.join();
+        }
+        for s in self
+            .ctx
+            .streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+        {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.ctx.connections.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
         }
         self.ctx
             .wallet
@@ -327,9 +349,20 @@ fn accept_loop(ctx: Arc<Ctx>, listener: TcpListener) {
                     ctx.connections.fetch_sub(1, Ordering::SeqCst);
                     continue;
                 }
+                let id = ctx.next_stream.fetch_add(1, Ordering::SeqCst);
+                if let Ok(clone) = stream.try_clone() {
+                    ctx.streams
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(id, clone);
+                }
                 let c = ctx.clone();
                 thread::spawn(move || {
                     let _ = serve(&c, stream);
+                    c.streams
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&id);
                     c.connections.fetch_sub(1, Ordering::SeqCst);
                 });
             }

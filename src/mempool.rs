@@ -36,6 +36,8 @@ pub enum MempoolError {
     ConflictingClaim,
     /// Another pooled transaction signs with the same one-time leaf.
     ConflictingLeaf,
+    /// The node is shutting down: nothing more is admitted.
+    ShuttingDown,
     /// The pool is at its byte budget and the transaction's fee rate
     /// doesn't beat those it would have to evict (or it alone is larger).
     Full,
@@ -93,6 +95,20 @@ pub struct Mempool {
     /// Serialized bytes of the pooled transactions, and the most allowed.
     bytes: usize,
     max_bytes: usize,
+}
+
+/// Write `txs` (in order) as a mempool file for the chain with ID
+/// `chain_id`: the format [`Mempool::save`] describes.
+pub fn write_file(path: &Path, chain_id: &Hash512, txs: &[Transaction]) -> io::Result<()> {
+    let mut w = Writer::new();
+    w.raw(FILE_MAGIC).u8(FILE_VERSION).raw(chain_id.as_bytes());
+    w.varint(txs.len() as u64);
+    for tx in txs {
+        w.bytes(&tx.to_bytes());
+    }
+    let body = w.finish();
+    let check = tagged_hash("BQPCOIN/mempool-file/v1", &[&body]);
+    crate::wallet_file::write_private(path, &[body, check.as_bytes().to_vec()].concat())
 }
 
 impl Default for Mempool {
@@ -293,16 +309,8 @@ impl Mempool {
     /// order, and a checksum; written atomically (a temporary file, flushed,
     /// renamed over), owner-only. Returns how many were saved.
     pub fn save(&self, path: &Path, chain_id: &Hash512) -> io::Result<usize> {
-        let txs = self.in_arrival_order();
-        let mut w = Writer::new();
-        w.raw(FILE_MAGIC).u8(FILE_VERSION).raw(chain_id.as_bytes());
-        w.varint(txs.len() as u64);
-        for tx in &txs {
-            w.bytes(&tx.to_bytes());
-        }
-        let body = w.finish();
-        let check = tagged_hash("BQPCOIN/mempool-file/v1", &[&body]);
-        crate::wallet_file::write_private(path, &[body, check.as_bytes().to_vec()].concat())?;
+        let txs: Vec<Transaction> = self.in_arrival_order().into_iter().cloned().collect();
+        write_file(path, chain_id, &txs)?;
         Ok(txs.len())
     }
 
@@ -313,13 +321,23 @@ impl Mempool {
     /// not a mempool file of this version, saved for another chain, or
     /// truncated or damaged.
     pub fn load(&mut self, path: &Path, chain: &mut Chain) -> Result<LoadReport, LoadError> {
-        // The transactions, their length prefixes, the header and checksum.
+        use std::io::Read;
+        // One handle, read through a limit: the size checked is the size
+        // read. The transactions, their length prefixes, the header and
+        // checksum fit in this.
         let limit = self.max_bytes as u64 + self.max_bytes as u64 / 8 + 1024;
-        let len = std::fs::metadata(path).map_err(LoadError::Io)?.len();
+        let file = std::fs::File::open(path).map_err(LoadError::Io)?;
+        let len = file.metadata().map_err(LoadError::Io)?.len();
         if len > limit {
             return Err(LoadError::TooLarge(len));
         }
-        let bytes = std::fs::read(path).map_err(LoadError::Io)?;
+        let mut bytes = Vec::new();
+        file.take(limit + 1)
+            .read_to_end(&mut bytes)
+            .map_err(LoadError::Io)?;
+        if bytes.len() as u64 > limit {
+            return Err(LoadError::TooLarge(bytes.len() as u64));
+        }
         if bytes.len() < FILE_MAGIC.len() + 1 + 64 + 64 {
             return Err(LoadError::Corrupt("truncated"));
         }
@@ -333,18 +351,31 @@ impl Mempool {
         if tagged_hash("BQPCOIN/mempool-file/v1", &[body]).as_bytes() != check {
             return Err(LoadError::Corrupt("checksum mismatch"));
         }
-        let mut r = Reader::new(&body[FILE_MAGIC.len() + 1..]);
         let bad = |_: DecodeError| LoadError::Corrupt("layout");
+        let entries = &body[FILE_MAGIC.len() + 1..];
+        // The framing first, allocating nothing: every length fits and
+        // nothing trails.
+        let mut r = Reader::new(entries);
         if Hash512(r.array().map_err(bad)?) != *chain.chain_id() {
             return Err(LoadError::WrongChain);
         }
         let n = r.count(1).map_err(bad)?;
-        let mut txs = Vec::with_capacity(n);
+        for _ in 0..n {
+            let l = r.varint().map_err(bad)?;
+            r.take(usize::try_from(l).map_err(|_| LoadError::Corrupt("layout"))?)
+                .map_err(bad)?;
+        }
+        r.finish().map_err(bad)?;
+        // Then every transaction, before any is added: a bad one refuses
+        // the whole file, the pool untouched.
+        let mut r = Reader::new(entries);
+        r.array::<64>().map_err(bad)?;
+        r.count(1).map_err(bad)?;
+        let mut txs = Vec::new();
         for _ in 0..n {
             let raw = r.bytes().map_err(bad)?;
             txs.push(Transaction::from_bytes(&raw).map_err(|_| LoadError::Corrupt("transaction"))?);
         }
-        r.finish().map_err(bad)?;
         let mut report = LoadReport::default();
         for tx in txs {
             match self.add(tx, chain) {

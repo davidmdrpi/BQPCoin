@@ -75,3 +75,71 @@ fn a_restarted_node_reloads_its_pool_and_announces_it() {
     drop(a);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A peer that connects while still behind the funding block asks for the
+/// announced payment before it can check it (a missing input), and asks
+/// again once it has caught up: it gets the payment on the same
+/// connection.
+#[test]
+fn a_peer_still_syncing_gets_the_announced_pool() {
+    let d = dir("behind");
+    let w = Wallet::from_seed([5; 64], SigScheme::SlhDsaShake128f);
+    let payee = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"payee").address();
+    let a = node("nb-a", Some(&d));
+    for _ in 0..6 {
+        a.mine_block(w.primary_address()).unwrap();
+    }
+    let tx = a
+        .with_state(|s| w.pay(&s.chain, payee, COIN, 1_000))
+        .unwrap();
+    let txid = a.submit_tx(tx).unwrap();
+    drop(a);
+    let a = node("nb-a", Some(&d));
+    assert!(a.with_state(|s| s.mempool.contains(&txid)));
+    // A fresh node, at height 0, connects: the announcement arrives before
+    // the funding block.
+    let b = node("nb-b", None);
+    b.connect(a.local_addr().unwrap(), Some(a.node_id()))
+        .unwrap();
+    let h = a.tip().0;
+    assert!(b.wait_until(Duration::from_secs(30), |s| s.chain.height() == h));
+    assert!(
+        b.wait_until(Duration::from_secs(30), |s| s.mempool.contains(&txid)),
+        "the payment, asked for again after catching up"
+    );
+    drop(a);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Shutdown stops admission before its one final save: everything
+/// accepted is saved, and nothing is accepted after.
+#[test]
+fn shutdown_saves_everything_it_accepted_and_accepts_nothing_after() {
+    let d = dir("shutdown");
+    let w = Wallet::from_seed([6; 64], SigScheme::SlhDsaShake128f);
+    let payee = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"payee").address();
+    let a = node("ns-a", Some(&d));
+    for _ in 0..5 {
+        a.mine_block(w.primary_address()).unwrap();
+    }
+    let coins = a.with_state(|s| w.spendable(&s.chain));
+    let pay = |i: usize| {
+        a.with_state(|s| w.pay_excluding(&s.chain, &|op| *op != coins[i].0, payee, COIN, 1_000))
+            .unwrap()
+    };
+    let (t1, t2) = (pay(0), pay(1));
+    let id1 = a.submit_tx(t1).unwrap();
+    a.shutdown().unwrap();
+    assert_eq!(
+        a.submit_tx(t2),
+        Err(bqpcoin::mempool::MempoolError::ShuttingDown)
+    );
+    assert!(a.shutdown().is_ok(), "a second call does nothing");
+    drop(a);
+    let a = node("ns-a", Some(&d));
+    let report = a.mempool_loaded().unwrap().unwrap();
+    assert_eq!((report.accepted, report.rejected), (1, 0));
+    assert!(a.with_state(|s| s.mempool.contains(&id1)));
+    drop(a);
+    let _ = std::fs::remove_dir_all(&d);
+}

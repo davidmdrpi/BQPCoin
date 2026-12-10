@@ -408,7 +408,7 @@ fn run_node(args: &[String]) {
     }
     let node = std::sync::Arc::new(Node::start(cfg).expect("failed to start node"));
     install_stop_signals();
-    let rpc = datadir.as_ref().map(|d| {
+    let mut rpc = datadir.as_ref().map(|d| {
         let listen = resolve(
             rpc_listen
                 .as_deref()
@@ -447,34 +447,27 @@ fn run_node(args: &[String]) {
     let mut last_mine = Instant::now();
     loop {
         std::thread::sleep(Duration::from_millis(200));
-        // A clean stop (Ctrl-C, SIGTERM, or the `stop` RPC) saves the
-        // mempool and closes the chain database before exiting.
+        // A clean stop (Ctrl-C, SIGTERM, or the `stop` RPC): the RPC stops
+        // first (its open connections closed and drained), then the node
+        // (admission stopped, peers and threads gone, one final mempool
+        // save, the database closed). A failed final save is an error exit.
         if STOP.load(std::sync::atomic::Ordering::SeqCst)
             || rpc.as_ref().is_some_and(|r| r.stop_requested())
         {
             say!("stopping");
-            drop(rpc);
-            match node.save_mempool() {
-                Ok(Some(n)) => say!("mempool: {n} transaction(s) saved"),
-                Ok(None) => {}
-                Err(e) => warn!("saving the mempool failed: {e}"),
+            if let Some(mut r) = rpc.take() {
+                r.shutdown();
             }
-            // Give the last RPC connection a moment to let go of the node,
-            // then shut it down (peers saved, database closed).
-            let mut node = node;
-            for _ in 0..50 {
-                match std::sync::Arc::try_unwrap(node) {
-                    Ok(n) => {
-                        drop(n);
-                        return;
-                    }
-                    Err(n) => {
-                        node = n;
-                        std::thread::sleep(Duration::from_millis(100));
-                    }
+            match node.shutdown() {
+                Ok(()) => {
+                    say!("stopped");
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    warn!("saving the mempool failed: {e}");
+                    std::process::exit(1);
                 }
             }
-            return;
         }
         if let Some(to) = mine_to
             && last_mine.elapsed() >= Duration::from_secs(mine_every)

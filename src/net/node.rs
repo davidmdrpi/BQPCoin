@@ -499,6 +499,9 @@ pub struct State {
 }
 
 struct Shared {
+    /// Held while a mempool snapshot is taken and written, so snapshots
+    /// reach the file in the order they were taken.
+    mempool_save: Mutex<()>,
     config: NodeConfig,
     node_id: Address,
     state: Mutex<State>,
@@ -533,7 +536,14 @@ struct Shared {
 macro_rules! log {
     ($sh:expr, $($arg:tt)*) => {
         if $sh.config.verbose {
-            eprintln!("[{}] {}", &$sh.node_id.encode()[4..12], format!($($arg)*));
+            // Ignore a closed stderr: logging must never stop the node.
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "[{}] {}",
+                &$sh.node_id.encode()[4..12],
+                format!($($arg)*)
+            );
         }
     };
 }
@@ -718,15 +728,23 @@ impl Shared {
     }
 
     /// Persist the address book and the current outbound peers.
-    /// Save the mempool to the data directory (if there is one).
+    /// Save the mempool to the data directory (if there is one): a copy
+    /// taken under the state lock, then encoded and written without it, so
+    /// block processing and admission never wait on the disk. Writers are
+    /// serialized, each snapshot written in the order it was taken.
     fn save_mempool(&self) -> io::Result<Option<usize>> {
         let Some(dir) = &self.config.data_dir else {
             return Ok(None);
         };
-        let st = self.lock();
-        st.mempool
-            .save(&dir.join(MEMPOOL_FILE), st.chain.chain_id())
-            .map(Some)
+        let _writer = self.mempool_save.lock().unwrap_or_else(|e| e.into_inner());
+        let (txs, chain_id) = {
+            let st = self.lock();
+            let txs: Vec<Transaction> =
+                st.mempool.in_arrival_order().into_iter().cloned().collect();
+            (txs, *st.chain.chain_id())
+        };
+        crate::mempool::write_file(&dir.join(MEMPOOL_FILE), &chain_id, &txs)?;
+        Ok(Some(txs.len()))
     }
 
     fn save_peers(&self) {
@@ -827,7 +845,15 @@ struct PeerCtx {
     got_version: bool,
     /// This peer's outbound queue.
     queue: Arc<SendQueue>,
+    /// Transactions the peer sent that spent outputs we lacked, and how
+    /// many times we asked again ([`PeerCtx::retry_missing_inputs`]).
+    retry_txs: HashMap<Hash512, u8>,
 }
+
+/// Missing-input transactions remembered per peer, at most.
+const MAX_RETRY_TXS: usize = 4 * MAX_INV;
+/// Times one is asked for again.
+const TX_RETRIES: u8 = 3;
 
 impl PeerCtx {
     /// Everything this (the peer's reader) thread sends answers the peer's
@@ -1008,7 +1034,11 @@ impl PeerCtx {
                     self.send(Message::NotFound(missing));
                 }
             }
-            Message::Block(b) => return self.on_block(b),
+            Message::Block(b) => {
+                let v = self.on_block(b);
+                self.retry_missing_inputs();
+                return v;
+            }
             Message::NotFound(hs) => {
                 for h in hs {
                     if self.sync.in_flight.remove(&h) {
@@ -1052,9 +1082,16 @@ impl PeerCtx {
                 }
             }
             Message::Tx(tx) => {
+                let txid = tx.txid();
                 let res = {
                     let mut guard = sh.lock();
                     let st = &mut *guard;
+                    // Admission stops when shutdown begins (checked under the
+                    // state lock), so the final save holds everything
+                    // accepted.
+                    if sh.shutdown.load(Ordering::SeqCst) {
+                        return Verdict::Ok;
+                    }
                     let r = st.mempool.add(tx, &mut st.chain);
                     if r.is_ok() {
                         sh.changed.notify_all();
@@ -1063,6 +1100,7 @@ impl PeerCtx {
                 };
                 match res {
                     Ok(txid) => {
+                        self.retry_txs.remove(&txid);
                         log!(
                             sh,
                             "accepted tx {}… from peer {}",
@@ -1087,11 +1125,50 @@ impl PeerCtx {
                     )) => {
                         return Verdict::Misbehaved("relayed an invalid claim".into());
                     }
+                    // Spending an output we don't have yet: we may still be
+                    // catching up (a restarted peer announces its pool as we
+                    // connect). Asked for again once this peer's blocks are
+                    // in, a few times at most.
+                    Err(MempoolError::Invalid(ChainError::MissingInput(_))) => {
+                        if self.retry_txs.len() < MAX_RETRY_TXS
+                            || self.retry_txs.contains_key(&txid)
+                        {
+                            self.retry_txs.entry(txid).or_insert(0);
+                        }
+                    }
                     Err(_) => {}
                 }
             }
         }
         Verdict::Ok
+    }
+
+    /// Once this peer has no blocks left to send us (caught up), ask again
+    /// for the transactions it offered that spent outputs we lacked.
+    fn retry_missing_inputs(&mut self) {
+        let s = &self.sync;
+        if self.retry_txs.is_empty()
+            || !s.in_flight.is_empty()
+            || !s.queue.is_empty()
+            || !s.backlog.is_empty()
+            || s.more_headers
+        {
+            return;
+        }
+        let st = self.shared.lock();
+        let want: Vec<Hash512> = self
+            .retry_txs
+            .iter()
+            .filter(|(id, n)| **n < TX_RETRIES && !st.mempool.contains(id))
+            .map(|(id, _)| *id)
+            .collect();
+        drop(st);
+        for id in &want {
+            *self.retry_txs.get_mut(id).expect("listed") += 1;
+        }
+        for chunk in want.chunks(MAX_INV) {
+            self.send(Message::GetTxs(chunk.to_vec()));
+        }
     }
 
     /// The peer told us where it listens. For an outbound peer we already
@@ -1552,6 +1629,7 @@ fn run_peer(
             getaddr_answered: false,
             got_version: false,
             queue: rqueue,
+            retry_txs: HashMap::new(),
         };
         let mut first = version;
         loop {
@@ -1966,7 +2044,7 @@ fn maintenance_loop(shared: Arc<Shared>) {
 pub struct Node {
     shared: Arc<Shared>,
     local_addr: Option<SocketAddr>,
-    threads: Vec<JoinHandle<()>>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
     mempool_loaded: Option<Result<crate::mempool::LoadReport, String>>,
 }
 
@@ -2059,6 +2137,7 @@ impl Node {
             admission: handshake::Admission::new(),
             local_addr,
             tx_encodings: Mutex::new(HashMap::new()),
+            mempool_save: Mutex::new(()),
         });
         // The saved mempool, each transaction checked again; a bad file is
         // reported and ignored, never fatal.
@@ -2093,7 +2172,7 @@ impl Node {
         Ok(Node {
             shared,
             local_addr,
-            threads,
+            threads: Mutex::new(threads),
             mempool_loaded,
         })
     }
@@ -2215,6 +2294,9 @@ impl Node {
         let txid = {
             let mut guard = self.shared.lock();
             let st = &mut *guard;
+            if self.shared.shutdown.load(Ordering::SeqCst) {
+                return Err(MempoolError::ShuttingDown);
+            }
             let id = st.mempool.add(tx, &mut st.chain)?;
             self.shared.changed.notify_all();
             id
@@ -2278,9 +2360,14 @@ impl Node {
         }
     }
 
-    pub fn shutdown(&mut self) {
-        if self.shared.shutdown.swap(true, Ordering::Relaxed) {
-            return;
+    /// Stop the node, in order: admission stops (from here no transaction
+    /// enters the pool), peers are disconnected and the node's threads
+    /// joined, then one final mempool save, then the chain database is
+    /// closed. The final save's error, if any, is returned (the database is
+    /// closed regardless). A second call does nothing.
+    pub fn shutdown(&self) -> io::Result<()> {
+        if self.shared.shutdown.swap(true, Ordering::SeqCst) {
+            return Ok(());
         }
         // Record the outbound peers as anchors before disconnecting.
         self.shared.save_peers();
@@ -2288,21 +2375,28 @@ impl Node {
         for id in ids {
             self.shared.disconnect(id);
         }
-        for t in self.threads.drain(..) {
+        let threads: Vec<JoinHandle<()>> = self
+            .threads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
+        for t in threads {
             let _ = t.join();
         }
-        if let Err(e) = self.shared.save_mempool() {
-            log!(self.shared, "saving the mempool failed: {e}");
-        }
+        let saved = self.shared.save_mempool();
         // Commit and release the database now, even if a peer thread still
         // holds a reference to the shared state for a moment longer.
         self.shared.lock().chain.close();
+        saved.map(|_| ())
     }
 }
 
 impl Drop for Node {
     fn drop(&mut self) {
-        self.shutdown();
+        if let Err(e) = self.shutdown() {
+            log!(self.shared, "saving the mempool failed: {e}");
+        }
     }
 }
 

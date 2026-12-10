@@ -249,3 +249,76 @@ fn the_budget_evicts_the_lowest_fee_rates() {
     pool.sync_with_chain(&chain);
     assert_eq!(pool.bytes(), size);
 }
+
+/// Eviction is all or nothing: a transaction that would have to evict a
+/// higher-rate entry (here, to clear room for its two inputs) is refused
+/// before anything is evicted, even the lower-rate entry it could beat.
+#[test]
+fn eviction_is_all_or_nothing() {
+    let (mut chain, txs) = setup(4, |i| [1_000, 50_000, 0, 0][i]);
+    let size = txs[0].serialized_size();
+    let mut pool = Mempool::with_max_bytes(2 * size + size / 2);
+    pool.add(txs[0].clone(), &mut chain).unwrap(); // low rate
+    pool.add(txs[1].clone(), &mut chain).unwrap(); // high rate
+    // Two inputs (coins 2 and 3), at a rate between the two.
+    let w = Wallet::from_seed([1; 64], FAST);
+    let (c0, c1) = (txs[0].inputs[0].prev, txs[1].inputs[0].prev);
+    let big = w
+        .pay_excluding(
+            &chain,
+            &|op| *op == c0 || *op == c1,
+            payee(),
+            60 * COIN,
+            30_000,
+        )
+        .unwrap();
+    assert_eq!(big.inputs.len(), 2);
+    let rate = |fee: u64, tx: &Transaction| fee as f64 / tx.serialized_size() as f64;
+    assert!(
+        rate(1_000, &txs[0]) < rate(30_000, &big) && rate(30_000, &big) < rate(50_000, &txs[1])
+    );
+    assert_eq!(pool.add(big, &mut chain), Err(MempoolError::Full));
+    assert!(pool.contains(&txs[0].txid()) && pool.contains(&txs[1].txid()));
+    assert_eq!(pool.bytes(), 2 * size);
+}
+
+/// An evicted transaction's one-time leaf (an LMS hybrid signature) is
+/// freed with it: the same transaction is taken again once there is room,
+/// not refused as a conflict with a phantom entry.
+#[test]
+fn an_evicted_transactions_leaf_is_freed() {
+    let mut rnd = [0u8; 8];
+    getrandom::fill(&mut rnd).unwrap();
+    let d = dir("leaf");
+    let w =
+        Wallet::generate_with_signing_state(SigScheme::LmsShake192Hybrid, &d.join("signing-state"))
+            .unwrap();
+    let mut chain = Chain::new(Params::regtest());
+    for _ in 0..2 {
+        extend(&mut chain, vec![], w.primary_address());
+    }
+    for _ in 0..2 {
+        extend(&mut chain, vec![], payee());
+    }
+    let coins = w.spendable(&chain);
+    let pay = |i: usize, fee| {
+        w.pay_excluding(&chain, &|op| *op != coins[i].0, payee(), COIN, fee)
+            .unwrap()
+    };
+    let (low, high) = (pay(0, 1_000), pay(1, 9_000));
+    let leaf = low.one_time_nullifiers();
+    assert_eq!(leaf.len(), 1, "a one-time signature");
+    let size = low.serialized_size();
+    let mut pool = Mempool::with_max_bytes(size + size / 2);
+    pool.add(low.clone(), &mut chain).unwrap();
+    assert!(pool.holds_nullifier(&leaf[0]));
+    pool.add(high.clone(), &mut chain).unwrap();
+    assert!(!pool.contains(&low.txid()));
+    assert!(!pool.holds_nullifier(&leaf[0]), "the evicted leaf is freed");
+    // Once the other confirms, the evicted one is taken again.
+    extend(&mut chain, vec![high], payee());
+    pool.sync_with_chain(&chain);
+    assert!(pool.is_empty());
+    pool.add(low, &mut chain).unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
