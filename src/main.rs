@@ -25,6 +25,36 @@ USAGE:
                    [--connect [NODEID@]HOST:PORT]... [--seed [NODEID@]HOST:PORT]...
                    [--max-outbound N] [--datadir DIR] [--identity-seed TEXT]
                    [--mine-to ADDRESS [--mine-every SECS]] [--verbose]
+                   [--rpc HOST:PORT] [--snapshot FILE]
+
+    Wallet and co-signing (talk to a running node over its RPC; give the
+    node's --datadir, which holds the cookie, and --network if not regtest):
+    bqpcoin wallet create [--scheme S] | restore [--seed-file F] [--keys N] [--scheme S]
+                   | unlock [SECONDS] | lock | rescan [--keys N] | info | address | balance
+                   | unspent | seed
+    bqpcoin send ADDRESS AMOUNT [--fee N]
+    bqpcoin descriptor newkey | import DESCRIPTOR | list | coins
+                   | preimage [--preimage-file F] | preimages | sweep OUTPOINT ADDRESS [--fee N]
+    bqpcoin partial create INPUTS OUTPUTS | sign P | release P INPUT
+                   | combine P P... | decode P | finalize P [--no-broadcast]
+    bqpcoin claim  --snapshot FILE [--key-file F] --to ADDRESS [--fee N]
+                   [--outpoint TXID:VOUT[,...]] [--dry-run]
+    bqpcoin rpc    METHOD [ARG...]          (any method; `rpc help` lists them;
+                                             `-` reads an argument from stdin)
+      common:      [--datadir DIR] [--rpc HOST:PORT] [--network regtest|main]
+
+    AMOUNT is in base units (1 coin = 100000000), or coins with a decimal
+    point (1.5). P is a partial transaction: hex, @FILE, or - for stdin.
+    INPUTS is JSON [[\"TXID:INDEX\", CLAUSE], ...]; OUTPUTS is JSON
+    [[\"ADDRESS\", AMOUNT], ...]. Secrets are never arguments: a restored
+    seed, a claim's Bitcoin key (WIF or hex) and a hashlock preimage come
+    from the file option or standard input, and passphrases from
+    BQPCOIN_PASSPHRASE or standard input (after the seed or key). With
+    `rpc`, secret parameters must be `-` and are read from standard input.
+    After restoring before the node has synced, `wallet rescan` finds
+    addresses funded in the blocks that arrived since.
+    With --datadir the node serves its RPC (default port: P2P port + 1) and
+    keeps its wallet there, encrypted under the passphrase.
 
     NODEID is a peer's bqp1… identity address. When given, the peer must
     prove it holds that identity (defeats man-in-the-middle); without it
@@ -44,8 +74,12 @@ USAGE:
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(String::as_str) == Some("node") {
-        return run_node(&args[1..]);
+    match args.first().map(String::as_str) {
+        Some("node") => return run_node(&args[1..]),
+        Some(c @ ("rpc" | "wallet" | "send" | "descriptor" | "partial" | "claim")) => {
+            return client::run(c, &args[1..]);
+        }
+        _ => {}
     }
     let mut scheme = SigScheme::SlhDsaShake256s;
     let mut blocks = 5u32;
@@ -252,6 +286,8 @@ fn run_node(args: &[String]) {
     let mut mine_to: Option<Address> = None;
     let mut mine_every = 10u64;
     let mut verbose = false;
+    let mut rpc_listen: Option<String> = None;
+    let mut snapshot: Option<std::path::PathBuf> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = || it.next().cloned().unwrap_or_else(|| usage());
@@ -272,6 +308,8 @@ fn run_node(args: &[String]) {
             "--mine-to" => mine_to = Some(Address::decode(&val()).unwrap_or_else(|| usage())),
             "--mine-every" => mine_every = val().parse().unwrap_or_else(|_| usage()),
             "--verbose" => verbose = true,
+            "--rpc" => rpc_listen = Some(val()),
+            "--snapshot" => snapshot = Some(val().into()),
             _ => usage(),
         }
     }
@@ -282,6 +320,18 @@ fn run_node(args: &[String]) {
             .unwrap_or_else(|| panic!("cannot resolve {s}"))
     };
 
+    if let Some(f) = &snapshot {
+        if !params.network.ends_with("regtest") {
+            eprintln!(
+                "--snapshot is for regtest only: a network's snapshot root is a consensus parameter"
+            );
+            std::process::exit(2);
+        }
+        let bytes = std::fs::read(f).unwrap_or_else(|e| panic!("cannot read {}: {e}", f.display()));
+        let entries = bqpcoin::claim_tool::decode_snapshot(&bytes)
+            .unwrap_or_else(|e| panic!("bad snapshot file: {e:?}"));
+        params.snapshot_root = Some(bqpcoin::snapshot::snapshot_root(&entries));
+    }
     let scheme = params.p2p_identity_scheme;
     let identity = match (&seed, &datadir) {
         (Some(s), _) => KeyPair::from_seed(scheme, s.as_bytes()),
@@ -316,7 +366,23 @@ fn run_node(args: &[String]) {
     if let Some(n) = max_outbound {
         cfg.set_max_outbound(n);
     }
-    let node = Node::start(cfg).expect("failed to start node");
+    let node = std::sync::Arc::new(Node::start(cfg).expect("failed to start node"));
+    let _rpc = datadir.as_ref().map(|d| {
+        let listen = resolve(
+            rpc_listen
+                .as_deref()
+                .unwrap_or(&format!("127.0.0.1:{}", params.default_port + 1)),
+        );
+        let server = bqpcoin::rpc::RpcServer::start(
+            node.clone(),
+            d,
+            listen,
+            bqpcoin::wallet_file::KdfParams::DEFAULT,
+        )
+        .unwrap_or_else(|e| panic!("cannot start the RPC on {listen}: {e}"));
+        println!("rpc       {}", server.local_addr());
+        server
+    });
     println!("network   {}", params.network);
     println!("node id   {}", node.node_id());
     println!("listening {}", node.local_addr().unwrap());
@@ -361,6 +427,477 @@ fn run_node(args: &[String]) {
                 peers.len() - outbound,
                 node.known_addresses()
             );
+        }
+    }
+}
+
+/// The wallet, co-signing and claim commands: clients of a running node's
+/// RPC.
+mod client {
+    use bqpcoin::rpc::{self, RpcError};
+    use bqpcoin::*;
+    use serde_json::{Value, json};
+    use std::io::Read;
+    use std::net::{SocketAddr, ToSocketAddrs};
+    use std::path::PathBuf;
+
+    fn die(msg: impl std::fmt::Display) -> ! {
+        eprintln!("error: {msg}");
+        std::process::exit(1)
+    }
+
+    struct Conn {
+        addr: SocketAddr,
+        cookie: String,
+    }
+
+    impl Conn {
+        fn call(&self, method: &str, params: Value) -> Value {
+            rpc::call(self.addr, &self.cookie, method, params)
+                .unwrap_or_else(|e: RpcError| die(format!("{} (code {})", e.message, e.code)))
+        }
+    }
+
+    /// Take the common options (--datadir, --rpc, --network) and the
+    /// command's own flags with values; the rest are positional.
+    struct Args {
+        positional: Vec<String>,
+        flags: std::collections::HashMap<String, String>,
+        switches: std::collections::HashSet<String>,
+    }
+
+    fn parse(args: &[String], with_value: &[&str], switches: &[&str]) -> Args {
+        let mut a = Args {
+            positional: vec![],
+            flags: Default::default(),
+            switches: Default::default(),
+        };
+        let mut it = args.iter();
+        while let Some(x) = it.next() {
+            let name = x.as_str();
+            if ["--datadir", "--rpc", "--network"].contains(&name) || with_value.contains(&name) {
+                let v = it
+                    .next()
+                    .unwrap_or_else(|| die(format!("{name} needs a value")));
+                a.flags.insert(name.to_string(), v.clone());
+            } else if switches.contains(&name) {
+                a.switches.insert(name.to_string());
+            } else if name.starts_with("--") {
+                die(format!("unknown option {name}"))
+            } else {
+                a.positional.push(x.clone());
+            }
+        }
+        a
+    }
+
+    fn connect(a: &Args) -> Conn {
+        let params = match a.flags.get("--network").map(String::as_str) {
+            None | Some("regtest") => Params::regtest(),
+            Some("main") => Params::mainnet(),
+            Some(n) => die(format!("unknown network {n}")),
+        };
+        let datadir: PathBuf = a
+            .flags
+            .get("--datadir")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| die("--datadir is needed to find the node's RPC cookie"));
+        let cookie = rpc::read_cookie(&datadir).unwrap_or_else(|e| {
+            die(format!(
+                "no RPC cookie in {} (is the node running with this --datadir?): {e}",
+                datadir.display()
+            ))
+        });
+        let spec = a
+            .flags
+            .get("--rpc")
+            .cloned()
+            .unwrap_or_else(|| format!("127.0.0.1:{}", params.default_port + 1));
+        let addr = spec
+            .to_socket_addrs()
+            .ok()
+            .and_then(|mut x| x.next())
+            .unwrap_or_else(|| die(format!("cannot resolve {spec}")));
+        Conn { addr, cookie }
+    }
+
+    fn pos(a: &Args, i: usize, what: &str) -> String {
+        a.positional
+            .get(i)
+            .cloned()
+            .unwrap_or_else(|| die(format!("missing {what}")))
+    }
+
+    fn amount(s: &str) -> u64 {
+        let bad = || die(format!("bad amount {s}"));
+        match s.split_once('.') {
+            None => s.parse().unwrap_or_else(|_| bad()),
+            Some((whole, frac)) => {
+                if frac.is_empty() || frac.len() > 8 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                    bad();
+                }
+                let w: u64 = if whole.is_empty() {
+                    0
+                } else {
+                    whole.parse().unwrap_or_else(|_| bad())
+                };
+                let f: u64 = format!("{frac:0<8}").parse().unwrap_or_else(|_| bad());
+                w.checked_mul(COIN)
+                    .and_then(|x| x.checked_add(f))
+                    .unwrap_or_else(bad)
+            }
+        }
+    }
+
+    /// A partial transaction argument: hex, @FILE, or - for stdin.
+    fn partial_arg(s: &str) -> String {
+        let text = if s == "-" {
+            let mut t = String::new();
+            std::io::stdin()
+                .read_to_string(&mut t)
+                .unwrap_or_else(|e| die(e));
+            t
+        } else if let Some(f) = s.strip_prefix('@') {
+            std::fs::read_to_string(f).unwrap_or_else(|e| die(format!("{f}: {e}")))
+        } else {
+            s.to_string()
+        };
+        text.trim().to_string()
+    }
+
+    /// The next line of standard input, for a secret: never an argument,
+    /// which shell history and the process list would keep. (Typed at a
+    /// terminal it is echoed; pipe it in, or use the file options.)
+    fn secret_line(prompt: &str) -> String {
+        eprint!("{prompt}: ");
+        let mut line = String::new();
+        std::io::stdin()
+            .read_line(&mut line)
+            .unwrap_or_else(|e| die(e));
+        eprintln!();
+        line.trim_end_matches(['\r', '\n']).to_string()
+    }
+
+    /// A secret from `--<name>-file FILE` if given, else standard input.
+    fn secret(a: &Args, file_flag: &str, prompt: &str) -> String {
+        match a.flags.get(file_flag) {
+            Some(f) => std::fs::read_to_string(f)
+                .unwrap_or_else(|e| die(format!("{f}: {e}")))
+                .trim()
+                .to_string(),
+            None => secret_line(prompt),
+        }
+    }
+
+    fn passphrase() -> String {
+        if let Ok(p) = std::env::var("BQPCOIN_PASSPHRASE") {
+            return p;
+        }
+        secret_line("passphrase")
+    }
+
+    fn json_arg(s: &str, what: &str) -> Value {
+        serde_json::from_str(s).unwrap_or_else(|e| die(format!("{what}: bad JSON: {e}")))
+    }
+
+    fn print(v: &Value) {
+        match v {
+            Value::String(s) => println!("{s}"),
+            Value::Null => {}
+            v => println!("{}", serde_json::to_string_pretty(v).unwrap()),
+        }
+    }
+
+    pub fn run(command: &str, args: &[String]) {
+        match command {
+            "rpc" => {
+                let a = parse(args, &[], &[]);
+                let method = pos(&a, 0, "METHOD");
+                // Secret parameters never as arguments: these must be `-`,
+                // read (one per line, in order) from standard input.
+                let secret_at: &[usize] = match method.as_str() {
+                    "createwallet" | "walletpassphrase" | "addpreimage" => &[0],
+                    "restorewallet" => &[0, 1],
+                    _ => &[],
+                };
+                for &i in secret_at {
+                    if a.positional.get(i + 1).is_some_and(|x| x != "-") {
+                        die(format!(
+                            "{method}: give parameter {} as - and its value on standard input",
+                            i + 1
+                        ));
+                    }
+                }
+                // Each argument as JSON if it parses, else as a string; `-`
+                // reads a string from standard input.
+                let params: Vec<Value> = a.positional[1..]
+                    .iter()
+                    .map(|x| {
+                        if x == "-" {
+                            json!(secret_line("value"))
+                        } else {
+                            serde_json::from_str(x).unwrap_or_else(|_| json!(x))
+                        }
+                    })
+                    .collect();
+                print(&connect(&a).call(&method, json!(params)));
+            }
+            "wallet" => {
+                let a = parse(args, &["--scheme", "--seed-file", "--keys"], &[]);
+                let c = connect(&a);
+                let scheme = a.flags.get("--scheme").cloned();
+                let v = match pos(&a, 0, "a wallet command").as_str() {
+                    "create" => {
+                        let v = c.call("createwallet", json!([passphrase(), scheme]));
+                        eprintln!(
+                            "Back up the seed now: with the passphrase-protected wallet file lost, \
+                             it is the only way to restore the wallet."
+                        );
+                        v
+                    }
+                    "restore" => {
+                        if a.positional.len() > 1 {
+                            die(
+                                "give the seed on standard input or with --seed-file, never as an argument",
+                            );
+                        }
+                        let seed = secret(&a, "--seed-file", "seed (hex)");
+                        let keys: Option<u64> = a
+                            .flags
+                            .get("--keys")
+                            .map(|k| k.parse().unwrap_or_else(|_| die("bad --keys")));
+                        c.call("restorewallet", json!([seed, passphrase(), scheme, keys]))
+                    }
+                    "unlock" => {
+                        let secs: u64 = a
+                            .positional
+                            .get(1)
+                            .map(|s| s.parse().unwrap_or_else(|_| die("bad SECONDS")))
+                            .unwrap_or(300);
+                        c.call("walletpassphrase", json!([passphrase(), secs]))
+                    }
+                    "lock" => c.call("walletlock", json!([])),
+                    "rescan" => {
+                        let keys: Option<u64> = a
+                            .flags
+                            .get("--keys")
+                            .map(|k| k.parse().unwrap_or_else(|_| die("bad --keys")));
+                        c.call("rescanwallet", json!([keys]))
+                    }
+                    "info" => c.call("getwalletinfo", json!([])),
+                    "address" => c.call("getnewaddress", json!([])),
+                    "balance" => c.call("getbalance", json!([])),
+                    "unspent" => c.call("listunspent", json!([])),
+                    "seed" => c.call("dumpseed", json!([])),
+                    x => die(format!("unknown wallet command {x}")),
+                };
+                print(&v);
+            }
+            "send" => {
+                let a = parse(args, &["--fee"], &[]);
+                let fee = a.flags.get("--fee").map(|f| amount(f));
+                print(&connect(&a).call(
+                    "send",
+                    json!([pos(&a, 0, "ADDRESS"), amount(&pos(&a, 1, "AMOUNT")), fee]),
+                ));
+            }
+            "descriptor" => {
+                let a = parse(args, &["--fee", "--preimage-file"], &[]);
+                let c = connect(&a);
+                let fee = a.flags.get("--fee").map(|f| amount(f));
+                let v = match pos(&a, 0, "a descriptor command").as_str() {
+                    "newkey" => c.call("newpolicykey", json!([])),
+                    "import" => c.call("importdescriptor", json!([pos(&a, 1, "DESCRIPTOR")])),
+                    "list" => c.call("listdescriptors", json!([])),
+                    "coins" => c.call("listpolicycoins", json!([])),
+                    "preimage" => {
+                        if a.positional.len() > 1 {
+                            die(
+                                "give the preimage on standard input or with --preimage-file, never as an argument",
+                            );
+                        }
+                        c.call(
+                            "addpreimage",
+                            json!([secret(&a, "--preimage-file", "preimage (hex)")]),
+                        )
+                    }
+                    "preimages" => c.call("dumppreimages", json!([])),
+                    "sweep" => c.call(
+                        "sweeppolicy",
+                        json!([pos(&a, 1, "OUTPOINT"), pos(&a, 2, "ADDRESS"), fee]),
+                    ),
+                    x => die(format!("unknown descriptor command {x}")),
+                };
+                print(&v);
+            }
+            "partial" => {
+                let a = parse(args, &[], &["--no-broadcast"]);
+                let c = connect(&a);
+                let p = |i| partial_arg(&pos(&a, i, "P"));
+                let v = match pos(&a, 0, "a partial command").as_str() {
+                    "create" => c.call(
+                        "partialcreate",
+                        json!([
+                            json_arg(&pos(&a, 1, "INPUTS"), "INPUTS"),
+                            json_arg(&pos(&a, 2, "OUTPUTS"), "OUTPUTS")
+                        ]),
+                    ),
+                    "sign" => c.call("partialsign", json!([p(1)]))["hex"].clone(),
+                    "release" => {
+                        let input: u64 = pos(&a, 2, "INPUT")
+                            .parse()
+                            .unwrap_or_else(|_| die("bad INPUT"));
+                        c.call("partialrelease", json!([p(1), input]))["hex"].clone()
+                    }
+                    "combine" => {
+                        let all: Vec<String> =
+                            a.positional[1..].iter().map(|x| partial_arg(x)).collect();
+                        c.call("partialcombine", json!([all]))
+                    }
+                    "decode" => c.call("partialdecode", json!([p(1)])),
+                    "finalize" => c.call(
+                        "partialfinalize",
+                        json!([p(1), !a.switches.contains("--no-broadcast")]),
+                    ),
+                    x => die(format!("unknown partial command {x}")),
+                };
+                print(&v);
+            }
+            "claim" => claim(args),
+            _ => unreachable!(),
+        }
+    }
+
+    /// Find the key's snapshot entries, prove a claim for each, and submit
+    /// them (or print them with --dry-run).
+    fn claim(args: &[String]) {
+        use bqpcoin::claim_tool::*;
+        let a = parse(
+            args,
+            &[
+                "--snapshot",
+                "--key-file",
+                "--to",
+                "--fee",
+                "--key",
+                "--outpoint",
+            ],
+            &["--dry-run"],
+        );
+        let need = |f: &str| {
+            a.flags
+                .get(f)
+                .cloned()
+                .unwrap_or_else(|| die(format!("{f} is required")))
+        };
+        let c = connect(&a);
+        let info = c.call("getinfo", json!([]));
+        let root = info["snapshot_root"]
+            .as_str()
+            .and_then(Hash512::from_hex)
+            .unwrap_or_else(|| die("claims are disabled on this node's network"));
+        let chain_id = info["chain_id"]
+            .as_str()
+            .and_then(Hash512::from_hex)
+            .unwrap_or_else(|| die("bad getinfo reply"));
+        let file = need("--snapshot");
+        let entries =
+            decode_snapshot(&std::fs::read(&file).unwrap_or_else(|e| die(format!("{file}: {e}"))))
+                .unwrap_or_else(|e| die(format!("{file}: {e:?}")));
+        if a.flags.contains_key("--key") {
+            die("give the key on standard input or with --key-file, never as an argument");
+        }
+        let k = parse_secret_key(&secret(
+            &a,
+            "--key-file",
+            "Bitcoin private key (WIF or hex)",
+        ))
+        .unwrap_or_else(|| die("not a WIF or hex secp256k1 private key"));
+        let to = Address::decode(&need("--to")).unwrap_or_else(|| die("--to: not an address"));
+        let fee = a
+            .flags
+            .get("--fee")
+            .map(|f| amount(f))
+            .unwrap_or(rpc::DEFAULT_FEE);
+        // The file must be the node's snapshot before anything is
+        // interpreted: skipping an entry as claimed or below the fee means
+        // nothing for a different snapshot.
+        if bqpcoin::snapshot::snapshot_root(&entries) != root {
+            die(format!(
+                "{file} is not this network's snapshot (its root differs from the node's snapshot root)"
+            ));
+        }
+        let mut claims = claimable(&entries, &k).unwrap_or_else(|| die("bad key"));
+        // Outpoints as Bitcoin shows them: the txid in the conventional
+        // (reversed) byte order, as block explorers and wallets print it,
+        // while the snapshot stores the internal order.
+        let label = |e: &bqpcoin::snapshot::SnapshotEntry| {
+            let mut txid = e.outpoint.txid;
+            txid.reverse();
+            format!("{}:{}", bqpcoin::hash::to_hex(&txid), e.outpoint.vout)
+        };
+        // --outpoint TXID:VOUT[,TXID:VOUT...]: only these entries (the
+        // txid as Bitcoin prints it).
+        if let Some(sel) = a.flags.get("--outpoint") {
+            let wanted: Vec<String> = sel
+                .split(',')
+                .map(|x| x.trim().to_ascii_lowercase())
+                .collect();
+            claims.retain(|c| wanted.contains(&label(&c.entry)));
+        }
+        if claims.is_empty() {
+            die("the snapshot holds no (selected) output of this key");
+        }
+        // Each entry on its own: one already claimed (an interrupted earlier
+        // run), pending, or worth no more than the fee is reported and
+        // skipped, and the rest are still claimed.
+        let nullifiers: Vec<String> = claims
+            .iter()
+            .map(|c| c.entry.nullifier().to_hex())
+            .collect();
+        let status = c.call("claimstatus", json!([nullifiers]));
+        let mut failed = 0;
+        for (i, cl) in claims.iter().enumerate() {
+            let name = label(&cl.entry);
+            if status[i]["claimed"] == true {
+                eprintln!("{name}: already claimed, skipped");
+                continue;
+            }
+            if status[i]["pending"] == true {
+                eprintln!("{name}: a pending transaction claims it, skipped");
+                continue;
+            }
+            if cl.entry.value <= fee {
+                eprintln!(
+                    "{name}: worth {} base units, no more than the fee: skipped",
+                    cl.entry.value
+                );
+                continue;
+            }
+            eprintln!("{name}: proving ({} base units)...", cl.entry.value);
+            let tx = match build_claim(&chain_id, &root, &entries, cl, &k, to, fee) {
+                Ok(tx) => tx,
+                Err(e) => {
+                    eprintln!("{name}: {e:?}");
+                    failed += 1;
+                    continue;
+                }
+            };
+            let hex = bqpcoin::hash::to_hex(&tx.to_bytes());
+            if a.switches.contains("--dry-run") {
+                println!("{hex}");
+                continue;
+            }
+            match rpc::call(c.addr, &c.cookie, "sendrawtransaction", json!([hex])) {
+                Ok(v) => print(&v),
+                Err(e) => {
+                    eprintln!("{name}: {} (code {})", e.message, e.code);
+                    failed += 1;
+                }
+            }
+        }
+        if failed > 0 {
+            die(format!("{failed} claim(s) failed"));
         }
     }
 }

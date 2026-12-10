@@ -578,6 +578,12 @@ impl Chain {
         }
         tagged_hash("BQPCOIN/utxo-digest/v1", &[&w.buf])
     }
+    /// Every address holding an unspent output: one pass over the UTXO
+    /// set, for checks of many addresses (a wallet's discovery).
+    pub fn funded_addresses(&self) -> HashSet<Address> {
+        self.utxos.values().map(|u| u.output.address).collect()
+    }
+
     pub fn utxos_for<'a>(
         &'a self,
         addrs: &'a HashSet<Address>,

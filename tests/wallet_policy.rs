@@ -108,8 +108,8 @@ fn described(policy: Policy, origins: &[(PublicKey, KeyOrigin)]) -> Descriptor {
 #[test]
 fn descriptors_round_trip_exactly() {
     let (mut a, mut b) = (wallet(1), wallet(2));
-    let (ka, oa) = a.new_policy_key();
-    let (kb, ob) = b.new_policy_key();
+    let (ka, oa) = a.new_policy_key().unwrap();
+    let (kb, ob) = b.new_policy_key().unwrap();
     let other = KeyPair::from_seed(SigScheme::SlhDsaShake192s, b"x");
     let policy = Policy::new(vec![
         Clause(vec![keys(2, &[&ka, &kb, other.public_key()])]),
@@ -138,7 +138,7 @@ fn descriptors_round_trip_exactly() {
 #[test]
 fn malformed_descriptors_are_refused() {
     let mut a = wallet(1);
-    let (ka, oa) = a.new_policy_key();
+    let (ka, oa) = a.new_policy_key().unwrap();
     let d = described(
         Policy::new(vec![Clause(vec![
             keys(1, &[&ka]),
@@ -222,9 +222,9 @@ fn malformed_descriptors_are_refused() {
 fn a_restored_wallet_recognises_its_policy_keys() {
     let mut alice = wallet(1);
     let mut bob = wallet(2);
-    alice.new_policy_key(); // index 1, unused
-    let (ka, oa) = alice.new_policy_key(); // index 2
-    let (kb, ob) = bob.new_policy_key();
+    alice.new_policy_key().unwrap(); // index 1, unused
+    let (ka, oa) = alice.new_policy_key().unwrap(); // index 2
+    let (kb, ob) = bob.new_policy_key().unwrap();
     assert_eq!(oa.index, 2);
     let policy = Policy::new(vec![Clause(vec![keys(2, &[&ka, &kb])])]).unwrap();
     let d = described(policy.clone(), &[(ka.clone(), oa), (kb.clone(), ob)]);
@@ -237,26 +237,26 @@ fn a_restored_wallet_recognises_its_policy_keys() {
     assert_eq!(missing(&alice, &chain), 1);
 
     // From the seed and the descriptor alone, the same view.
-    let mut restored = Wallet::from_seed(alice.seed(), FAST);
+    let mut restored = Wallet::from_seed(alice.seed().unwrap(), FAST);
     restored
         .import_descriptor(&Descriptor::parse(&d.to_string()).unwrap())
         .unwrap();
     assert_eq!(missing(&restored, &chain), 1);
     // Without origins it can't tell key 2 is its own.
-    let mut blind = Wallet::from_seed(alice.seed(), FAST);
+    let mut blind = Wallet::from_seed(alice.seed().unwrap(), FAST);
     blind
         .import_descriptor(&Descriptor::new(policy.clone()))
         .unwrap();
     assert_eq!(missing(&blind, &chain), 2);
     // New keys come after the imported index, never at it.
-    assert_eq!(restored.new_policy_key().1.index, 3);
+    assert_eq!(restored.new_policy_key().unwrap().1.index, 3);
 
     // An origin claiming this wallet for a key it doesn't derive there.
     let mut lying = d.clone();
     lying
         .origins
         .insert(ka.clone(), KeyOrigin { index: 5, ..oa });
-    let mut fresh = Wallet::from_seed(alice.seed(), FAST);
+    let mut fresh = Wallet::from_seed(alice.seed().unwrap(), FAST);
     assert_eq!(
         fresh.import_descriptor(&lying),
         Err(WalletError::KeyMismatch { index: 5 })
@@ -269,7 +269,7 @@ fn a_restored_wallet_recognises_its_policy_keys() {
 #[test]
 fn policy_coins_report_what_each_clause_needs() {
     let mut w = wallet(1);
-    let (hot, _) = w.new_policy_key();
+    let (hot, _) = w.new_policy_key().unwrap();
     let cold = KeyPair::from_seed(FAST, b"cold");
     let secret = [5u8; 32];
     let policy = Policy::new(vec![
@@ -303,12 +303,12 @@ fn policy_coins_report_what_each_clause_needs() {
         Err(WalletError::NotSpendableAlone(out))
     );
     // The preimage makes clause 2 ready at once.
-    w.add_preimage(secret);
+    w.add_preimage(secret).unwrap();
     assert_eq!(w.policy_balance(&chain).spendable, 10 * COIN);
     let tx = w.sweep_policy(&chain, out, payee(), 1_000).unwrap();
     assert_eq!(chain.check_transaction(&tx), Ok(1_000));
     // Without it, the timelock: ready once the next block is created + 3.
-    let mut w2 = Wallet::from_seed(w.seed(), FAST);
+    let mut w2 = Wallet::from_seed(w.seed().unwrap(), FAST);
     w2.import_descriptor(&described(
         w.policy(&addr).unwrap().clone(),
         &[(
@@ -333,7 +333,7 @@ fn policy_coins_report_what_each_clause_needs() {
 #[test]
 fn coinbase_policy_outputs_wait_for_maturity() {
     let mut w = wallet(1);
-    let (k, _) = w.new_policy_key();
+    let (k, _) = w.new_policy_key().unwrap();
     let policy = Policy::new(vec![Clause(vec![keys(1, &[&k])])]).unwrap();
     let addr = policy.address();
     w.import_descriptor(&Descriptor::new(policy)).unwrap();
@@ -367,7 +367,10 @@ struct Escrow {
 /// A 2-of-3 between three wallets, each tracking it, funded with 10 coins.
 fn escrow() -> Escrow {
     let mut wallets: Vec<Wallet> = (1..=3).map(wallet).collect();
-    let (pks, origins): (Vec<_>, Vec<_>) = wallets.iter_mut().map(|w| w.new_policy_key()).unzip();
+    let (pks, origins): (Vec<_>, Vec<_>) = wallets
+        .iter_mut()
+        .map(|w| w.new_policy_key().unwrap())
+        .unzip();
     let policy = Policy::new(vec![Clause(vec![Condition::Keys {
         k: 2,
         keys: pks.clone(),
@@ -607,7 +610,7 @@ fn partial_transactions_check_what_they_carry() {
 #[test]
 fn hashlocks_take_preimages_from_the_wallet() {
     let mut w = wallet(1);
-    let (k, _) = w.new_policy_key();
+    let (k, _) = w.new_policy_key().unwrap();
     let secret = [9u8; 32];
     let policy = Policy::new(vec![Clause(vec![
         keys(1, &[&k]),
@@ -635,7 +638,7 @@ fn hashlocks_take_preimages_from_the_wallet() {
     assert_eq!(ptx.finalize(), Err(PartialError::Incomplete(0)));
     // Knowing the secret, signing still doesn't reveal it: only an explicit
     // release for this input does.
-    w.add_preimage(secret);
+    w.add_preimage(secret).unwrap();
     assert_eq!(w.sign_partial(&chain, &mut ptx), Ok(0));
     assert_eq!(ptx.preimages_missing(0), 1);
     assert_eq!(
@@ -652,9 +655,9 @@ fn hashlocks_take_preimages_from_the_wallet() {
 #[test]
 fn signing_an_unrelated_partial_keeps_preimages_private() {
     let mut w = wallet(1);
-    let (k, _) = w.new_policy_key();
+    let (k, _) = w.new_policy_key().unwrap();
     let secret = [4u8; 32];
-    w.add_preimage(secret);
+    w.add_preimage(secret).unwrap();
     // A policy using w's key and w's secret, which w never imported.
     let policy = Policy::new(vec![Clause(vec![
         keys(1, &[&k]),
@@ -692,9 +695,9 @@ fn signing_an_unrelated_partial_keeps_preimages_private() {
 #[test]
 fn preimages_are_restored_from_their_own_backup() {
     let mut w = wallet(1);
-    let (k, o) = w.new_policy_key();
+    let (k, o) = w.new_policy_key().unwrap();
     let secret = [6u8; 32];
-    w.add_preimage(secret);
+    w.add_preimage(secret).unwrap();
     let d = described(
         Policy::new(vec![Clause(vec![
             keys(1, &[&k]),
@@ -706,10 +709,10 @@ fn preimages_are_restored_from_their_own_backup() {
     let addr = w.import_descriptor(&d).unwrap();
     let mut chain = paying(w.primary_address(), 2);
     let out = fund(&mut chain, &w, addr, COIN);
-    let backup = w.preimages();
+    let backup = w.preimages().unwrap();
     assert_eq!(backup, vec![secret]);
 
-    let mut restored = Wallet::from_seed(w.seed(), FAST);
+    let mut restored = Wallet::from_seed(w.seed().unwrap(), FAST);
     restored
         .import_descriptor(&Descriptor::parse(&d.to_string()).unwrap())
         .unwrap();
@@ -719,7 +722,7 @@ fn preimages_are_restored_from_their_own_backup() {
         Err(WalletError::NotSpendableAlone(out))
     );
     for p in backup {
-        restored.add_preimage(p);
+        restored.add_preimage(p).unwrap();
     }
     assert_eq!(restored.policy_balance(&chain).spendable, COIN);
     let tx = restored.sweep_policy(&chain, out, payee(), 1_000).unwrap();

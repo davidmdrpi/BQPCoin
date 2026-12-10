@@ -4,7 +4,11 @@
 //! (docs/ARCHITECTURE.md §2b) imported as descriptors: it reports what each
 //! policy output still needs (signatures from others, preimages, timelocks),
 //! spends those it can satisfy alone, and co-signs [`PartialTx`]s for those
-//! it can't. Back up the seed and every descriptor: from those, a restored
+//! it can't. A wallet can be **locked**: it then keeps only public data
+//! (its public keys, descriptors and the hashes of its preimages), enough
+//! to track every output and report balances, and needs its seed again
+//! ([`Wallet::unlock`]) to derive keys or sign (`crate::wallet_file` keeps
+//! the seed encrypted at rest). Back up the seed and every descriptor: from those, a restored
 //! wallet re-derives its policy keys from their origins. Hashlock
 //! preimages need a backup of their own ([`Wallet::preimages`]); signing
 //! never reveals one ([`Wallet::release_preimages`] does, explicitly).
@@ -24,6 +28,10 @@ pub enum WalletError {
         available: Amount,
         needed: Amount,
     },
+    /// Locked: deriving keys, signing and preimages need the seed.
+    Locked,
+    /// A seed (or preimage) that isn't this wallet's.
+    WrongSeed,
     /// A descriptor gives this wallet's fingerprint and an index whose key
     /// isn't the one it lists.
     KeyMismatch {
@@ -109,46 +117,207 @@ pub struct PolicyBalance {
     pub needs_others: Amount,
 }
 
-pub struct Wallet {
+/// What only an unlocked wallet holds.
+struct Secrets {
     seed: [u8; 64],
-    scheme: SigScheme,
-    /// Derived keys by index (key `i` from the seed and `i` alone, so any
-    /// index derives on its own).
+    /// Key pairs by index, for every public key the wallet has.
     keys: BTreeMap<u32, KeyPair>,
-    /// The index `new_address` derives next: past every derived key.
+    /// Known hashlock preimages, by hash.
+    preimages: HashMap<[u8; 32], [u8; 32]>,
+}
+
+impl Drop for Secrets {
+    fn drop(&mut self) {
+        self.seed.iter_mut().for_each(|b| *b = 0);
+        for p in self.preimages.values_mut() {
+            p.iter_mut().for_each(|b| *b = 0);
+        }
+    }
+}
+
+/// A wallet's public data, all a locked wallet keeps (and what
+/// `crate::wallet_file` stores in the clear).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WalletPublic {
+    pub scheme: SigScheme,
+    pub id: crate::hash::Hash512,
+    pub fingerprint: [u8; 4],
+    /// The issuance cursor: the next index `new_address` hands out.
+    pub next_index: u32,
+    /// Public keys by derivation index (issued ones, and discovery's
+    /// lookahead past the cursor).
+    pub keys: Vec<(u32, PublicKey)>,
+    pub descriptors: Vec<Descriptor>,
+    pub preimage_hashes: Vec<[u8; 32]>,
+}
+
+pub struct Wallet {
+    scheme: SigScheme,
+    id: crate::hash::Hash512,
+    fingerprint: [u8; 4],
+    /// Public keys by index (key `i` derives from the seed and `i` alone,
+    /// so any index derives on its own).
+    pubs: BTreeMap<u32, PublicKey>,
+    /// The issuance cursor: the next index `new_address` (or
+    /// `new_policy_key`) hands out. Past every key handed out or seen
+    /// funded, but not past discovery's lookahead: those keys are derived to
+    /// look for funds, not issued, so a restored wallet's next address is
+    /// the first unused one, inside the gap the next restore scans.
     next_index: u32,
     by_address: HashMap<Address, u32>,
     by_key: HashMap<PublicKey, u32>,
     /// Tracked policies, by address.
-    policies: HashMap<Address, Policy>,
-    /// Known hashlock preimages, by hash.
-    preimages: HashMap<[u8; 32], [u8; 32]>,
+    descriptors: HashMap<Address, Descriptor>,
+    /// Hashes of the preimages the wallet knows (the preimages themselves
+    /// are secrets).
+    preimage_hashes: HashSet<[u8; 32]>,
+    /// `None` while locked.
+    secrets: Option<Secrets>,
     /// Durable one-time signing state for stateful keys. Without it, they
     /// sign with their stateless fallback.
     signing_state: Option<SigningState>,
 }
 
-impl Drop for Wallet {
-    fn drop(&mut self) {
-        self.seed.iter_mut().for_each(|b| *b = 0);
-    }
+fn wallet_id(seed: &[u8; 64]) -> crate::hash::Hash512 {
+    crate::hash::tagged_hash("BQPCOIN/wallet-id/v1", &[seed])
+}
+
+fn wallet_fingerprint(seed: &[u8; 64]) -> [u8; 4] {
+    let h = crate::hash::tagged_hash("BQPCOIN/wallet-fingerprint/v1", &[seed]);
+    h.as_bytes()[..4].try_into().unwrap()
+}
+
+/// Key `index` of `seed`.
+fn derive_key(seed: &[u8; 64], scheme: SigScheme, index: u32) -> KeyPair {
+    let mut s = seed.to_vec();
+    s.extend_from_slice(&(index as u64).to_le_bytes());
+    let kp = KeyPair::from_seed(scheme, &s);
+    s.iter_mut().for_each(|b| *b = 0);
+    kp
 }
 
 impl Wallet {
     pub fn from_seed(seed: [u8; 64], scheme: SigScheme) -> Self {
         let mut w = Wallet {
-            seed,
             scheme,
-            keys: BTreeMap::new(),
+            id: wallet_id(&seed),
+            fingerprint: wallet_fingerprint(&seed),
+            pubs: BTreeMap::new(),
             next_index: 0,
             by_address: HashMap::new(),
             by_key: HashMap::new(),
-            policies: HashMap::new(),
-            preimages: HashMap::new(),
+            descriptors: HashMap::new(),
+            preimage_hashes: HashSet::new(),
+            secrets: Some(Secrets {
+                seed,
+                keys: BTreeMap::new(),
+                preimages: HashMap::new(),
+            }),
             signing_state: None,
         };
-        w.new_address();
+        w.new_address().expect("unlocked");
         w
+    }
+
+    /// A locked wallet from its public data (as stored).
+    pub fn from_public(p: WalletPublic) -> Self {
+        let mut w = Wallet {
+            scheme: p.scheme,
+            id: p.id,
+            fingerprint: p.fingerprint,
+            pubs: BTreeMap::new(),
+            next_index: p.next_index,
+            by_address: HashMap::new(),
+            by_key: HashMap::new(),
+            descriptors: p
+                .descriptors
+                .into_iter()
+                .map(|d| (d.address(), d))
+                .collect(),
+            preimage_hashes: p.preimage_hashes.into_iter().collect(),
+            secrets: None,
+            signing_state: None,
+        };
+        for (i, pk) in p.keys {
+            w.add_public(i, pk);
+        }
+        w
+    }
+
+    /// The wallet's public data: all a locked wallet keeps.
+    pub fn public(&self) -> WalletPublic {
+        let mut descriptors: Vec<Descriptor> = self.descriptors.values().cloned().collect();
+        descriptors.sort_by_key(|d| d.to_string());
+        let mut preimage_hashes: Vec<[u8; 32]> = self.preimage_hashes.iter().copied().collect();
+        preimage_hashes.sort();
+        WalletPublic {
+            scheme: self.scheme,
+            id: self.id,
+            fingerprint: self.fingerprint,
+            next_index: self.next_index,
+            keys: self.pubs.iter().map(|(i, k)| (*i, k.clone())).collect(),
+            descriptors,
+            preimage_hashes,
+        }
+    }
+
+    fn add_public(&mut self, index: u32, pk: PublicKey) {
+        self.by_address.insert(pk.address(), index);
+        self.by_key.insert(pk.clone(), index);
+        self.pubs.insert(index, pk);
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.secrets.is_none()
+    }
+
+    /// Forget the seed, key pairs and preimages; keep tracking.
+    pub fn lock(&mut self) {
+        self.secrets = None;
+    }
+
+    /// Unlock with the wallet's seed and its preimages: every stored public
+    /// key must derive from the seed again, and every preimage must open
+    /// a hash the wallet records.
+    pub fn unlock(&mut self, seed: [u8; 64], preimages: &[[u8; 32]]) -> Result<(), WalletError> {
+        if wallet_id(&seed) != self.id {
+            return Err(WalletError::WrongSeed);
+        }
+        let mut keys = BTreeMap::new();
+        for (&i, pk) in &self.pubs {
+            let kp = derive_key(&seed, self.scheme, i);
+            if kp.public_key() != pk {
+                return Err(WalletError::KeyMismatch { index: i });
+            }
+            keys.insert(i, kp);
+        }
+        let mut map = HashMap::new();
+        for p in preimages {
+            let h = hashlock(p);
+            if !self.preimage_hashes.contains(&h) {
+                return Err(WalletError::WrongSeed);
+            }
+            map.insert(h, *p);
+        }
+        self.secrets = Some(Secrets {
+            seed,
+            keys,
+            preimages: map,
+        });
+        Ok(())
+    }
+
+    fn secrets(&self) -> Result<&Secrets, WalletError> {
+        self.secrets.as_ref().ok_or(WalletError::Locked)
+    }
+
+    pub fn scheme(&self) -> SigScheme {
+        self.scheme
+    }
+
+    /// Whether signing state is attached.
+    pub fn has_signing_state(&self) -> bool {
+        self.signing_state.is_some()
     }
 
     pub fn generate(scheme: SigScheme) -> Self {
@@ -175,112 +344,125 @@ impl Wallet {
     /// The wallet's ID: a tagged hash of its seed, which signing state
     /// records so that it is never used by another wallet.
     pub fn id(&self) -> crate::hash::Hash512 {
-        crate::hash::tagged_hash("BQPCOIN/wallet-id/v1", &[&self.seed])
+        self.id
     }
 
     /// The signing-state ID of the primary key, if it is stateful.
     pub fn primary_key_id(&self) -> crate::hash::Hash512 {
-        self.keys[&0]
-            .public_key()
-            .one_time_key_id()
-            .expect("a stateful key")
+        self.pubs[&0].one_time_key_id().expect("a stateful key")
     }
 
     /// The seed, for the wallet's backup. Secret.
-    pub fn seed(&self) -> [u8; 64] {
-        self.seed
+    pub fn seed(&self) -> Result<[u8; 64], WalletError> {
+        Ok(self.secrets()?.seed)
     }
 
     /// Derive the next key. SLH-DSA keys are stateless and may be reused
     /// safely, but fresh addresses are still better for privacy.
-    pub fn new_address(&mut self) -> Address {
+    pub fn new_address(&mut self) -> Result<Address, WalletError> {
+        // Handing out a key needs the wallet unlocked, even one already
+        // derived (discovery's lookahead): a locked wallet issues nothing.
+        self.secrets()?;
         let index = self.next_index;
-        self.derive(index);
-        self.keys[&index].address()
+        self.derive(index)?;
+        self.issued(index);
+        Ok(self.pubs[&index].address())
+    }
+
+    /// Key `index` is handed out (or known in use): never issue it again.
+    fn issued(&mut self, index: u32) {
+        self.next_index = self.next_index.max(index.saturating_add(1));
     }
 
     /// Derive key `index` (if it isn't yet), from the seed and `index`.
-    fn derive(&mut self, index: u32) {
-        self.next_index = self.next_index.max(index.saturating_add(1));
-        if self.keys.contains_key(&index) {
-            return;
+    fn derive(&mut self, index: u32) -> Result<(), WalletError> {
+        if self.pubs.contains_key(&index) {
+            return Ok(());
         }
-        let mut s = self.seed.to_vec();
-        s.extend_from_slice(&(index as u64).to_le_bytes());
-        let kp = KeyPair::from_seed(self.scheme, &s);
-        s.iter_mut().for_each(|b| *b = 0);
-        self.by_address.insert(kp.address(), index);
-        self.by_key.insert(kp.public_key().clone(), index);
-        self.keys.insert(index, kp);
+        let secrets = self.secrets.as_mut().ok_or(WalletError::Locked)?;
+        let kp = derive_key(&secrets.seed, self.scheme, index);
+        let pk = kp.public_key().clone();
+        secrets.keys.insert(index, kp);
+        self.add_public(index, pk);
+        Ok(())
     }
 
     /// The wallet's fingerprint in key origins: 4 bytes of a tagged hash of
     /// its seed.
     pub fn fingerprint(&self) -> [u8; 4] {
-        let h = crate::hash::tagged_hash("BQPCOIN/wallet-fingerprint/v1", &[&self.seed]);
-        h.as_bytes()[..4].try_into().unwrap()
+        self.fingerprint
     }
 
     /// A fresh key to contribute to a policy, with its origin for the
     /// descriptor.
-    pub fn new_policy_key(&mut self) -> (PublicKey, KeyOrigin) {
+    pub fn new_policy_key(&mut self) -> Result<(PublicKey, KeyOrigin), WalletError> {
+        self.secrets()?;
         let index = self.next_index;
-        self.derive(index);
-        (
-            self.keys[&index].public_key().clone(),
+        self.derive(index)?;
+        self.issued(index);
+        Ok((
+            self.pubs[&index].clone(),
             KeyOrigin {
-                fingerprint: self.fingerprint(),
+                fingerprint: self.fingerprint,
                 index,
             },
-        )
+        ))
     }
 
     /// Track a policy. Keys carrying this wallet's fingerprint are derived
     /// from their origins (so a wallet restored from its seed recognises
     /// them) and must match; other keys are this wallet's if it has derived
     /// them already. A policy with none of its keys is tracked watch-only.
+    /// A locked wallet imports only if every key the origins name is one it
+    /// has already.
     pub fn import_descriptor(&mut self, d: &Descriptor) -> Result<Address, WalletError> {
-        let fp = self.fingerprint();
         let mine: Vec<(&PublicKey, u32)> = d
             .origins
             .iter()
-            .filter(|(_, o)| o.fingerprint == fp)
+            .filter(|(_, o)| o.fingerprint == self.fingerprint)
             .map(|(pk, o)| (pk, o.index))
             .collect();
         for &(pk, index) in &mine {
-            let mut s = self.seed.to_vec();
-            s.extend_from_slice(&(index as u64).to_le_bytes());
-            let derived = match self.keys.get(&index) {
-                Some(kp) => kp.public_key().clone(),
-                None => KeyPair::from_seed(self.scheme, &s).public_key().clone(),
+            let derived = match self.pubs.get(&index) {
+                Some(k) => k.clone(),
+                None => derive_key(&self.secrets()?.seed, self.scheme, index)
+                    .public_key()
+                    .clone(),
             };
-            s.iter_mut().for_each(|b| *b = 0);
             if derived != *pk {
                 return Err(WalletError::KeyMismatch { index });
             }
         }
         for (_, index) in mine {
-            self.derive(index);
+            self.derive(index)?;
+            self.issued(index);
         }
         let addr = d.address();
-        self.policies.insert(addr, d.policy.clone());
+        self.descriptors.insert(addr, d.clone());
         Ok(addr)
     }
 
     /// The tracked policy at `addr`.
     pub fn policy(&self, addr: &Address) -> Option<&Policy> {
-        self.policies.get(addr)
+        self.descriptors.get(addr).map(|d| &d.policy)
+    }
+
+    /// The tracked policies' descriptors.
+    pub fn descriptors(&self) -> Vec<&Descriptor> {
+        self.descriptors.values().collect()
     }
 
     pub fn policy_addresses(&self) -> HashSet<Address> {
-        self.policies.keys().copied().collect()
+        self.descriptors.keys().copied().collect()
     }
 
     /// Remember a hashlock preimage; returns its hash.
-    pub fn add_preimage(&mut self, preimage: [u8; 32]) -> [u8; 32] {
+    pub fn add_preimage(&mut self, preimage: [u8; 32]) -> Result<[u8; 32], WalletError> {
+        let secrets = self.secrets.as_mut().ok_or(WalletError::Locked)?;
         let h = hashlock(&preimage);
-        self.preimages.insert(h, preimage);
-        h
+        secrets.preimages.insert(h, preimage);
+        self.preimage_hashes.insert(h);
+        Ok(h)
     }
 
     /// The next block's height and median-time-past, which its timelocks
@@ -297,7 +479,7 @@ impl Wallet {
         let mut v: Vec<PolicyCoin> = chain
             .utxos_for(&addrs)
             .map(|(op, u)| {
-                let policy = &self.policies[&u.output.address];
+                let policy = &self.descriptors[&u.output.address].policy;
                 let clauses = policy
                     .clauses
                     .iter()
@@ -327,7 +509,7 @@ impl Wallet {
                                     st.min_height = st.min_height.max(u.height.saturating_add(*n))
                                 }
                                 Condition::HashLock(h) => {
-                                    if !self.preimages.contains_key(h) {
+                                    if !self.preimage_hashes.contains(h) {
                                         st.preimages_missing += 1;
                                     }
                                 }
@@ -382,8 +564,7 @@ impl Wallet {
                 .utxo(&op)
                 .ok_or(WalletError::UnknownPolicyOutput(op))?;
             let policy = self
-                .policies
-                .get(&u.output.address)
+                .policy(&u.output.address)
                 .ok_or(WalletError::UnknownPolicyOutput(op))?;
             let clause = policy.clauses.get(i).ok_or(WalletError::NoSuchClause)?;
             total = total
@@ -409,7 +590,7 @@ impl Wallet {
                 .map(|&(prev, _)| TxIn {
                     prev,
                     witness: Witness::Key {
-                        public_key: self.keys[&0].public_key().clone(),
+                        public_key: self.pubs[&0].clone(),
                         signature: vec![],
                     },
                 })
@@ -443,11 +624,12 @@ impl Wallet {
     /// before signing. Never adds a preimage: see
     /// [`Self::release_preimages`]. Returns how many signatures were added.
     pub fn sign_partial(&self, chain: &Chain, ptx: &mut PartialTx) -> Result<usize, WalletError> {
+        self.secrets()?;
         self.check_partial(chain, ptx)?;
         let mut added = 0;
         for i in 0..ptx.inputs().len() {
             let p = &ptx.inputs()[i];
-            if !self.policies.contains_key(&p.spent.address) {
+            if !self.descriptors.contains_key(&p.spent.address) {
                 continue;
             }
             let msg = ptx.message(i).expect("an input");
@@ -468,7 +650,7 @@ impl Wallet {
                     let Some(&idx) = self.by_key.get(pk) else {
                         continue;
                     };
-                    let sig = self.sign_with(chain, idx, msg.as_bytes());
+                    let sig = self.sign_with(chain, idx, msg.as_bytes())?;
                     ptx.add_signature(i, c as u8, j as u8, sig)
                         .map_err(WalletError::Partial)?;
                     added += 1;
@@ -494,7 +676,7 @@ impl Wallet {
             .inputs()
             .get(input)
             .ok_or(WalletError::Partial(PartialError::Malformed))?;
-        if !self.policies.contains_key(&p.spent.address) {
+        if !self.descriptors.contains_key(&p.spent.address) {
             return Err(WalletError::UnknownPolicyOutput(
                 ptx.tx().inputs[input].prev,
             ));
@@ -503,7 +685,7 @@ impl Wallet {
         for (c, cond) in p.clause.0.iter().enumerate() {
             if let Condition::HashLock(h) = cond
                 && !p.preimages.contains_key(&(c as u8))
-                && let Some(pre) = self.preimages.get(h)
+                && let Some(pre) = self.secrets()?.preimages.get(h)
             {
                 found.push((c as u8, pre.to_vec()));
             }
@@ -519,10 +701,10 @@ impl Wallet {
     /// The hashlock preimages the wallet knows, for their own backup: a
     /// descriptor holds only their hashes, and the seed doesn't derive
     /// them.
-    pub fn preimages(&self) -> Vec<[u8; 32]> {
-        let mut v: Vec<[u8; 32]> = self.preimages.values().copied().collect();
+    pub fn preimages(&self) -> Result<Vec<[u8; 32]>, WalletError> {
+        let mut v: Vec<[u8; 32]> = self.secrets()?.preimages.values().copied().collect();
         v.sort();
-        v
+        Ok(v)
     }
 
     /// Spend a tracked policy output alone, to `to` less `fee`, with the
@@ -541,7 +723,7 @@ impl Wallet {
             .ok_or(WalletError::UnknownPolicyOutput(outpoint))?;
         let (h, t) = Self::next_block(chain);
         let clause = coin
-            .best_ready(&self.policies[&coin.output.address], h, t)
+            .best_ready(&self.descriptors[&coin.output.address].policy, h, t)
             .ok_or(WalletError::NotSpendableAlone(outpoint))?;
         let value = coin
             .output
@@ -565,11 +747,12 @@ impl Wallet {
     /// Sign `msg` with key `idx`: with a freshly reserved one-time leaf
     /// when the key is stateful and the wallet has signing state, else
     /// statelessly.
-    fn sign_with(&self, chain: &Chain, idx: u32, msg: &[u8]) -> Vec<u8> {
-        let key = &self.keys[&idx];
-        self.reserve_leaf(chain, idx)
+    fn sign_with(&self, chain: &Chain, idx: u32, msg: &[u8]) -> Result<Vec<u8>, WalletError> {
+        let key = &self.secrets()?.keys[&idx];
+        Ok(self
+            .reserve_leaf(chain, idx)
             .and_then(|q| key.sign_one_time(q, msg))
-            .unwrap_or_else(|| key.sign(msg))
+            .unwrap_or_else(|| key.sign(msg)))
     }
 
     /// Let stateful keys sign with one-time leaves, each reserved in
@@ -602,7 +785,7 @@ impl Wallet {
     /// written, once the tree is exhausted, or for a stateless key.
     fn reserve_leaf(&self, chain: &Chain, idx: u32) -> Option<u32> {
         let state = self.signing_state.as_ref()?;
-        let key = &self.keys[&idx];
+        let key = self.secrets.as_ref()?.keys.get(&idx)?;
         let id = key.public_key().one_time_key_id()?;
         loop {
             let leaf = state.reserve(&id, key.one_time_keys()).ok()??;
@@ -612,13 +795,49 @@ impl Wallet {
         }
     }
 
+    /// Derive receiving keys until `gap` consecutive indices hold no
+    /// funds by `funded`, as a restored wallet must (moving the issuance
+    /// cursor past funded ones only, so the lookahead stays unissued): the seed alone doesn't
+    /// say how many addresses were handed out. At least `keys` keys are
+    /// derived regardless. Repeatable: keys the wallet has aren't derived
+    /// again, so after more of the chain arrives it continues from where
+    /// funds now appear (a rescan). `funded` is usually a snapshot of the
+    /// chain's funded addresses ([`Chain::funded_addresses`]), so no chain
+    /// lock is held while keys derive. Returns how many keys the wallet has.
+    pub fn discover(
+        &mut self,
+        funded: &dyn Fn(&Address) -> bool,
+        gap: u32,
+        keys: u32,
+    ) -> Result<u32, WalletError> {
+        let mut last_used: Option<u32> = None;
+        let mut index = 0u32;
+        loop {
+            let end = match last_used {
+                Some(u) => u.saturating_add(gap),
+                None => gap.saturating_sub(1),
+            }
+            .max(keys.saturating_sub(1));
+            if index > end {
+                break;
+            }
+            self.derive(index)?;
+            if funded(&self.pubs[&index].address()) {
+                last_used = Some(index);
+                self.issued(index);
+            }
+            index += 1;
+        }
+        Ok(self.pubs.len() as u32)
+    }
+
     pub fn primary_address(&self) -> Address {
-        self.keys[&0].address()
+        self.pubs[&0].address()
     }
 
     /// The public key behind one of the wallet's addresses.
     pub fn public_key(&self, addr: &Address) -> Option<&PublicKey> {
-        self.by_address.get(addr).map(|i| self.keys[i].public_key())
+        self.by_address.get(addr).map(|i| &self.pubs[i])
     }
 
     pub fn addresses(&self) -> HashSet<Address> {
@@ -652,8 +871,27 @@ impl Wallet {
         amount: Amount,
         fee: Amount,
     ) -> Result<Transaction, WalletError> {
-        let needed = amount + fee;
+        self.pay_excluding(chain, &|_| false, to, amount, fee)
+    }
+
+    /// [`Self::pay`], never selecting an output `pending` says is already
+    /// spent (by a pooled transaction): a second payment before the first
+    /// confirms uses other coins, rather than signing (and spending
+    /// one-time leaves on) a conflict.
+    pub fn pay_excluding(
+        &self,
+        chain: &Chain,
+        pending: &dyn Fn(&OutPoint) -> bool,
+        to: Address,
+        amount: Amount,
+        fee: Amount,
+    ) -> Result<Transaction, WalletError> {
+        self.secrets()?;
+        let needed = amount
+            .checked_add(fee)
+            .ok_or(WalletError::Partial(PartialError::Amounts))?;
         let mut coins = self.spendable(chain);
+        coins.retain(|(op, _)| !pending(op));
         coins.sort_by_key(|(_, o)| std::cmp::Reverse(o.value));
         let mut selected = vec![];
         let mut total = 0;
@@ -681,7 +919,7 @@ impl Wallet {
             });
         }
         let placeholder = |idx: u32| Witness::Key {
-            public_key: self.keys[&idx].public_key().clone(),
+            public_key: self.pubs[&idx].clone(),
             signature: vec![],
         };
         let mut tx = Transaction {
@@ -705,8 +943,8 @@ impl Wallet {
             let idx = self.by_address[&spent.address];
             let msg = tx.sighash(chain.chain_id(), i, spent);
             tx.inputs[i].witness = Witness::Key {
-                public_key: self.keys[&idx].public_key().clone(),
-                signature: self.sign_with(chain, idx, msg.as_bytes()),
+                public_key: self.pubs[&idx].clone(),
+                signature: self.sign_with(chain, idx, msg.as_bytes())?,
             };
         }
         Ok(tx)
