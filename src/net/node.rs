@@ -30,7 +30,7 @@ use super::addrman::{
     random_u64,
 };
 use super::handshake::{self, Established, HandshakeConfig, HandshakeError};
-use super::message::{MAX_ADDR, MAX_BLOCK_REQUEST, MAX_HEADERS, MAX_LOCATOR, Message};
+use super::message::{MAX_ADDR, MAX_BLOCK_REQUEST, MAX_HEADERS, MAX_INV, MAX_LOCATOR, Message};
 use super::transport::CipherState;
 use crate::block::Block;
 use crate::chain::{Accepted, Chain, ChainError};
@@ -55,6 +55,9 @@ pub const CHAIN_DB_FILE: &str = "chain.redb";
 pub const IDENTITY_FILE: &str = "identity.key";
 /// Address book file inside a node's data directory.
 pub const PEERS_FILE: &str = "peers.dat";
+/// The mempool, saved at shutdown and every few minutes, and loaded (each
+/// transaction checked again) at start.
+pub const MEMPOOL_FILE: &str = "mempool.dat";
 /// Outbound peers at last shutdown, reconnected first on start.
 pub const ANCHORS_FILE: &str = "anchors.dat";
 
@@ -123,6 +126,7 @@ const MAX_CONCURRENT_DIALS: usize = 2;
 pub const DEFAULT_BLOCK_RELAY: usize = 2;
 const MAX_ANCHORS: usize = 2;
 const PEERS_SAVE_INTERVAL: Duration = Duration::from_secs(10 * 60);
+const MEMPOOL_SAVE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const SEED_RETRY: Duration = Duration::from_secs(60);
 
 pub struct NodeConfig {
@@ -167,6 +171,8 @@ pub struct NodeConfig {
     /// How long an answer to a request may wait for room in the peer's
     /// queue before the peer is dropped as stalled.
     pub send_stall_timeout: Duration,
+    /// The mempool's byte budget.
+    pub mempool_max_bytes: usize,
 }
 
 impl NodeConfig {
@@ -195,6 +201,7 @@ impl NodeConfig {
             feeler_interval: Some(FEELER_INTERVAL),
             send_budget: DEFAULT_SEND_BUDGET,
             send_stall_timeout: DEFAULT_SEND_STALL_TIMEOUT,
+            mempool_max_bytes: crate::mempool::DEFAULT_MAX_BYTES,
         }
     }
 
@@ -711,6 +718,17 @@ impl Shared {
     }
 
     /// Persist the address book and the current outbound peers.
+    /// Save the mempool to the data directory (if there is one).
+    fn save_mempool(&self) -> io::Result<Option<usize>> {
+        let Some(dir) = &self.config.data_dir else {
+            return Ok(None);
+        };
+        let st = self.lock();
+        st.mempool
+            .save(&dir.join(MEMPOOL_FILE), st.chain.chain_id())
+            .map(Some)
+    }
+
     fn save_peers(&self) {
         let Some(dir) = &self.config.data_dir else {
             return;
@@ -920,6 +938,26 @@ impl PeerCtx {
                 let m = sh.locator_message();
                 self.send(m);
                 self.on_version_listen(listen_port);
+                // Tell a full-relay peer what the pool holds (after a
+                // restart, what it reloaded): it fetches what it lacks.
+                let gossip = sh
+                    .peers
+                    .lock()
+                    .unwrap()
+                    .get(&self.info.id)
+                    .is_some_and(|p| p.relay_gossip);
+                if gossip {
+                    let ids: Vec<Hash512> = sh
+                        .lock()
+                        .mempool
+                        .in_arrival_order()
+                        .iter()
+                        .map(|t| t.txid())
+                        .collect();
+                    for chunk in ids.chunks(MAX_INV) {
+                        self.send(Message::InvTx(chunk.to_vec()));
+                    }
+                }
             }
             // No transaction or address relay on block-relay-only links.
             Message::GetAddr
@@ -1858,6 +1896,7 @@ fn next_feeler(shared: &Shared) -> Option<(SocketAddr, Option<Address>)> {
 fn maintenance_loop(shared: Arc<Shared>) {
     let mut last_ping = Instant::now();
     let mut last_save = Instant::now();
+    let mut last_mempool_save = Instant::now();
     let mut last_feeler = Instant::now();
     let mut nonce = 0u64;
     while !shared.shutdown.load(Ordering::Relaxed) {
@@ -1870,6 +1909,12 @@ fn maintenance_loop(shared: Arc<Shared>) {
         if last_save.elapsed() >= PEERS_SAVE_INTERVAL {
             last_save = Instant::now();
             shared.save_peers();
+        }
+        if last_mempool_save.elapsed() >= MEMPOOL_SAVE_INTERVAL {
+            last_mempool_save = Instant::now();
+            if let Err(e) = shared.save_mempool() {
+                log!(shared, "saving the mempool failed: {e}");
+            }
         }
         if let Some((addr, expected, kind)) = next_dial(&shared) {
             shared.addrs.lock().unwrap().mark_attempt(&addr, now_secs());
@@ -1922,6 +1967,7 @@ pub struct Node {
     shared: Arc<Shared>,
     local_addr: Option<SocketAddr>,
     threads: Vec<JoinHandle<()>>,
+    mempool_loaded: Option<Result<crate::mempool::LoadReport, String>>,
 }
 
 impl Node {
@@ -1985,12 +2031,13 @@ impl Node {
             }
             None => (AddrBook::new(accept_private), vec![]),
         };
+        let mempool_max_bytes = config.mempool_max_bytes;
         let shared = Arc::new(Shared {
             config,
             node_id,
             state: Mutex::new(State {
                 chain,
-                mempool: Mempool::new(),
+                mempool: Mempool::with_max_bytes(mempool_max_bytes),
             }),
             changed: Condvar::new(),
             peers: Mutex::new(HashMap::new()),
@@ -2013,6 +2060,28 @@ impl Node {
             local_addr,
             tx_encodings: Mutex::new(HashMap::new()),
         });
+        // The saved mempool, each transaction checked again; a bad file is
+        // reported and ignored, never fatal.
+        let mempool_loaded = shared.config.data_dir.as_ref().and_then(|dir| {
+            let path = dir.join(MEMPOOL_FILE);
+            if !path.exists() {
+                return None;
+            }
+            let mut st = shared.lock();
+            let State { chain, mempool } = &mut *st;
+            let r = mempool.load(&path, chain).map_err(|e| e.to_string());
+            drop(st);
+            match &r {
+                Ok(rep) => log!(
+                    shared,
+                    "mempool: {} transaction(s) reloaded, {} no longer valid",
+                    rep.accepted,
+                    rep.rejected
+                ),
+                Err(e) => log!(shared, "mempool file ignored: {e}"),
+            }
+            Some(r)
+        });
         let mut threads = vec![];
         if let Some(listener) = listener {
             let sh = shared.clone();
@@ -2025,6 +2094,7 @@ impl Node {
             shared,
             local_addr,
             threads,
+            mempool_loaded,
         })
     }
 
@@ -2123,6 +2193,18 @@ impl Node {
         (st.chain.height(), st.chain.tip())
     }
 
+    /// Save the mempool to the data directory now (it is also saved at
+    /// shutdown and every ten minutes). `None` without a data directory.
+    pub fn save_mempool(&self) -> io::Result<Option<usize>> {
+        self.shared.save_mempool()
+    }
+
+    /// What loading the saved mempool did at start: `None` if there was no
+    /// file (or no data directory).
+    pub fn mempool_loaded(&self) -> Option<Result<crate::mempool::LoadReport, String>> {
+        self.mempool_loaded.clone()
+    }
+
     /// Run a closure with read access to the chain and mempool.
     pub fn with_state<R>(&self, f: impl FnOnce(&State) -> R) -> R {
         f(&self.shared.lock())
@@ -2208,6 +2290,9 @@ impl Node {
         }
         for t in self.threads.drain(..) {
             let _ = t.join();
+        }
+        if let Err(e) = self.shared.save_mempool() {
+            log!(self.shared, "saving the mempool failed: {e}");
         }
         // Commit and release the database now, even if a peer thread still
         // holds a reference to the shared state for a moment longer.

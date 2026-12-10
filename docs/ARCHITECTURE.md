@@ -406,8 +406,10 @@ are clients of it.
   wallets that handed out more than 20 unfunded addresses in a row; more
   than 100,000 is refused, not capped). A restore on a node that hasn't
   synced sees few funds, so discovery is **repeatable**: `rescanwallet`
-  (unlocked, since it may derive keys) continues from what the chain now
-  shows, deriving only keys the wallet lacks. Discovery checks addresses
+  continues from what the chain now shows, deriving only keys the wallet
+  lacks. It needs the wallet unlocked only when it must derive a new key
+  (`WalletLocked` otherwise); checking keys it already has works locked,
+  and issues none of them. Discovery checks addresses
   against one snapshot of the chain's funded addresses, so the node's
   lock is held for one pass over the UTXO set, not while keys derive.
   The keys discovery derives to *look* are not *issued*: the wallet keeps
@@ -422,7 +424,7 @@ are clients of it.
   a second payment before the first confirms uses other coins instead of
   signing a conflict (which, for a stateful wallet, would spend a
   one-time leaf for nothing).
-* **Methods.** Node: `getinfo`, `sendrawtransaction`, `getrawmempool`,
+* **Methods.** Node: `getinfo`, `stop` (a clean shutdown), `sendrawtransaction`, `getrawmempool`,
   `generatetoaddress` (regtest only). Wallet: `createwallet` (returns the
   seed once, to back up), `restorewallet` (seed, passphrase, scheme,
   `keys`), `walletpassphrase`, `walletlock`, `getwalletinfo`,
@@ -1205,6 +1207,57 @@ PoW verification caches.
 set. Tests use it to check that a restarted chain, and a disk-backed chain
 against an in-memory one, agree exactly. It is also the natural starting
 point for a future UTXO commitment.
+
+### The mempool across restarts **[built]**
+
+The pool (`src/mempool.rs`) holds at most a **byte budget** of serialized
+transactions (300 MB by default, `NodeConfig::mempool_max_bytes`). When
+full, a new transaction gets in only by paying a higher fee rate than the
+lowest-rate entries it evicts (`MempoolError::Full` otherwise, or when it
+alone is larger than the budget). Before, the pool had no bound.
+
+A node with a data directory keeps its pool in `<datadir>/mempool.dat`:
+
+* **Format:** the magic `BQPMEM1` and a version byte, the chain ID (which
+  commits to the network and genesis), a count, the transactions with
+  their witnesses, and a tagged checksum. Transactions are in arrival
+  order. Every pooled transaction spends confirmed outputs only (no
+  unconfirmed chains), so any order loads; arrival order would also put a
+  parent before its child.
+* **Saving:** at shutdown and every ten minutes, written atomically (a
+  temporary file, flushed, renamed over) and owner-only.
+* **Loading:** at start, **every transaction is checked again as if new**,
+  through the pool's own admission path: one spent, confirmed or
+  double-spent while the node was down, an LMS leaf or a snapshot entry
+  recorded on chain meanwhile, a timelock a reorg undid, or a transaction
+  the budget no longer fits is skipped and counted (`LoadReport`). The
+  whole file is refused, with nothing added and the start going on, if it
+  is larger than the budget allows (not even read), not a mempool file of
+  this version, saved for another chain, truncated or damaged.
+* **Relay:** when a full-relay peer's handshake completes, the node
+  announces its pool (`InvTx`, in batches of `MAX_INV`), and the peer
+  fetches what it lacks. A restarted node's reloaded transactions reach
+  the network that way; so does any pool to a newly connected peer.
+* **A clean stop** saves the pool and closes the chain database: Ctrl-C or
+  SIGTERM (on Linux; the handler only sets an atomic flag, the code base's
+  second `unsafe`), or the `stop` RPC. A node killed otherwise loses at
+  most the last ten minutes of its pool; the chain database is crash-safe
+  regardless.
+* **Output:** the node's status lines ignore a closed standard output or
+  error, so a node in the background, its output piped to something that
+  exits, keeps running (`println!` would panic on the broken pipe).
+
+*Tests:* `tests/mempool.rs` (a round trip in arrival order, owner-only
+and atomic; transactions confirmed or double-spent meanwhile skipped and
+counted; another chain's, damaged, truncated, foreign, other-version and
+over-budget files refused whole; the budget evicting the lowest rates and
+refusing a lower one or one larger than the budget);
+`tests/node_mempool.rs` (a node restarted from its data directory reloads
+its pool and announces it to a reconnecting peer, which fetches the
+payment it missed; a damaged file ignored); `tests/node_lifecycle.rs`
+(the binary: `stop` and SIGTERM each save the pool for the next start,
+and a node started with its output closed keeps running). Each guarantee's
+test fails without it (checked by mutation).
 
 ## 6. Migrating BTC value: claim proofs **[in progress]**
 

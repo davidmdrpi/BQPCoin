@@ -6,11 +6,27 @@
 //! leaf. Transactions are
 //! prioritised by fee per byte — the right metric when signatures dominate
 //! transaction size.
+//!
+//! The pool holds at most a byte budget of transactions: when full, a new
+//! one gets in only by paying a higher fee rate than those it evicts (the
+//! lowest-rate ones). Its contents can be saved to a file and loaded back
+//! ([`Mempool::save`], [`Mempool::load`]); loading checks every transaction
+//! again as if new.
 
 use crate::chain::{Chain, ChainError};
-use crate::hash::Hash512;
+use crate::encoding::{DecodeError, Reader, Writer};
+use crate::hash::{Hash512, tagged_hash};
 use crate::tx::{Amount, OutPoint, Transaction};
 use std::collections::{HashMap, HashSet};
+use std::io;
+use std::path::Path;
+
+/// The pool's default byte budget.
+pub const DEFAULT_MAX_BYTES: usize = 300 * 1024 * 1024;
+
+/// The mempool file's magic and format version.
+const FILE_MAGIC: &[u8; 7] = b"BQPMEM1";
+const FILE_VERSION: u8 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MempoolError {
@@ -20,7 +36,42 @@ pub enum MempoolError {
     ConflictingClaim,
     /// Another pooled transaction signs with the same one-time leaf.
     ConflictingLeaf,
+    /// The pool is at its byte budget and the transaction's fee rate
+    /// doesn't beat those it would have to evict (or it alone is larger).
+    Full,
     Invalid(ChainError),
+}
+
+/// What loading a mempool file did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LoadReport {
+    /// Transactions back in the pool.
+    pub accepted: usize,
+    /// Transactions no longer valid (spent, confirmed, claimed or timed out
+    /// while the node was down), or that don't fit: skipped.
+    pub rejected: usize,
+}
+
+#[derive(Debug)]
+pub enum LoadError {
+    Io(io::Error),
+    /// Bigger than the pool's budget allows: not read.
+    TooLarge(u64),
+    /// Not a mempool file, another version, truncated or damaged.
+    Corrupt(&'static str),
+    /// Saved by a node of another chain.
+    WrongChain,
+}
+
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LoadError::Io(e) => write!(f, "{e}"),
+            LoadError::TooLarge(n) => write!(f, "{n} bytes: larger than the pool's budget"),
+            LoadError::Corrupt(w) => write!(f, "corrupt: {w}"),
+            LoadError::WrongChain => write!(f, "saved by a node of another chain"),
+        }
+    }
 }
 
 struct PoolEntry {
@@ -32,7 +83,6 @@ struct PoolEntry {
     seq: u64,
 }
 
-#[derive(Default)]
 pub struct Mempool {
     txs: HashMap<Hash512, PoolEntry>,
     spent: HashMap<OutPoint, Hash512>,
@@ -40,11 +90,67 @@ pub struct Mempool {
     /// transactions, and which transaction holds each.
     nullifiers: HashMap<Hash512, Hash512>,
     next_seq: u64,
+    /// Serialized bytes of the pooled transactions, and the most allowed.
+    bytes: usize,
+    max_bytes: usize,
+}
+
+impl Default for Mempool {
+    fn default() -> Self {
+        Self::with_max_bytes(DEFAULT_MAX_BYTES)
+    }
+}
+
+/// `a`'s fee rate is below `b`'s (fee per byte, compared exactly).
+fn lower_rate(a: (Amount, usize), b: (Amount, usize)) -> bool {
+    (a.0 as u128) * (b.1 as u128) < (b.0 as u128) * (a.1 as u128)
 }
 
 impl Mempool {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A pool holding at most `max_bytes` of serialized transactions.
+    pub fn with_max_bytes(max_bytes: usize) -> Self {
+        Mempool {
+            txs: HashMap::new(),
+            spent: HashMap::new(),
+            nullifiers: HashMap::new(),
+            next_seq: 0,
+            bytes: 0,
+            max_bytes,
+        }
+    }
+
+    /// Serialized bytes of the pooled transactions.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    /// The pooled transactions in the order they arrived. (Every input
+    /// spends a confirmed output, so any order loads; arrival order would
+    /// also put a parent before its child.)
+    pub fn in_arrival_order(&self) -> Vec<&Transaction> {
+        let mut v: Vec<&PoolEntry> = self.txs.values().collect();
+        v.sort_by_key(|e| e.seq);
+        v.into_iter().map(|e| &e.tx).collect()
+    }
+
+    fn remove(&mut self, txid: &Hash512) {
+        if let Some(e) = self.txs.remove(txid) {
+            for i in &e.tx.inputs {
+                self.spent.remove(&i.prev);
+            }
+            for n in e.tx.nullifiers() {
+                self.nullifiers.remove(&n);
+            }
+            self.bytes -= e.size;
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -101,18 +207,45 @@ impl Mempool {
         {
             return Err(MempoolError::ConflictingLeaf);
         }
+        let size = tx.serialized_size();
+        if size > self.max_bytes {
+            return Err(MempoolError::Full);
+        }
         let fee = chain
             .check_transaction(&tx)
             .map_err(MempoolError::Invalid)?;
+        // Over budget: evict the lowest-rate entries, but only if each pays
+        // less than this one; otherwise this one doesn't get in.
+        if self.bytes + size > self.max_bytes {
+            let mut by_rate: Vec<(&Hash512, &PoolEntry)> = self.txs.iter().collect();
+            by_rate.sort_by(|(_, a), (_, b)| {
+                (a.fee as u128 * b.size as u128).cmp(&(b.fee as u128 * a.size as u128))
+            });
+            let mut freed = 0;
+            let mut evict = vec![];
+            for (id, e) in by_rate {
+                if self.bytes - freed + size <= self.max_bytes {
+                    break;
+                }
+                if !lower_rate((e.fee, e.size), (fee, size)) {
+                    return Err(MempoolError::Full);
+                }
+                freed += e.size;
+                evict.push(*id);
+            }
+            for id in evict {
+                self.remove(&id);
+            }
+        }
         for i in &tx.inputs {
             self.spent.insert(i.prev, txid);
         }
         for n in tx.nullifiers() {
             self.nullifiers.insert(n, txid);
         }
-        let size = tx.serialized_size();
         let seq = self.next_seq;
         self.next_seq += 1;
+        self.bytes += size;
         self.txs.insert(txid, PoolEntry { tx, fee, size, seq });
         Ok(txid)
     }
@@ -151,14 +284,74 @@ impl Mempool {
             .map(|(h, _)| *h)
             .collect();
         for h in stale {
-            if let Some(e) = self.txs.remove(&h) {
-                for i in &e.tx.inputs {
-                    self.spent.remove(&i.prev);
-                }
-                for n in e.tx.nullifiers() {
-                    self.nullifiers.remove(&n);
-                }
+            self.remove(&h);
+        }
+    }
+
+    /// Save the pool to `path` for a chain with ID `chain_id`: a magic and
+    /// version, the chain ID, the transactions (with witnesses) in arrival
+    /// order, and a checksum; written atomically (a temporary file, flushed,
+    /// renamed over), owner-only. Returns how many were saved.
+    pub fn save(&self, path: &Path, chain_id: &Hash512) -> io::Result<usize> {
+        let txs = self.in_arrival_order();
+        let mut w = Writer::new();
+        w.raw(FILE_MAGIC).u8(FILE_VERSION).raw(chain_id.as_bytes());
+        w.varint(txs.len() as u64);
+        for tx in &txs {
+            w.bytes(&tx.to_bytes());
+        }
+        let body = w.finish();
+        let check = tagged_hash("BQPCOIN/mempool-file/v1", &[&body]);
+        crate::wallet_file::write_private(path, &[body, check.as_bytes().to_vec()].concat())?;
+        Ok(txs.len())
+    }
+
+    /// Load a file [`Self::save`] wrote into this pool, each transaction
+    /// checked against `chain` exactly as a new one ([`Self::add`]): those
+    /// no longer valid are skipped and counted. The whole file is refused,
+    /// and nothing added, if it is larger than the pool's budget allows,
+    /// not a mempool file of this version, saved for another chain, or
+    /// truncated or damaged.
+    pub fn load(&mut self, path: &Path, chain: &mut Chain) -> Result<LoadReport, LoadError> {
+        // The transactions, their length prefixes, the header and checksum.
+        let limit = self.max_bytes as u64 + self.max_bytes as u64 / 8 + 1024;
+        let len = std::fs::metadata(path).map_err(LoadError::Io)?.len();
+        if len > limit {
+            return Err(LoadError::TooLarge(len));
+        }
+        let bytes = std::fs::read(path).map_err(LoadError::Io)?;
+        if bytes.len() < FILE_MAGIC.len() + 1 + 64 + 64 {
+            return Err(LoadError::Corrupt("truncated"));
+        }
+        let (body, check) = bytes.split_at(bytes.len() - 64);
+        if &body[..FILE_MAGIC.len()] != FILE_MAGIC {
+            return Err(LoadError::Corrupt("not a mempool file"));
+        }
+        if body[FILE_MAGIC.len()] != FILE_VERSION {
+            return Err(LoadError::Corrupt("unknown version"));
+        }
+        if tagged_hash("BQPCOIN/mempool-file/v1", &[body]).as_bytes() != check {
+            return Err(LoadError::Corrupt("checksum mismatch"));
+        }
+        let mut r = Reader::new(&body[FILE_MAGIC.len() + 1..]);
+        let bad = |_: DecodeError| LoadError::Corrupt("layout");
+        if Hash512(r.array().map_err(bad)?) != *chain.chain_id() {
+            return Err(LoadError::WrongChain);
+        }
+        let n = r.count(1).map_err(bad)?;
+        let mut txs = Vec::with_capacity(n);
+        for _ in 0..n {
+            let raw = r.bytes().map_err(bad)?;
+            txs.push(Transaction::from_bytes(&raw).map_err(|_| LoadError::Corrupt("transaction"))?);
+        }
+        r.finish().map_err(bad)?;
+        let mut report = LoadReport::default();
+        for tx in txs {
+            match self.add(tx, chain) {
+                Ok(_) => report.accepted += 1,
+                Err(_) => report.rejected += 1,
             }
         }
+        Ok(report)
     }
 }

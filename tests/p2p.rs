@@ -1434,10 +1434,24 @@ fn responder_cannot_change_outbound_slot_type() {
 #[test]
 fn outbound_gossip_starts_after_responder_version() {
     let (before, after) = outbound_gossip_with_responder("slot-gossip", false);
+    // b answers our Version with its locator (`GetHeaders`): what it sent
+    // before that, it queued before processing our Version.
+    let answered = before
+        .iter()
+        .position(|m| matches!(m, Message::GetHeaders { .. }))
+        .expect("b answered our Version");
     assert_eq!(
-        has_gossip(&before),
+        has_gossip(&before[..answered]),
         (false, false),
         "nothing before its Version"
+    );
+    // Processing it, b announced its pool (the transaction queued while
+    // gossip was off), so it isn't lost to us.
+    assert!(
+        before[answered..]
+            .iter()
+            .any(|m| matches!(m, Message::InvTx(_))),
+        "the pool announced once gossip started"
     );
     assert_eq!(has_gossip(&after), (true, true), "both kinds once it asked");
 }

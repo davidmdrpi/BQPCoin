@@ -229,6 +229,8 @@ struct Ctx {
     auth: String,
     shutdown: AtomicBool,
     connections: AtomicUsize,
+    /// Set by the `stop` method: the node's owner should shut down.
+    stop: AtomicBool,
 }
 
 /// A running JSON-RPC server; stops when shut down or dropped.
@@ -272,6 +274,7 @@ impl RpcServer {
             auth: format!("Basic {}", base64(cookie.as_bytes())),
             shutdown: AtomicBool::new(false),
             connections: AtomicUsize::new(0),
+            stop: AtomicBool::new(false),
         });
         let mut threads = vec![];
         let c = ctx.clone();
@@ -288,6 +291,12 @@ impl RpcServer {
 
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// Whether a client called `stop`: the node's owner should shut down
+    /// (saving the mempool, closing the chain database).
+    pub fn stop_requested(&self) -> bool {
+        self.ctx.stop.load(Ordering::SeqCst)
     }
 
     pub fn shutdown(&mut self) {
@@ -567,6 +576,7 @@ fn seed(s: &str) -> Result<[u8; 64], RpcError> {
 pub const METHODS: &[(&str, &str)] = &[
     ("help", ""),
     ("getinfo", ""),
+    ("stop", ""),
     ("sendrawtransaction", "hex"),
     ("getrawmempool", ""),
     ("generatetoaddress", "count address (regtest only)"),
@@ -611,14 +621,19 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
                 .map(|(m, a)| format!("{m} {a}").trim().to_string())
                 .collect::<Vec<_>>()
         )),
+        "stop" => {
+            ctx.stop.store(true, Ordering::SeqCst);
+            Ok(json!("stopping"))
+        }
         "getinfo" => {
             let (height, tip) = node.tip();
-            let (chain_id, network, snapshot, mempool) = node.with_state(|s| {
+            let (chain_id, network, snapshot, mempool, mempool_bytes) = node.with_state(|s| {
                 (
                     *s.chain.chain_id(),
                     s.chain.params().network,
                     s.chain.params().snapshot_root,
                     s.mempool.len(),
+                    s.mempool.bytes(),
                 )
             });
             let w = wallet();
@@ -630,6 +645,7 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
                 "tip": tip.to_hex(),
                 "peers": node.peers().len(),
                 "mempool": mempool,
+                "mempool_bytes": mempool_bytes,
                 "node_id": node.node_id().to_string(),
                 "wallet": w.loaded.as_ref().map(|(_, w)| json!({"locked": w.is_locked()})),
             }))
