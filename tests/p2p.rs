@@ -524,6 +524,91 @@ fn a_seed_at_two_addresses_is_connected_once() {
     assert_eq!(seed.peers().len(), 1);
 }
 
+/// A seed name, its identity, and its resolver's answers in turn.
+type NamedSeed<'a> = (&'a str, Address, Vec<Option<Vec<std::net::SocketAddr>>>);
+
+/// Several seed names, each with its own answers in turn (the last
+/// repeats). A host's answers are `None` for a failed lookup.
+fn seed_names(c: &mut NodeConfig, names: Vec<NamedSeed>) {
+    use bqpcoin::net::seeds::SeedSpec;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    let mut table = HashMap::new();
+    c.seed_names = names
+        .into_iter()
+        .map(|(host, id, answers)| {
+            table.insert(host.to_string(), (Mutex::new(0usize), answers));
+            SeedSpec {
+                node_id: Some(id),
+                host: host.into(),
+                port: 1,
+            }
+        })
+        .collect();
+    c.seed_resolver = std::sync::Arc::new(move |s: &SeedSpec| {
+        let (n, answers) = &table[&s.host];
+        let mut n = n.lock().unwrap();
+        let i = (*n).min(answers.len() - 1);
+        *n += 1;
+        answers[i]
+            .clone()
+            .ok_or_else(|| std::io::Error::other("no answer"))
+    });
+}
+
+/// DNS moves seed A off endpoint X and seed B onto it: the pin X → A
+/// leaves with the answer that produced it, and the node reaches both.
+#[test]
+fn a_seed_endpoint_handed_to_another_seed_follows_the_answers() {
+    let sa = node("seed-hand-a");
+    let sb = node("seed-hand-b");
+    let x = sb.local_addr().unwrap();
+    let n = node_with("seed-hand-n", |c| {
+        c.target_outbound = 2;
+        c.seed_retry = Duration::from_millis(300);
+        seed_names(
+            c,
+            vec![
+                (
+                    "a.test",
+                    sa.node_id(),
+                    vec![Some(vec![x]), Some(vec![sa.local_addr().unwrap()])],
+                ),
+                ("b.test", sb.node_id(), vec![None, Some(vec![x])]),
+            ],
+        );
+    });
+    assert!(
+        eventually(|| has_peer(&n, sa.node_id())),
+        "A at its new address"
+    );
+    assert!(
+        eventually(|| has_peer(&n, sb.node_id())),
+        "B at X, once A's old pin is gone"
+    );
+}
+
+/// A configured (literal) pin wins over a seed name on a real conflict:
+/// the name's answer for that endpoint is skipped.
+#[test]
+fn a_configured_pin_wins_over_a_seed_name() {
+    let sb = node("seed-pin-b");
+    let x = sb.local_addr().unwrap();
+    let other = identity("seed-pin-other").address();
+    let n = node_with("seed-pin-n", |c| {
+        c.target_outbound = 1;
+        c.seed_retry = Duration::from_millis(300);
+        c.seeds = vec![(x, Some(sb.node_id()))];
+        seed_names(c, vec![("a.test", other, vec![Some(vec![x])])]);
+    });
+    assert!(eventually(|| has_peer(&n, sb.node_id())));
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(matches!(
+        n.connect(x, Some(other)),
+        Err(NodeError::PinConflict { .. })
+    ));
+}
+
 /// A restarted node reconnects to its previous outbound peers (anchors)
 /// and remembers verified addresses, without seeds or manual connects.
 #[test]

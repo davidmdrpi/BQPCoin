@@ -1089,7 +1089,13 @@ restart. **Every address** a name resolves to (several, or IPv6 and IPv4)
 is a candidate pinned to the seed's identity, each with its own retry, so
 a dead first answer doesn't block a live second one; one identity is
 dialled through one address at a time, and a second link to it would be
-refused as a duplicate anyway. Which list the node uses (`seeds::choose`,
+refused as a duplicate anyway. The identity pins a name's answers imply
+are rebuilt from each round's answers and published with its
+candidates, so a pin leaves with the answer that produced it: when DNS
+moves one seed off an endpoint and another onto it, the new one's
+identity is accepted there. Configured pins (`--seed` IP literals) last
+for the life of the configuration and win over DNS-derived ones; a name
+resolving to an endpoint pinned to another node has that answer skipped. Which list the node uses (`seeds::choose`,
 unit-tested with a non-empty default list):
 * no `--seed`: the network's defaults;
 * any `--seed`: those only, replacing the defaults;

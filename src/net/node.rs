@@ -570,14 +570,16 @@ struct Shared {
     /// Seeds may be dialled from this moment: at start for a node that
     /// knew no peers, after `seed_fallback_delay` otherwise.
     seeds_from: Instant,
-    /// Addresses the seed names last resolved to, with their pins.
-    seed_addrs: Mutex<Vec<(SocketAddr, Option<Address>)>>,
+    /// What the seed names last resolved to: their candidates and the pins
+    /// derived from them, replaced together on each resolution (so a pin
+    /// leaves with the answer that produced it).
+    seed_answers: Mutex<SeedAnswers>,
     /// When the seed names were last resolved, and whether that's running.
     seed_resolved: Mutex<Option<Instant>>,
     seed_resolving: AtomicBool,
-    /// Operator-configured identity pins, keyed by canonical endpoint
-    /// (including the addresses pinned seed names resolve to).
-    pins: Mutex<HashMap<SocketAddr, Address>>,
+    /// Operator-configured identity pins, keyed by canonical endpoint, for
+    /// the life of the configuration. They win over DNS-derived ones.
+    pins: HashMap<SocketAddr, Address>,
     /// Handshake challenges and admitted first messages (anti-DoS).
     admission: handshake::Admission,
     local_addr: Option<SocketAddr>,
@@ -640,6 +642,15 @@ fn load_anchors(path: &Path) -> Vec<PeerAddr> {
 }
 
 impl Shared {
+    /// The identity pinned for `ep`: configured first, then the current
+    /// seed-name answers.
+    fn pin(&self, ep: &SocketAddr) -> Option<Address> {
+        self.pins
+            .get(ep)
+            .copied()
+            .or_else(|| self.seed_answers.lock().unwrap().pins.get(ep).copied())
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap()
     }
@@ -1960,7 +1971,7 @@ fn dial(
         return Err(NodeError::ShuttingDown);
     }
     let addr = canonical_endpoint(addr);
-    let pin = shared.pins.lock().unwrap().get(&addr).copied();
+    let pin = shared.pin(&addr);
     let expected = match (pin.as_ref(), requested) {
         // The operator asked for one identity and configured another.
         (Some(pin), Requested::Explicit(Some(req))) if *pin != req => {
@@ -1994,9 +2005,7 @@ fn dial(
 fn note_dial_failure(shared: &Shared, addr: SocketAddr, err: &NodeError) {
     if let NodeError::Handshake(HandshakeError::UnexpectedPeer { got, .. }) = err {
         let ep = canonical_endpoint(addr);
-        if !shared.pins.lock().unwrap().contains_key(&ep)
-            && shared.addrs.lock().unwrap().correct_claim(&ep, **got)
-        {
+        if shared.pin(&ep).is_none() && shared.addrs.lock().unwrap().correct_claim(&ep, **got) {
             log!(shared, "corrected a false identity claim for {ep}");
         }
     }
@@ -2096,7 +2105,15 @@ fn next_dial(shared: &Arc<Shared>) -> Option<(SocketAddr, Option<Address>, ConnK
     }
     resolve_seed_names(shared);
     let mut candidates = shared.config.seeds.clone();
-    candidates.extend(shared.seed_addrs.lock().unwrap().iter().copied());
+    candidates.extend(
+        shared
+            .seed_answers
+            .lock()
+            .unwrap()
+            .candidates
+            .iter()
+            .copied(),
+    );
     // One dial per identity at a time: a seed reachable at several
     // addresses (IPv6 and IPv4, say) is tried through one of them.
     let busy: HashSet<Address> = {
@@ -2121,6 +2138,14 @@ fn next_dial(shared: &Arc<Shared>) -> Option<(SocketAddr, Option<Address>, ConnK
     None
 }
 
+/// One round of seed-name answers: dial candidates and the identity pins
+/// they imply, published together.
+#[derive(Default)]
+struct SeedAnswers {
+    candidates: Vec<(SocketAddr, Option<Address>)>,
+    pins: HashMap<SocketAddr, Address>,
+}
+
 /// Resolve the seed names in the background, if due (never yet, or
 /// `seed_retry` since the last time) and not already running. Each
 /// resolution replaces the last; a name that fails is logged and tried
@@ -2139,15 +2164,21 @@ fn resolve_seed_names(shared: &Arc<Shared>) {
     drop(last);
     let sh = shared.clone();
     thread::spawn(move || {
-        let mut found = vec![];
+        // Built from scratch from this round's answers: a pin derived from
+        // an address a name no longer resolves to is gone with it.
+        let mut answers = SeedAnswers::default();
         for spec in &sh.config.seed_names {
             match (sh.config.seed_resolver)(spec) {
                 Ok(addrs) => {
                     for a in addrs {
                         let ep = canonical_endpoint(a);
                         if let Some(id) = spec.node_id {
-                            let mut pins = sh.pins.lock().unwrap();
-                            if pins.get(&ep).is_some_and(|p| *p != id) {
+                            let taken = sh
+                                .pins
+                                .get(&ep)
+                                .or_else(|| answers.pins.get(&ep))
+                                .is_some_and(|p| *p != id);
+                            if taken {
                                 log!(
                                     sh,
                                     "seed {}: {ep} is pinned to another node; skipped",
@@ -2155,17 +2186,17 @@ fn resolve_seed_names(shared: &Arc<Shared>) {
                                 );
                                 continue;
                             }
-                            pins.insert(ep, id);
+                            answers.pins.insert(ep, id);
                         }
-                        if !found.contains(&(ep, spec.node_id)) {
-                            found.push((ep, spec.node_id));
+                        if !answers.candidates.contains(&(ep, spec.node_id)) {
+                            answers.candidates.push((ep, spec.node_id));
                         }
                     }
                 }
                 Err(e) => log!(sh, "seed {}:{} not resolved: {e}", spec.host, spec.port),
             }
         }
-        *sh.seed_addrs.lock().unwrap() = found;
+        *sh.seed_answers.lock().unwrap() = answers;
         sh.seed_resolving.store(false, Ordering::SeqCst);
     });
 }
@@ -2359,10 +2390,10 @@ impl Node {
             anchors: Mutex::new(anchors),
             seed_tries: Mutex::new(HashMap::new()),
             seeds_from,
-            seed_addrs: Mutex::new(vec![]),
+            seed_answers: Mutex::new(SeedAnswers::default()),
             seed_resolved: Mutex::new(None),
             seed_resolving: AtomicBool::new(false),
-            pins: Mutex::new(pins),
+            pins,
             admission: handshake::Admission::new(),
             local_addr,
             tx_encodings: Mutex::new(HashMap::new()),
