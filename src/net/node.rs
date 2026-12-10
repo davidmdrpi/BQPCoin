@@ -129,6 +129,9 @@ const MAX_ANCHORS: usize = 2;
 const PEERS_SAVE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const MEMPOOL_SAVE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const SEED_RETRY: Duration = Duration::from_secs(60);
+/// A local miner rebuilds its block template at least this often, to pick
+/// up transactions that arrived since (and at once on a new tip).
+pub const TEMPLATE_REFRESH: Duration = Duration::from_secs(30);
 /// Default of [`NodeConfig::seed_fallback_delay`].
 pub const SEED_FALLBACK_DELAY: Duration = Duration::from_secs(30);
 
@@ -556,6 +559,11 @@ struct Shared {
     next_id: AtomicU64,
     handshakes: AtomicUsize,
     shutdown: AtomicBool,
+    /// Bumped at every new tip, so a miner sees it between evaluations
+    /// without taking the state lock.
+    tip_epoch: AtomicU64,
+    /// The local miner's scratchpad, reused across blocks and templates.
+    miner_scratch: Mutex<Option<crate::pow::Scratchpad>>,
     /// Headers submitted for PoW verification (for tests).
     pow_headers: AtomicU64,
     addrs: Mutex<AddrBook>,
@@ -1609,6 +1617,7 @@ impl PeerCtx {
             let r = st.chain.submit_block(block, Some(now_secs()));
             if let Ok(Accepted::NewTip { .. }) = r {
                 entered = st.on_new_tip();
+                sh.tip_epoch.fetch_add(1, Ordering::SeqCst);
                 sh.changed.notify_all();
             }
             r
@@ -2379,6 +2388,8 @@ impl Node {
             next_id: AtomicU64::new(1),
             handshakes: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
+            tip_epoch: AtomicU64::new(0),
+            miner_scratch: Mutex::new(None),
             pow_headers: AtomicU64::new(0),
             addrs: Mutex::new(book),
             dialing: Mutex::new(HashMap::new()),
@@ -2569,15 +2580,49 @@ impl Node {
     /// announce it. Intended for regtest: it searches nonces until it
     /// succeeds.
     pub fn mine_block(&self, reward_to: Address) -> Result<Hash512, ChainError> {
-        if self.shared.shutdown.load(Ordering::SeqCst) {
-            return Err(ChainError::ShuttingDown);
-        }
-        let mut block = {
-            let st = self.shared.lock();
-            crate::miner::build_template(&st.chain, &st.mempool, reward_to, now_secs())
+        self.mine_block_until(reward_to, &|| false)
+    }
+
+    /// Mine one block, checking before **every** PoW evaluation whether to
+    /// give up or start over:
+    /// * `stop()` or shutdown: give up (`ChainError::ShuttingDown`), within
+    ///   one evaluation;
+    /// * a new tip (from a peer, or another local submission): build a new
+    ///   template on it, so no work goes on a stale parent;
+    /// * [`TEMPLATE_REFRESH`] since the template was built: build a new one,
+    ///   picking up transactions that arrived meanwhile.
+    ///
+    /// One scratchpad is reused across templates and calls.
+    pub fn mine_block_until(
+        &self,
+        reward_to: Address,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Hash512, ChainError> {
+        let sh = &self.shared;
+        let mut scratch = sh.miner_scratch.lock().unwrap().take().unwrap_or_default();
+        let stopped = || stop() || sh.shutdown.load(Ordering::SeqCst);
+        let res = loop {
+            if stopped() {
+                break Err(ChainError::ShuttingDown);
+            }
+            let epoch = sh.tip_epoch.load(Ordering::SeqCst);
+            let mut block = {
+                let st = sh.lock();
+                crate::miner::build_template(&st.chain, &st.mempool, reward_to, now_secs())
+            };
+            let built = Instant::now();
+            let found =
+                crate::miner::mine_until(&mut block, &sh.config.params.pow, &mut scratch, || {
+                    stopped()
+                        || sh.tip_epoch.load(Ordering::SeqCst) != epoch
+                        || built.elapsed() >= TEMPLATE_REFRESH
+                });
+            if found.is_some() {
+                break self.submit_block(block);
+            }
         };
-        crate::miner::mine(&mut block, &self.shared.config.params.pow, u64::MAX);
-        self.submit_block(block)
+        *sh.miner_scratch.lock().unwrap() = Some(scratch);
+        res
     }
 
     /// Submit a block from outside the network (e.g. a local miner).
@@ -2594,6 +2639,7 @@ impl Node {
             let r = st.chain.submit_block(block, Some(now_secs()))?;
             if let Accepted::NewTip { .. } = r {
                 entered = st.on_new_tip();
+                self.shared.tip_epoch.fetch_add(1, Ordering::SeqCst);
                 self.shared.changed.notify_all();
             }
             r

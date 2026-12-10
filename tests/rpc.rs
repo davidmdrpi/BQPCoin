@@ -603,3 +603,37 @@ fn the_rpc_address_is_recorded_in_the_data_directory() {
     drop(rpc);
     assert!(rpc::read_rpc_addr(&d).is_err(), "removed at shutdown");
 }
+
+/// An RPC stop during an unfinished `generatetoaddress` search ends it
+/// within one PoW evaluation, not only between blocks: the call returns
+/// "shutting down" and the RPC drains promptly.
+#[test]
+fn rpc_shutdown_ends_an_unfinished_generatetoaddress() {
+    let mut params = Params::regtest();
+    params.genesis_target = 1; // no nonce meets it in a test's lifetime
+    let n = node_on("rpc-gen-stop", params);
+    let d = dir("rpc-gen-stop");
+    let mut rpc = Rpc::start(&n, &d);
+    let (addr, cookie) = (rpc.addr(), rpc::read_cookie(&d).unwrap());
+    let to = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"x")
+        .address()
+        .encode();
+    let call =
+        std::thread::spawn(move || rpc::call(addr, &cookie, "generatetoaddress", json!([1, to])));
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(!call.is_finished(), "still searching");
+    let t = std::time::Instant::now();
+    rpc.server.shutdown();
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        t.elapsed()
+    );
+    let r = call.join().unwrap();
+    assert!(
+        r.as_ref()
+            .is_err_and(|e| e.message.contains("shutting down")),
+        "{r:?}"
+    );
+    assert_eq!(n.tip().0, 0);
+}

@@ -715,13 +715,17 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
             let to = address(p.str(1, "address")?)?;
             let mut hashes = vec![];
             for _ in 0..n {
-                // Cancelled by shutdown between blocks.
+                // Cancelled by shutdown between blocks, and within one PoW
+                // evaluation during a search.
                 if ctx.shutdown.load(Ordering::SeqCst) {
                     return Err(err(codes::MISC, "shutting down"));
                 }
                 let h = node
-                    .mine_block(to)
-                    .map_err(|e| err(codes::MISC, format!("mining failed: {e}")))?;
+                    .mine_block_until(to, &|| ctx.shutdown.load(Ordering::SeqCst))
+                    .map_err(|e| match e {
+                        crate::chain::ChainError::ShuttingDown => err(codes::MISC, "shutting down"),
+                        e => err(codes::MISC, format!("mining failed: {e}")),
+                    })?;
                 hashes.push(h.to_hex());
             }
             Ok(json!(hashes))

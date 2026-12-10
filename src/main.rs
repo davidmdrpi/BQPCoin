@@ -472,8 +472,30 @@ fn run_node(args: &[String]) {
         }
     }
 
+    // --mine-to mines on its own thread, so the control loop below keeps
+    // answering a stop request during a search. The search itself checks
+    // for shutdown, and for a new tip, before every PoW evaluation.
+    let miner_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if let Some(to) = mine_to {
+        let node = node.clone();
+        let stop = miner_stop.clone();
+        std::thread::spawn(move || {
+            let stopped = || stop.load(std::sync::atomic::Ordering::SeqCst);
+            while !stopped() {
+                let t = Instant::now();
+                while !stopped() && t.elapsed() < Duration::from_secs(mine_every) {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                match node.mine_block_until(to, &stopped) {
+                    Ok(_) => {}
+                    Err(bqpcoin::chain::ChainError::ShuttingDown) => break,
+                    Err(e) => warn!("mining failed: {e}"),
+                }
+            }
+        });
+    }
+
     let mut last_status = Instant::now() - Duration::from_secs(3600);
-    let mut last_mine = Instant::now();
     loop {
         std::thread::sleep(Duration::from_millis(200));
         // A clean stop (Ctrl-C, SIGTERM, or the `stop` RPC): the RPC stops
@@ -484,6 +506,7 @@ fn run_node(args: &[String]) {
             || rpc.as_ref().is_some_and(|r| r.stop_requested())
         {
             say!("stopping");
+            miner_stop.store(true, std::sync::atomic::Ordering::SeqCst);
             if let Some(mut r) = rpc.take() {
                 r.shutdown();
             }
@@ -496,14 +519,6 @@ fn run_node(args: &[String]) {
                     warn!("saving the mempool failed: {e}");
                     std::process::exit(1);
                 }
-            }
-        }
-        if let Some(to) = mine_to
-            && last_mine.elapsed() >= Duration::from_secs(mine_every)
-        {
-            last_mine = Instant::now();
-            if let Err(e) = node.mine_block(to) {
-                warn!("mining failed: {e}");
             }
         }
         if last_status.elapsed() >= Duration::from_secs(10) {

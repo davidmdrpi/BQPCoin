@@ -242,6 +242,7 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `tests/wallet_file.rs` | The wallet file: round trip, locked wallets, passphrases, nothing secret in the clear, tampering, sections bound to their wallet, saving, unlock checks |
 | `tests/mempool.rs` | The mempool file and budget: round trip in order, transactions invalid since saving skipped, bad files refused whole, eviction by fee rate |
 | `tests/node_mempool.rs` | A restarted node reloading its pool and announcing it to a reconnecting peer; a damaged file ignored; peers that are behind, far behind or short of maturity still getting payments; more announced than remembered recovered with `GetPool` |
+| `tests/node_mining.rs` | Mining stopped by shutdown or a stop request during an unfinished search, and moved onto a new tip that arrives mid-search |
 | `tests/node_lifecycle.rs` | The binary: `stop` and SIGTERM saving the pool for the next start; a node with its output closed keeps running; the seed choice (defaults, `--seed`, `--no-default-seeds`) reported |
 | `tests/rpc.rs` | The RPC: the cookie, errors, loopback only (server and client), unauthenticated bodies never read, the wallet's lock cycle (renewal needs the passphrase) and restart, payments in a row, the mainnet default scheme, restoring later addresses, rescanning after sync, a restored wallet's next address inside the next restore's gap, retrying a failed stateful creation, three nodes co-signing |
 | `tests/claim_tool.rs` | The claim tool: WIF vectors, snapshot files, a key's entries in every format, claims accepted |

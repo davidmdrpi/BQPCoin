@@ -1338,14 +1338,13 @@ A node with a data directory keeps its pool in `<datadir>/mempool.dat`:
 * **A clean stop** (Ctrl-C or SIGTERM on Linux, or the `stop` RPC) runs in
   one order, owned by `Node::shutdown`: the RPC first (no new connections,
   open ones closed and drained; a `generatetoaddress` in progress stops
-  between blocks), then admission stops (checked under the state lock,
+  within one PoW evaluation), then admission stops (checked under the state lock,
   for transactions and for blocks, local or from peers, so neither the
   pool nor the chain changes after), peers are disconnected
   and the node's threads joined, then **one** final mempool save, then
   the chain database is closed. A failed final save is an error exit
   (status 1). The signal handler only sets an atomic flag (the code
-  base's second `unsafe`), which the main loop checks every 200 ms; a
-  regtest `--mine-to` search in progress finishes first. A node killed
+  base's second `unsafe`), which the main loop checks every 200 ms. A node killed
   otherwise loses at most the last ten minutes of its pool; the chain
   database is crash-safe regardless.
 * **Output:** the node's status lines and its `--verbose` log ignore a
@@ -1379,6 +1378,31 @@ below that) and starting again on a consistent chain, and a
 node started, or restarted verbose, with its output closed keeps
 running). Each guarantee's
 test fails without it (checked by mutation).
+
+### Local mining **[built]**
+
+`--mine-to` mines on its own thread, so the node's control loop answers
+a stop request during a search. Every search (`Node::mine_block_until`,
+used by `--mine-to`, `generatetoaddress` and `Node::mine_block`) checks
+before **every** PoW evaluation, so at mainnet's calibration (~176 ms
+per evaluation, a search averaging minutes) it reacts within one:
+* **shutdown, or the caller's stop request** (`generatetoaddress` passes
+  the RPC's shutdown flag): the search is abandoned and nothing is
+  submitted;
+* **a new tip** (from a peer, or another local submission; the node bumps
+  an atomic tip counter, so the check takes no lock): the template is
+  rebuilt on it, so no work goes on a stale parent;
+* **`TEMPLATE_REFRESH`** (30 s) since the template was built: it is
+  rebuilt, picking up transactions that arrived meanwhile.
+
+One 8 MiB scratchpad is reused across templates and blocks rather than
+allocated per search. *Tests:* `tests/node_mining.rs` (shutdown and a
+stop request each ending a search no nonce could finish, within seconds
+and with nothing submitted; a competing block submitted during a search
+moving the miner onto it, the block it finds extending the new tip);
+`tests/rpc.rs` (an RPC shutdown ending an unfinished `generatetoaddress`
+promptly, the call answered "shutting down"); `tests/node_lifecycle.rs`
+(a `--mine-to` node mining, answering its RPC and stopping cleanly).
 
 ## 6. Migrating BTC value: claim proofs **[in progress]**
 

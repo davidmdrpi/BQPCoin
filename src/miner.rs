@@ -63,3 +63,14 @@ pub fn build_template(chain: &Chain, mempool: &Mempool, reward_to: Address, time
 pub fn mine(block: &mut Block, pow: &PowParams, max_tries: u64) -> Option<u64> {
     mine_header(&mut block.header, pow, max_tries)
 }
+
+/// [`mine`] with a reused scratchpad, checking `stop` before every PoW
+/// evaluation (see [`crate::pow::mine_header_until`]).
+pub fn mine_until(
+    block: &mut Block,
+    pow: &PowParams,
+    scratch: &mut crate::pow::Scratchpad,
+    stop: impl FnMut() -> bool,
+) -> Option<u64> {
+    crate::pow::mine_header_until(&mut block.header, pow, scratch, stop)
+}
