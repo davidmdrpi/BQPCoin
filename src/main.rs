@@ -601,17 +601,39 @@ mod client {
             ))
         });
         // --rpc if given, else where the node recorded its RPC in the data
-        // directory, else the network's default.
+        // directory. A missing, unreadable or malformed record is an error,
+        // never a guess at a default port: another node's listener there
+        // would receive this cookie and the request.
         let addr = match a.flags.get("--rpc") {
             Some(spec) => spec
                 .to_socket_addrs()
                 .ok()
                 .and_then(|mut x| x.next())
                 .unwrap_or_else(|| die(format!("cannot resolve {spec}"))),
-            None => rpc::read_rpc_addr(&datadir)
-                .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], params.default_port + 1))),
+            None => rpc::read_rpc_addr(&datadir).unwrap_or_else(|e| {
+                die(format!(
+                    "cannot read the node's RPC address from {} ({e}); is the node running \
+                     with this --datadir? (--rpc HOST:PORT overrides)",
+                    datadir.join(rpc::RPC_ADDR_FILE).display()
+                ))
+            }),
         };
-        Conn { addr, cookie }
+        let conn = Conn { addr, cookie };
+        // The node must be on the network asked for (regtest unless
+        // --network says otherwise) before anything is sent to it.
+        let info = rpc::call(addr, &conn.cookie, "getinfo", json!([])).unwrap_or_else(|e| {
+            die(format!(
+                "cannot reach the node's RPC at {addr} (is the node running?): {} (code {})",
+                e.message, e.code
+            ))
+        });
+        if info["network"].as_str() != Some(params.network) {
+            die(format!(
+                "the node at {addr} is on {}, not {}: pass --network to match",
+                info["network"], params.network
+            ));
+        }
+        conn
     }
 
     fn pos(a: &Args, i: usize, what: &str) -> String {

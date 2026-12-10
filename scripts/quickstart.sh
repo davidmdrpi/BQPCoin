@@ -33,10 +33,10 @@ start() {
     "$BIN" node --datadir "$dir" "$@" >"$dir.log" 2>&1 &
     PIDS+=($!)
     PID_OF[$dir]=$!
-    # The RPC is up once the node has recorded its address (a stale one is
-    # removed when the node stops).
+    # Up once it has recorded its RPC address (removed when a node stops)
+    # and printed its identity, which comes after.
     for _ in $(seq 100); do
-        [ -s "$dir/rpc.addr" ] && return 0
+        [ -s "$dir/rpc.addr" ] && grep -q '^node id' "$dir.log" && return 0
         sleep 0.2
     done
     cat "$dir.log" >&2
