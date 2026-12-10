@@ -542,6 +542,12 @@ fn a_restored_wallets_next_address_is_inside_the_next_restores_gap() {
         rpcs[1].ok("restorewallet", json!([seed, "pass"]))["keys"],
         20
     );
+    // Locked, it issues nothing, not even keys it has already derived.
+    for m in ["getnewaddress", "newpolicykey"] {
+        for _ in 0..3 {
+            assert_eq!(rpcs[1].code(m, json!([])), codes::WALLET_LOCKED, "{m}");
+        }
+    }
     rpcs[1].ok("walletpassphrase", json!(["pass", 600]));
     assert_eq!(rpcs[1].ok("getnewaddress", json!([])), index1);
     let mut rpcs = rpcs;

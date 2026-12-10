@@ -383,7 +383,8 @@ are clients of it.
   the sealing key dropped and zeroed). The passphrase is checked every
   time, so a wrong one can't extend an unlocked session either. While locked, anything needing the
   seed (new keys, signing, preimages, the seed itself) returns
-  `WalletLocked`; a descriptor whose keys the wallet already has imports
+  `WalletLocked`, and so does handing out a key: even one discovery has
+  already derived is issued only by an unlocked wallet; a descriptor whose keys the wallet already has imports
   and saves while locked.
 * **Stateful wallets.** `createwallet` with the `hybrid` scheme creates the
   wallet's one-time signing state (`<datadir>/wallet.signing-state`) with

@@ -360,6 +360,9 @@ impl Wallet {
     /// Derive the next key. SLH-DSA keys are stateless and may be reused
     /// safely, but fresh addresses are still better for privacy.
     pub fn new_address(&mut self) -> Result<Address, WalletError> {
+        // Handing out a key needs the wallet unlocked, even one already
+        // derived (discovery's lookahead): a locked wallet issues nothing.
+        self.secrets()?;
         let index = self.next_index;
         self.derive(index)?;
         self.issued(index);
@@ -393,6 +396,7 @@ impl Wallet {
     /// A fresh key to contribute to a policy, with its origin for the
     /// descriptor.
     pub fn new_policy_key(&mut self) -> Result<(PublicKey, KeyOrigin), WalletError> {
+        self.secrets()?;
         let index = self.next_index;
         self.derive(index)?;
         self.issued(index);
