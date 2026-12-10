@@ -25,7 +25,7 @@ nothing but SHAKE256:
 | P2P transport | FrodoKEM-976 ⊕ HQC-192 ephemeral KEM, SLH-DSA node identities, ChaCha20-Poly1305 records, header-first sync |
 | Peer discovery | Identity-pinned address gossip, keyed new/tried address book (eclipse-resistant), one outbound per network group (IPv4 /16, IPv6 /32), persisted anchors, block-relay-only and feeler connections, diversity-based inbound eviction |
 | Commitments | Domain-separated Merkle trees (no CVE-2012-2459 duplication) |
-| Claim proofs (in progress) | Zero-knowledge STARKs (Plonky3, hiding FRI) over hash-only commitments (Keccak-f, SHAKE256 transcript). 128 bits by Plonky3's conjectured estimate (default profile) or proven estimate (tested `proven-128` profile). SHA-256, RIPEMD-160, HASH160 and secp256k1 gadgets built; claims for every never-exposed format: compressed-key P2PKH / P2WPKH (HASH160(compress(k·G)) = h), P2SH-P2WPKH (a nested HASH160 of the redeem script) and uncompressed-key P2PKH (two chained SHA-256 blocks); enforced by consensus as claim transactions against a snapshot root |
+| Claim proofs | Zero-knowledge STARKs (Plonky3, hiding FRI) over hash-only commitments (Keccak-f, SHAKE256 transcript). 128 bits by Plonky3's conjectured estimate (default profile) or proven estimate (tested `proven-128` profile). SHA-256, RIPEMD-160, HASH160 and secp256k1 gadgets built; claims for every never-exposed format: compressed-key P2PKH / P2WPKH (HASH160(compress(k·G)) = h), P2SH-P2WPKH (a nested HASH160 of the redeem script) and uncompressed-key P2PKH (two chained SHA-256 blocks); enforced by consensus as claim transactions against a snapshot root |
 
 **Signature-scheme agility.** An address commits to `(scheme ‖ public key)`,
 and the scheme byte is only revealed when the output is spent. The scheme
@@ -70,7 +70,7 @@ an output can never be reinterpreted under a different parameter set.
   and which primitives fall or survive against each.
 * **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**: the design (consensus
   signatures, PoW and its Grover cost model, P2P transport, BTC migration
-  by seed proof), v0.1 parameters, open decisions and research problems.
+  by key-possession proof), v0.1 parameters, open decisions and research problems.
 
 ## Quick start
 
@@ -97,37 +97,86 @@ cargo run --release -- keygen
 cargo run --release -- pow-bench
 ```
 
-Run a small local network. Start a mining node first; it prints its `node id`:
+Run a small local network: two nodes, a payment between their wallets,
+and a restart. [`scripts/quickstart.sh`](scripts/quickstart.sh) runs
+exactly these steps from empty data directories, and CI runs it. Build
+first (`cargo build --release`), then use the binary directly. The
+passphrase comes from `BQPCOIN_PASSPHRASE` here; leave it unset to be
+asked on standard input.
 
 ```bash
-cargo run --release -- node --listen 127.0.0.1:19444 --datadir ./node-a --mine-to <bqp1… address from keygen> --mine-every 5
+export BQPCOIN_PASSPHRASE='choose a passphrase'
 ```
 
-With `--datadir`, the chain, node identity and address book survive
-restarts, including a crash, and the mempool survives a clean stop
-(Ctrl-C, SIGTERM or `rpc stop`; it is also saved every ten minutes). Then, in another terminal, start a second
-node that uses the first as its seed (pinned to its identity). Further
-nodes started the same way discover each other automatically:
+Start node A. It prints its `node id`, and serves its RPC on the P2P port
++ 1 (19445), recording the address in its data directory, where the
+wallet commands find it:
 
 ```bash
-cargo run --release -- node --listen 127.0.0.1:19445 --datadir ./node-b --seed <node id>@127.0.0.1:19444
+target/release/bqpcoin node --listen 127.0.0.1:19444 --datadir ./node-a
 ```
 
-A node with `--datadir` also serves its RPC (on the P2P port + 1) and
-keeps a wallet there, encrypted under a passphrase (ARCHITECTURE §2c).
-The wallet subcommands talk to it, given the node's data directory:
+In another terminal, give A a wallet and mine 5 blocks to it (regtest
+coinbases mature after 2 blocks):
 
 ```bash
-cargo run --release -- wallet create --datadir ./node-a
-```
-
-```bash
-cargo run --release -- wallet unlock 600 --datadir ./node-a
+target/release/bqpcoin wallet create --datadir ./node-a
 ```
 
 ```bash
-cargo run --release -- send <bqp1… address> 1.5 --datadir ./node-a
+target/release/bqpcoin wallet unlock 600 --datadir ./node-a
 ```
+
+```bash
+target/release/bqpcoin wallet address --datadir ./node-a
+```
+
+```bash
+target/release/bqpcoin rpc generatetoaddress 5 <A's address> --datadir ./node-a
+```
+
+Start node B on its own ports (P2P 19446, RPC 19447), with A as its seed,
+pinned to A's identity:
+
+```bash
+target/release/bqpcoin node --listen 127.0.0.1:19446 --datadir ./node-b --seed <A's node id>@127.0.0.1:19444
+```
+
+Give B a wallet and an address:
+
+```bash
+target/release/bqpcoin wallet create --datadir ./node-b
+```
+
+```bash
+target/release/bqpcoin wallet unlock 60 --datadir ./node-b
+```
+
+```bash
+target/release/bqpcoin wallet address --datadir ./node-b
+```
+
+A pays B 1.5 BQP, and a block confirms it:
+
+```bash
+target/release/bqpcoin send <B's address> 1.5 --datadir ./node-a
+```
+
+```bash
+target/release/bqpcoin rpc generatetoaddress 1 <A's address> --datadir ./node-a
+```
+
+B's balance, in base units (1 BQP = 10^8), is then 150000000:
+
+```bash
+target/release/bqpcoin wallet balance --datadir ./node-b
+```
+
+Stop both nodes (`rpc stop`, Ctrl-C or SIGTERM) and start them again with
+the same commands: the chain, wallets, node identities, address book and
+mempool survive, and B's balance is still 150000000. Further nodes
+started like B discover each other automatically. A long-running node
+can mine on its own with `--mine-to <address> --mine-every SECS`.
 
 `descriptor` and `partial` do policies and co-signing, `claim` proves
 claims of BTC snapshot outputs from a WIF key, and `rpc METHOD` reaches

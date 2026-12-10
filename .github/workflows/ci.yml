@@ -4,7 +4,7 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -14,3 +14,6 @@ jobs:
       # Optimised builds have hit an LLVM miscompilation before (see
       # .cargo/config.toml), so the suite also runs in release mode.
       - run: cargo test --release
+      # The README's two-node quick start, end to end from empty data
+      # directories (uses the release binary the step above built).
+      - run: cargo build --release && scripts/quickstart.sh

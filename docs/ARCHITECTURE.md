@@ -350,7 +350,11 @@ are clients of it.
 
 * **Transport and access.** JSON-RPC 1.0-style requests (positional
   params) over HTTP/1.1 `POST`, on **loopback addresses only** (default
-  port: the P2P port + 1). Each request is authenticated with HTTP Basic
+  port: the node's own P2P port + 1, so nodes given distinct `--listen`
+  ports get distinct RPC ports; an ephemeral P2P port gets an ephemeral
+  RPC port). The node records the address in `<datadir>/rpc.addr` while
+  it runs, and the client, given `--datadir`, finds it there (`--rpc`
+  overrides). Each request is authenticated with HTTP Basic
   against a random cookie the node writes owner-only to
   `<datadir>/rpc.cookie` at start and removes at shutdown, compared in
   constant time; whoever can read the data directory can drive the node.
@@ -424,7 +428,7 @@ are clients of it.
   a second payment before the first confirms uses other coins instead of
   signing a conflict (which, for a stateful wallet, would spend a
   one-time leaf for nothing).
-* **Methods.** Node: `getinfo`, `stop` (a clean shutdown), `sendrawtransaction`, `getrawmempool`,
+* **Methods.** Node: `getinfo`, `getblockcount`, `stop` (a clean shutdown), `sendrawtransaction`, `getrawmempool`,
   `generatetoaddress` (regtest only). Wallet: `createwallet` (returns the
   seed once, to back up), `restorewallet` (seed, passphrase, scheme,
   `keys`), `walletpassphrase`, `walletlock`, `getwalletinfo`,

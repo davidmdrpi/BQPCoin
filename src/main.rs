@@ -3,13 +3,7 @@ use bqpcoin::*;
 use std::time::Instant;
 
 fn parse_scheme(s: &str) -> Option<SigScheme> {
-    match s {
-        "128f" => Some(SigScheme::SlhDsaShake128f),
-        "128s" => Some(SigScheme::SlhDsaShake128s),
-        "192s" => Some(SigScheme::SlhDsaShake192s),
-        "256s" => Some(SigScheme::SlhDsaShake256s),
-        _ => None,
-    }
+    SigScheme::from_short_name(s)
 }
 
 fn usage() -> ! {
@@ -17,8 +11,8 @@ fn usage() -> ! {
         "bqpcoin — a hash-based post-quantum blockchain (assumes P = BQP)
 
 USAGE:
-    bqpcoin demo   [--scheme 128f|128s|192s|256s] [--blocks N]
-    bqpcoin keygen [--scheme 128f|128s|192s|256s]
+    bqpcoin demo   [--scheme 128f|128s|192s|256s|hybrid] [--blocks N]
+    bqpcoin keygen [--scheme 128f|128s|192s|256s|hybrid]
     bqpcoin params
     bqpcoin pow-bench [--evals N]
     bqpcoin node   [--network regtest|main] [--listen HOST:PORT]
@@ -396,6 +390,7 @@ fn run_node(args: &[String]) {
             .as_deref()
             .unwrap_or(&format!("127.0.0.1:{}", params.default_port)),
     ));
+    let requested_port = cfg.listen.map(|a| a.port()).unwrap_or(0);
     cfg.verbose = verbose;
     cfg.data_dir = datadir.clone();
     let peer_spec = |c: &str| -> (Option<Address>, SocketAddr) {
@@ -433,10 +428,19 @@ fn run_node(args: &[String]) {
     let node = std::sync::Arc::new(Node::start(cfg).expect("failed to start node"));
     install_stop_signals();
     let mut rpc = datadir.as_ref().map(|d| {
+        // By default the RPC takes the port after the P2P one, so nodes
+        // given distinct --listen ports get distinct RPC ports too (an
+        // ephemeral P2P port gets an ephemeral RPC port). The address is
+        // recorded in the data directory, where the client finds it.
+        let p2p_port = node.local_addr().map(|a| a.port()).unwrap_or(0);
+        let rpc_port = match requested_port {
+            0 => 0,
+            _ => p2p_port.checked_add(1).unwrap_or(0),
+        };
         let listen = resolve(
             rpc_listen
                 .as_deref()
-                .unwrap_or(&format!("127.0.0.1:{}", params.default_port + 1)),
+                .unwrap_or(&format!("127.0.0.1:{rpc_port}")),
         );
         let server = bqpcoin::rpc::RpcServer::start(
             node.clone(),
@@ -596,16 +600,17 @@ mod client {
                 datadir.display()
             ))
         });
-        let spec = a
-            .flags
-            .get("--rpc")
-            .cloned()
-            .unwrap_or_else(|| format!("127.0.0.1:{}", params.default_port + 1));
-        let addr = spec
-            .to_socket_addrs()
-            .ok()
-            .and_then(|mut x| x.next())
-            .unwrap_or_else(|| die(format!("cannot resolve {spec}")));
+        // --rpc if given, else where the node recorded its RPC in the data
+        // directory, else the network's default.
+        let addr = match a.flags.get("--rpc") {
+            Some(spec) => spec
+                .to_socket_addrs()
+                .ok()
+                .and_then(|mut x| x.next())
+                .unwrap_or_else(|| die(format!("cannot resolve {spec}"))),
+            None => rpc::read_rpc_addr(&datadir)
+                .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], params.default_port + 1))),
+        };
         Conn { addr, cookie }
     }
 

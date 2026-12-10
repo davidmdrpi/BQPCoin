@@ -581,3 +581,25 @@ fn a_restored_wallets_next_address_is_inside_the_next_restores_gap() {
         let _ = std::fs::remove_dir_all(d);
     }
 }
+
+/// The node records where its RPC listens in the data directory, for as
+/// long as it runs, so a client given only the directory finds it; and
+/// `getblockcount` reports the tip height.
+#[test]
+fn the_rpc_address_is_recorded_in_the_data_directory() {
+    let n = node("rpc-addr");
+    let d = dir("rpc-addr");
+    let rpc = Rpc::start(&n, &d);
+    assert_eq!(rpc::read_rpc_addr(&d).unwrap(), rpc.addr());
+    assert_eq!(rpc.ok("getblockcount", json!([])), json!(0));
+    mine(
+        &n,
+        &KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"x")
+            .address()
+            .encode(),
+        2,
+    );
+    assert_eq!(rpc.ok("getblockcount", json!([])), json!(2));
+    drop(rpc);
+    assert!(rpc::read_rpc_addr(&d).is_err(), "removed at shutdown");
+}
