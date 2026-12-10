@@ -174,7 +174,7 @@ fn a_refreshed_template_resumes_its_nonce() {
     std::thread::sleep(Duration::from_millis(500)); // about 12 refreshes
     stop.store(true, Ordering::SeqCst);
     assert!(search.join().unwrap().is_err());
-    let (evals, resume) = n.mining_progress();
+    let (evals, resume) = n.mining_progress(&to());
     let resume = resume.expect("stopped mid-search");
     assert!(evals > 0);
     assert_eq!(resume.time, 4_000_000_001);
@@ -182,4 +182,55 @@ fn a_refreshed_template_resumes_its_nonce() {
         resume.nonce, evals,
         "resumed at each refresh, never restarted"
     );
+}
+
+/// Two miners on one node, for different payouts, refreshing on the same
+/// fixed timestamp: each resumes its own search, neither restarting the
+/// other's at nonce 0.
+#[test]
+fn concurrent_miners_each_resume_their_own_search() {
+    let mut params = Params::regtest();
+    params.genesis_target = 1;
+    params.genesis_time = 4_000_000_000;
+    let n = node_with("mine-two", params, |c| {
+        c.template_refresh = Duration::from_millis(20)
+    });
+    let stop = Arc::new(AtomicBool::new(false));
+    let payouts: Vec<Address> = [b"pay-a", b"pay-b"]
+        .iter()
+        .map(|t| KeyPair::from_seed(SigScheme::SlhDsaShake128f, *t).address())
+        .collect();
+    let searches: Vec<_> = payouts
+        .iter()
+        .map(|&a| {
+            let (m, s) = (n.clone(), stop.clone());
+            std::thread::spawn(move || m.mine_block_until(a, &|| s.load(Ordering::SeqCst)))
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(500)); // ~25 refreshes each
+    stop.store(true, Ordering::SeqCst);
+    for s in searches {
+        assert!(s.join().unwrap().is_err());
+    }
+    for a in &payouts {
+        let (evals, resume) = n.mining_progress(a);
+        let resume = resume.expect("stopped mid-search");
+        assert!(evals > 0);
+        assert_eq!(resume.nonce, evals, "{a}: its own search, never restarted");
+    }
+}
+
+/// A zero refresh interval still tries a nonce per template, so mining
+/// makes progress (it used to rebuild templates forever).
+#[test]
+fn a_zero_refresh_interval_still_mines() {
+    let n = node_with("mine-zero", Params::regtest(), |c| {
+        c.template_refresh = Duration::ZERO
+    });
+    let m = n.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(m.mine_block(to())).unwrap());
+    let r = rx.recv_timeout(Duration::from_secs(30)).expect("mined");
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(n.tip().0, 1);
 }

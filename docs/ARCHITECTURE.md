@@ -1397,14 +1397,23 @@ per evaluation, a search averaging minutes) it reacts within one:
   A rebuilt header that differs from the last one only in its nonce (the
   same parent, transactions and timestamp, as when the chain's minimum
   timestamp is ahead of the clock) resumes at the next untried nonce
-  instead of searching the same ones again.
+  instead of searching the same ones again. Each search keeps that point
+  to itself, so two miners on one node (different payouts) can't restart
+  each other's searches. A refresh comes only after at least one nonce
+  per template, so even a zero interval makes progress. The template's
+  timestamp is the clock, but never below the chain's next minimum
+  (median time past + 1).
 
 A win is checked again before it is submitted: a stop request that came
 during the winning evaluation is honoured (nothing submitted), and the
 block is submitted only if its parent is still the active tip, checked
 under the same state lock submission takes. Otherwise the miner starts
 over on the new tip, so `generatetoaddress` never returns a side-branch
-block as one it generated.
+block as one it generated. The miner has just seen that exact header meet
+its target, so its PoW isn't evaluated again under the state lock (about
+176 ms at mainnet's calibration). At shutdown the `--mine-to` thread is
+told to stop (it gives up within one evaluation, or 100 ms of its wait
+between blocks) and joined before the RPC and the node stop.
 
 One 8 MiB scratchpad is reused across templates and blocks rather than
 allocated per search. *Tests:* `tests/node_mining.rs` (shutdown and a
@@ -1414,7 +1423,9 @@ moving the miner onto it, the block it finds extending the new tip; on a
 regtest variant where every nonce wins, a stop request during the
 winning evaluation submitting nothing, and a competing block arriving
 during it moving the miner onto it; across a dozen refreshes of a header
-held fixed, the next nonce equal to the evaluations run);
+held fixed, the next nonce equal to the evaluations run, and the same for
+each of two concurrent miners with different payouts; a zero refresh
+interval still mining a block);
 `tests/rpc.rs` (an RPC shutdown ending an unfinished `generatetoaddress`
 promptly, the call answered "shutting down"); `tests/node_lifecycle.rs`
 (a `--mine-to` node mining, answering its RPC and stopping cleanly).

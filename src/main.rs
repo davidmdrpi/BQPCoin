@@ -476,10 +476,11 @@ fn run_node(args: &[String]) {
     // answering a stop request during a search. The search itself checks
     // for shutdown, and for a new tip, before every PoW evaluation.
     let miner_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut miner = None;
     if let Some(to) = mine_to {
         let node = node.clone();
         let stop = miner_stop.clone();
-        std::thread::spawn(move || {
+        miner = Some(std::thread::spawn(move || {
             let stopped = || stop.load(std::sync::atomic::Ordering::SeqCst);
             while !stopped() {
                 let t = Instant::now();
@@ -492,7 +493,7 @@ fn run_node(args: &[String]) {
                     Err(e) => warn!("mining failed: {e}"),
                 }
             }
-        });
+        }));
     }
 
     let mut last_status = Instant::now() - Duration::from_secs(3600);
@@ -506,7 +507,13 @@ fn run_node(args: &[String]) {
             || rpc.as_ref().is_some_and(|r| r.stop_requested())
         {
             say!("stopping");
+            // The miner gives up within one PoW evaluation (or 100 ms of
+            // its wait between blocks); it is joined before the node stops,
+            // so nothing of it outlives the database.
             miner_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(m) = miner.take() {
+                let _ = m.join();
+            }
             if let Some(mut r) = rpc.take() {
                 r.shutdown();
             }

@@ -577,12 +577,10 @@ struct Shared {
     tip_epoch: AtomicU64,
     /// The local miner's scratchpad, reused across blocks and templates.
     miner_scratch: Mutex<Option<crate::pow::Scratchpad>>,
-    /// Where the last unfinished search stopped: its header, with the next
-    /// untried nonce. A rebuilt template with the same fields resumes there
-    /// rather than searching the same nonces again.
-    miner_resume: Mutex<Option<BlockHeader>>,
-    /// PoW evaluations the local miner has run.
-    miner_evals: AtomicU64,
+    /// Per payout address: PoW evaluations run, and where that search last
+    /// stopped (the header, with its next untried nonce). For diagnostics
+    /// only: each search resumes from its own local copy.
+    miner_progress: Mutex<HashMap<Address, (u64, Option<BlockHeader>)>>,
     /// Headers submitted for PoW verification (for tests).
     pow_headers: AtomicU64,
     addrs: Mutex<AddrBook>,
@@ -2409,8 +2407,7 @@ impl Node {
             shutdown: AtomicBool::new(false),
             tip_epoch: AtomicU64::new(0),
             miner_scratch: Mutex::new(None),
-            miner_resume: Mutex::new(None),
-            miner_evals: AtomicU64::new(0),
+            miner_progress: Mutex::new(HashMap::new()),
             pow_headers: AtomicU64::new(0),
             addrs: Mutex::new(book),
             dialing: Mutex::new(HashMap::new()),
@@ -2622,6 +2619,9 @@ impl Node {
         let sh = &self.shared;
         let mut scratch = sh.miner_scratch.lock().unwrap().take().unwrap_or_default();
         let stopped = || stop() || sh.shutdown.load(Ordering::SeqCst);
+        // Where this search last stopped, kept local to it: another miner on
+        // the node (another payout) can't take it or overwrite it.
+        let mut resume: Option<BlockHeader> = None;
         let res = loop {
             if stopped() {
                 break Err(ChainError::ShuttingDown);
@@ -2633,25 +2633,34 @@ impl Node {
             };
             // Same header as where the last search stopped (same parent,
             // transactions and timestamp): carry on from its next nonce.
-            if let Some(r) = sh.miner_resume.lock().unwrap().take()
+            if let Some(r) = resume.take()
                 && same_but_nonce(&r, &block.header)
             {
                 block.header.nonce = r.nonce;
             }
             let built = Instant::now();
             let refresh = sh.config.template_refresh;
+            let mut tried = 0u64;
             let found =
                 crate::miner::mine_until(&mut block, &sh.config.params.pow, &mut scratch, || {
+                    // A refresh comes only after at least one nonce, so even
+                    // a zero interval makes progress.
                     let give_up = stopped()
                         || sh.tip_epoch.load(Ordering::SeqCst) != epoch
-                        || built.elapsed() >= refresh;
+                        || (tried > 0 && built.elapsed() >= refresh);
                     if !give_up {
-                        sh.miner_evals.fetch_add(1, Ordering::Relaxed);
+                        tried += 1;
                     }
                     give_up
                 });
+            {
+                let mut p = sh.miner_progress.lock().unwrap();
+                let e = p.entry(reward_to).or_default();
+                e.0 += tried;
+                e.1 = found.is_none().then(|| block.header.clone());
+            }
             if found.is_none() {
-                *sh.miner_resume.lock().unwrap() = Some(block.header.clone());
+                resume = Some(block.header.clone());
                 continue;
             }
             // A stop request or a new tip may have come during the winning
@@ -2661,7 +2670,7 @@ impl Node {
                 break Err(ChainError::ShuttingDown);
             }
             let parent = block.header.prev;
-            match self.submit_block_on(block, Some(parent)) {
+            match self.submit_block_on(block, Some(parent), true) {
                 Ok(Some(h)) => break Ok(h),
                 Ok(None) => continue, // the tip moved: mine on the new one
                 Err(e) => break Err(e),
@@ -2671,30 +2680,37 @@ impl Node {
         res
     }
 
-    /// PoW evaluations the local miner has run, and where its last
-    /// unfinished search stopped (the header, with the next untried nonce).
+    /// For a payout address: PoW evaluations the local miner has run for
+    /// it, and where its last unfinished search stopped (the header, with
+    /// the next untried nonce).
     #[doc(hidden)]
-    pub fn mining_progress(&self) -> (u64, Option<BlockHeader>) {
-        (
-            self.shared.miner_evals.load(Ordering::SeqCst),
-            self.shared.miner_resume.lock().unwrap().clone(),
-        )
+    pub fn mining_progress(&self, reward_to: &Address) -> (u64, Option<BlockHeader>) {
+        self.shared
+            .miner_progress
+            .lock()
+            .unwrap()
+            .get(reward_to)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Submit a block from outside the network (e.g. a local miner).
     pub fn submit_block(&self, block: Block) -> Result<Hash512, ChainError> {
         Ok(self
-            .submit_block_on(block, None)?
+            .submit_block_on(block, None, false)?
             .expect("no parent required"))
     }
 
     /// [`submit_block`](Self::submit_block), but if `parent` is given and
     /// is no longer the active tip (checked under the state lock), nothing
-    /// is submitted and `Ok(None)` is returned.
+    /// is submitted and `Ok(None)` is returned. `pow_checked`: the local
+    /// miner just saw this exact header meet its target, so its PoW isn't
+    /// evaluated again under the state lock.
     fn submit_block_on(
         &self,
         block: Block,
         parent: Option<Hash512>,
+        pow_checked: bool,
     ) -> Result<Option<Hash512>, ChainError> {
         let hash = block.hash();
         let header = block.header.clone();
@@ -2707,6 +2723,9 @@ impl Node {
             }
             if parent.is_some_and(|p| p != st.chain.tip()) {
                 return Ok(None);
+            }
+            if pow_checked {
+                st.chain.mark_pow_verified([hash]);
             }
             let r = st.chain.submit_block(block, Some(now_secs()))?;
             if let Accepted::NewTip { .. } = r {
