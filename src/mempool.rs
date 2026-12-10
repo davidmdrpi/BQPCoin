@@ -366,23 +366,141 @@ impl Mempool {
                 .map_err(bad)?;
         }
         r.finish().map_err(bad)?;
-        // Then every transaction, before any is added: a bad one refuses
-        // the whole file, the pool untouched.
-        let mut r = Reader::new(entries);
-        r.array::<64>().map_err(bad)?;
-        r.count(1).map_err(bad)?;
-        let mut txs = Vec::new();
-        for _ in 0..n {
-            let raw = r.bytes().map_err(bad)?;
-            txs.push(Transaction::from_bytes(&raw).map_err(|_| LoadError::Corrupt("transaction"))?);
-        }
+        // Then every transaction decodes, each one dropped as soon as it
+        // has: a bad one refuses the whole file, the pool untouched, and no
+        // more than one decoded transaction is held at a time.
+        let decode_all = |add: &mut dyn FnMut(Transaction)| -> Result<(), LoadError> {
+            let mut r = Reader::new(entries);
+            r.array::<64>().map_err(bad)?;
+            r.count(1).map_err(bad)?;
+            for _ in 0..n {
+                let raw = r.bytes().map_err(bad)?;
+                add(Transaction::from_bytes(&raw).map_err(|_| LoadError::Corrupt("transaction"))?);
+            }
+            Ok(())
+        };
+        decode_all(&mut |_| {})?;
+        // Replayed from the same bytes, one at a time, through admission.
         let mut report = LoadReport::default();
-        for tx in txs {
-            match self.add(tx, chain) {
-                Ok(_) => report.accepted += 1,
-                Err(_) => report.rejected += 1,
+        decode_all(&mut |tx| match self.add(tx, chain) {
+            Ok(_) => report.accepted += 1,
+            Err(_) => report.rejected += 1,
+        })?;
+        Ok(report)
+    }
+}
+
+/// Transactions refused only because of where the chain is: an input not
+/// there yet (a peer announced its pool before we had its blocks), a
+/// coinbase not yet mature, a policy timelock not yet reached. They are
+/// kept, not dropped, and tried again at every new tip
+/// ([`Deferred::retry`]) until they enter the pool, fail for another
+/// reason, or expire. Bounded in bytes (the oldest go first) and in age.
+pub struct Deferred {
+    /// In arrival order: txid, transaction, size, the height it expires at.
+    txs: std::collections::VecDeque<(Hash512, Transaction, usize, u32)>,
+    ids: HashSet<Hash512>,
+    bytes: usize,
+    max_bytes: usize,
+}
+
+/// Deferred transactions' byte budget.
+pub const DEFERRED_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Blocks a deferred transaction is kept (past a mainnet coinbase's
+/// maturity of 100).
+pub const DEFERRED_BLOCKS: u32 = 200;
+
+impl Default for Deferred {
+    fn default() -> Self {
+        Self::with_max_bytes(DEFERRED_MAX_BYTES)
+    }
+}
+
+impl Deferred {
+    pub fn with_max_bytes(max_bytes: usize) -> Self {
+        Deferred {
+            txs: Default::default(),
+            ids: HashSet::new(),
+            bytes: 0,
+            max_bytes,
+        }
+    }
+
+    /// Whether `e` is a refusal that more blocks can lift.
+    pub fn is_height_dependent(e: &MempoolError) -> bool {
+        matches!(
+            e,
+            MempoolError::Invalid(
+                ChainError::MissingInput(_)
+                    | ChainError::ImmatureCoinbaseSpend(_)
+                    | ChainError::TimelockNotReached
+            )
+        )
+    }
+
+    pub fn contains(&self, txid: &Hash512) -> bool {
+        self.ids.contains(txid)
+    }
+
+    pub fn len(&self) -> usize {
+        self.txs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.txs.is_empty()
+    }
+
+    /// Keep `tx` (refused for a height-dependent reason at `height`) for
+    /// [`DEFERRED_BLOCKS`] more blocks, evicting the oldest to stay within
+    /// budget.
+    pub fn defer(&mut self, tx: Transaction, height: u32) {
+        let id = tx.txid();
+        let size = tx.serialized_size();
+        if size > self.max_bytes || self.ids.contains(&id) {
+            return;
+        }
+        while self.bytes + size > self.max_bytes {
+            let (old, _, s, _) = self.txs.pop_front().expect("bytes > 0");
+            self.ids.remove(&old);
+            self.bytes -= s;
+        }
+        self.ids.insert(id);
+        self.bytes += size;
+        self.txs
+            .push_back((id, tx, size, height.saturating_add(DEFERRED_BLOCKS)));
+    }
+
+    /// At a new tip: try each deferred transaction whose inputs the next
+    /// block could now take (a state-only check first, then full
+    /// admission). Returns those that entered `pool`. Expired ones, and
+    /// ones refused now for another reason, are dropped.
+    pub fn retry(&mut self, chain: &mut Chain, pool: &mut Mempool) -> Vec<Hash512> {
+        let height = chain.height();
+        let mut entered = vec![];
+        let mut keep = std::collections::VecDeque::new();
+        for (id, tx, size, expires) in std::mem::take(&mut self.txs) {
+            let gone = |d: &mut Self| {
+                d.ids.remove(&id);
+                d.bytes -= size;
+            };
+            if height >= expires || pool.contains(&id) {
+                gone(self);
+                continue;
+            }
+            if !chain.inputs_valid_for_next_block(&tx) {
+                keep.push_back((id, tx, size, expires));
+                continue;
+            }
+            match pool.add(tx.clone(), chain) {
+                Ok(_) => {
+                    gone(self);
+                    entered.push(id);
+                }
+                Err(e) if Self::is_height_dependent(&e) => keep.push_back((id, tx, size, expires)),
+                Err(_) => gone(self),
             }
         }
-        Ok(report)
+        self.txs = keep;
+        entered
     }
 }

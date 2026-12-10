@@ -40,6 +40,9 @@ pub struct UtxoEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChainError {
+    /// The node is shutting down: no more blocks are taken (not a
+    /// consensus rule).
+    ShuttingDown,
     Orphan,
     ParentInvalid,
     BadProofOfWork,

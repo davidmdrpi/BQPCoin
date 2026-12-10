@@ -1239,19 +1239,31 @@ A node with a data directory keeps its pool in `<datadir>/mempool.dat`:
   this version, saved for another chain, truncated or damaged. It is read
   through one handle and a limit (the size checked is the size read), its
   framing checked before anything is allocated per entry, and every
-  transaction decoded before any is added.
+  transaction decoded (and dropped) before any is added; the admission
+  pass then decodes them again one at a time from the same bytes, so at
+  most one decoded transaction is held at once.
 * **Relay:** when a full-relay peer's handshake completes, the node
   announces its pool (`InvTx`, in batches of `MAX_INV`), and the peer
   fetches what it lacks. A restarted node's reloaded transactions reach
-  the network that way; so does any pool to a newly connected peer. A
-  peer still catching up gets the announcement before the blocks that
-  fund those transactions: what it rejects for a missing input it
-  remembers (at most 4,000 per peer) and asks for again once that peer has
-  no blocks left to send it (at most three times each).
+  the network that way; so does any pool to a newly connected peer.
+* **Deferred transactions.** A peer still catching up gets the
+  announcement before the blocks that fund those transactions; a peer a
+  block behind gets a payment from a coinbase not yet mature for it; a
+  policy spend can arrive before its timelock. A transaction refused only
+  for such a reason (a missing input, an immature coinbase, a timelock not
+  reached) is kept, not dropped (`mempool::Deferred`, node-wide, 16 MiB,
+  the oldest evicted first) and tried again at **every new tip**: a
+  state-only check first, then full admission, and relay once it enters.
+  It is dropped when it enters, fails for another reason, or 200 blocks
+  pass. Nothing is downloaded again, and no count runs out while the
+  peer pages through headers. Announcements of deferred transactions
+  aren't requested again.
 * **A clean stop** (Ctrl-C or SIGTERM on Linux, or the `stop` RPC) runs in
   one order, owned by `Node::shutdown`: the RPC first (no new connections,
-  open ones closed and drained), then admission stops (checked under the
-  state lock, so nothing enters the pool after), peers are disconnected
+  open ones closed and drained; a `generatetoaddress` in progress stops
+  between blocks), then admission stops (checked under the state lock,
+  for transactions and for blocks, local or from peers, so neither the
+  pool nor the chain changes after), peers are disconnected
   and the node's threads joined, then **one** final mempool save, then
   the chain database is closed. A failed final save is an error exit
   (status 1). The signal handler only sets an atomic flag (the code
@@ -1274,10 +1286,16 @@ transaction taken again later);
 `tests/node_mempool.rs` (a node restarted from its data directory reloads
 its pool and announces it to a reconnecting peer, which fetches the
 payment it missed; a damaged file ignored; a peer still behind the
-funding block getting the payment once caught up; shutdown saving
-everything accepted and accepting nothing after); `tests/node_lifecycle.rs`
+funding block getting the payment once caught up, and one whose funding
+block is pages of headers away; a payment from a coinbase a block short
+of maturity arriving when it matures; shutdown saving everything
+accepted and accepting nothing after); `tests/mempool.rs` also covers the
+deferred set (entering when due, kept until then, expiring, the oldest
+evicted); `tests/node_lifecycle.rs`
 (the binary: `stop` and SIGTERM each save the pool for the next start,
-`stop` closing an idle RPC connection rather than waiting it out, and a
+`stop` closing an idle RPC connection rather than waiting it out, `stop`
+cutting a long `generatetoaddress` short and starting again on a
+consistent chain, and a
 node started, or restarted verbose, with its output closed keeps
 running). Each guarantee's
 test fails without it (checked by mutation).

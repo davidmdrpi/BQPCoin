@@ -2,7 +2,7 @@
 //! transaction checked again, and refusing a bad file whole.
 
 use bqpcoin::block::merkle_root;
-use bqpcoin::mempool::{LoadError, Mempool, MempoolError};
+use bqpcoin::mempool::{DEFERRED_BLOCKS, Deferred, LoadError, Mempool, MempoolError};
 use bqpcoin::*;
 use std::path::PathBuf;
 
@@ -321,4 +321,74 @@ fn an_evicted_transactions_leaf_is_freed() {
     assert!(pool.is_empty());
     pool.add(low, &mut chain).unwrap();
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Deferred transactions: refused only for the chain's height, kept and
+/// tried at each new tip until they enter, fail otherwise, or expire;
+/// bounded in bytes (the oldest go).
+#[test]
+fn deferred_transactions_enter_when_due_or_expire() {
+    let w = Wallet::from_seed([1; 64], FAST);
+    let mut chain = Chain::new(Params::regtest());
+    extend(&mut chain, vec![], w.primary_address()); // height 1
+    // Spends the height-1 coinbase: mature only for block 3.
+    let tx = w
+        .pay_excluding(
+            &{
+                let mut c = Chain::new(Params::regtest());
+                // A view where it is spendable, to build it.
+                let b = chain.block(&chain.tip()).unwrap().clone();
+                c.submit_block(b, None).unwrap();
+                extend(&mut c, vec![], payee());
+                c
+            },
+            &|_| false,
+            payee(),
+            COIN,
+            1_000,
+        )
+        .unwrap();
+    let mut pool = Mempool::new();
+    let mut deferred = Deferred::default();
+    let e = pool.add(tx.clone(), &mut chain).unwrap_err();
+    assert!(
+        matches!(
+            e,
+            MempoolError::Invalid(ChainError::ImmatureCoinbaseSpend(_))
+        ),
+        "{e:?}"
+    );
+    assert!(Deferred::is_height_dependent(&e));
+    assert!(!Deferred::is_height_dependent(&MempoolError::Full));
+    deferred.defer(tx.clone(), chain.height());
+    deferred.defer(tx.clone(), chain.height());
+    assert_eq!(deferred.len(), 1, "once");
+    // Not yet due: kept.
+    assert!(deferred.retry(&mut chain, &mut pool).is_empty());
+    assert_eq!(deferred.len(), 1);
+    // Due at the next tip: it enters.
+    extend(&mut chain, vec![], payee());
+    assert_eq!(deferred.retry(&mut chain, &mut pool), vec![tx.txid()]);
+    assert!(pool.contains(&tx.txid()) && deferred.is_empty());
+    // One that never becomes valid (its input never appears) expires.
+    let mut ghost = tx.clone();
+    ghost.inputs[0].prev.index = 99;
+    deferred.defer(ghost, chain.height());
+    for _ in 0..DEFERRED_BLOCKS {
+        extend(&mut chain, vec![], payee());
+        deferred.retry(&mut chain, &mut pool);
+    }
+    assert!(deferred.is_empty(), "expired");
+    // The byte budget: the oldest go first.
+    let size = tx.serialized_size();
+    let mut small = Deferred::with_max_bytes(2 * size);
+    let mut variants = vec![];
+    for i in 0..3u32 {
+        let mut t = tx.clone();
+        t.inputs[0].prev.index = 100 + i;
+        variants.push(t.txid());
+        small.defer(t, chain.height());
+    }
+    assert_eq!(small.len(), 2);
+    assert!(!small.contains(&variants[0]) && small.contains(&variants[2]));
 }

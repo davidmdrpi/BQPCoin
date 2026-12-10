@@ -16,12 +16,17 @@ fn dir(tag: &str) -> PathBuf {
 }
 
 fn node(tag: &str, data_dir: Option<&Path>) -> Node {
+    node_with(tag, data_dir, |_| {})
+}
+
+fn node_with(tag: &str, data_dir: Option<&Path>, f: impl FnOnce(&mut NodeConfig)) -> Node {
     let params = Params::regtest();
     let id = KeyPair::from_seed(params.p2p_identity_scheme, tag.as_bytes());
     let mut c = NodeConfig::new(params, id);
     c.listen = Some("127.0.0.1:0".parse().unwrap());
     c.set_max_outbound(0);
     c.data_dir = data_dir.map(Path::to_path_buf);
+    f(&mut c);
     Node::start(c).unwrap()
 }
 
@@ -140,6 +145,76 @@ fn shutdown_saves_everything_it_accepted_and_accepts_nothing_after() {
     let report = a.mempool_loaded().unwrap().unwrap();
     assert_eq!((report.accepted, report.rejected), (1, 0));
     assert!(a.with_state(|s| s.mempool.contains(&id1)));
+    drop(a);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The funding block several header pages away (A serves two headers per
+/// page): the peer can't check the payment until then, and still gets it
+/// (kept, and tried again at each new tip, with no count to run out).
+#[test]
+fn a_payment_funded_pages_away_still_arrives() {
+    let d = dir("pages");
+    let w = Wallet::from_seed([7; 64], SigScheme::SlhDsaShake128f);
+    let other = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"other").address();
+    let payee = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"payee").address();
+    let small = |c: &mut NodeConfig| c.headers_batch = 2;
+    let a = node_with("np-a", Some(&d), small);
+    for _ in 0..7 {
+        a.mine_block(other).unwrap();
+    }
+    for _ in 0..3 {
+        a.mine_block(w.primary_address()).unwrap(); // heights 8-10
+    }
+    let tx = a
+        .with_state(|s| w.pay(&s.chain, payee, COIN, 1_000))
+        .unwrap();
+    let txid = a.submit_tx(tx).unwrap();
+    drop(a);
+    let a = node_with("np-a", Some(&d), small);
+    let b = node("np-b", None);
+    b.connect(a.local_addr().unwrap(), Some(a.node_id()))
+        .unwrap();
+    assert!(
+        b.wait_until(Duration::from_secs(60), |s| s.mempool.contains(&txid)),
+        "the payment, once its funding block arrived"
+    );
+    drop(a);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The peer has the funding coinbase but is a block short of its
+/// maturity: the payment, refused as immature, enters when the next block
+/// does.
+#[test]
+fn a_payment_from_an_immature_coinbase_arrives_when_it_matures() {
+    let d = dir("immature");
+    let w = Wallet::from_seed([8; 64], SigScheme::SlhDsaShake128f);
+    let other = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"other").address();
+    let payee = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"payee").address();
+    let a = node("ni-a", Some(&d));
+    let b = node("ni-b", None);
+    a.mine_block(w.primary_address()).unwrap(); // height 1: the coinbase
+    let peer = b
+        .connect(a.local_addr().unwrap(), Some(a.node_id()))
+        .unwrap();
+    assert!(b.wait_until(Duration::from_secs(30), |s| s.chain.height() == 1));
+    b.disconnect(peer.id);
+    assert!(b.wait_until(Duration::from_secs(10), |_| b.peers().is_empty()));
+    // A moves on a block; the coinbase is mature for A's next block, not
+    // for B's.
+    a.mine_block(other).unwrap();
+    let tx = a
+        .with_state(|s| w.pay(&s.chain, payee, COIN, 1_000))
+        .unwrap();
+    let txid = a.submit_tx(tx).unwrap();
+    b.connect(a.local_addr().unwrap(), Some(a.node_id()))
+        .unwrap();
+    assert!(b.wait_until(Duration::from_secs(30), |s| s.chain.height() == 2));
+    assert!(
+        b.wait_until(Duration::from_secs(30), |s| s.mempool.contains(&txid)),
+        "the payment, once the coinbase matured"
+    );
     drop(a);
     let _ = std::fs::remove_dir_all(&d);
 }

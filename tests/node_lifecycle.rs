@@ -239,3 +239,46 @@ fn a_verbose_restart_with_output_closed_keeps_running() {
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// `stop` while a long `generatetoaddress` is running: the mining stops
+/// between blocks, no block is taken once shutdown begins, and the node
+/// exits promptly and cleanly; it starts again on a consistent chain.
+#[test]
+fn stop_cancels_mining_in_progress() {
+    let d = dir("mining");
+    let (mut child, addr) = spawn(&d);
+    let me = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"miner")
+        .address()
+        .to_string();
+    let (d2, a2) = (d.clone(), addr.clone());
+    let miner = std::thread::spawn(move || {
+        let cookie = rpc::read_cookie(&d2).unwrap();
+        rpc::call(
+            a2.parse().unwrap(),
+            &cookie,
+            "generatetoaddress",
+            json!([1_000_000, me]),
+        )
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    let asked = Instant::now();
+    call(&d, &addr, "stop", json!([]));
+    assert!(wait_exit(&mut child).success());
+    assert!(
+        asked.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        asked.elapsed()
+    );
+    assert!(
+        miner.join().unwrap().is_err(),
+        "the mining call was cut short"
+    );
+    let (mut child, addr) = spawn(&d);
+    let h = call(&d, &addr, "getinfo", json!([]))["height"]
+        .as_u64()
+        .unwrap();
+    assert!(h > 0 && h < 1_000_000);
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&d);
+}

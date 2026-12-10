@@ -496,6 +496,19 @@ enum ConnKind {
 pub struct State {
     pub chain: Chain,
     pub mempool: Mempool,
+    /// Transactions refused only because of the chain's height (an input
+    /// not there yet, a coinbase not mature, a timelock not reached), tried
+    /// again at every new tip.
+    pub deferred: crate::mempool::Deferred,
+}
+
+impl State {
+    /// After a new tip: the pool follows the chain, and deferred
+    /// transactions that can now enter do. Returns those, to announce.
+    fn on_new_tip(&mut self) -> Vec<Hash512> {
+        self.mempool.sync_with_chain(&self.chain);
+        self.deferred.retry(&mut self.chain, &mut self.mempool)
+    }
 }
 
 struct Shared {
@@ -845,15 +858,7 @@ struct PeerCtx {
     got_version: bool,
     /// This peer's outbound queue.
     queue: Arc<SendQueue>,
-    /// Transactions the peer sent that spent outputs we lacked, and how
-    /// many times we asked again ([`PeerCtx::retry_missing_inputs`]).
-    retry_txs: HashMap<Hash512, u8>,
 }
-
-/// Missing-input transactions remembered per peer, at most.
-const MAX_RETRY_TXS: usize = 4 * MAX_INV;
-/// Times one is asked for again.
-const TX_RETRIES: u8 = 3;
 
 impl PeerCtx {
     /// Everything this (the peer's reader) thread sends answers the peer's
@@ -1034,11 +1039,7 @@ impl PeerCtx {
                     self.send(Message::NotFound(missing));
                 }
             }
-            Message::Block(b) => {
-                let v = self.on_block(b);
-                self.retry_missing_inputs();
-                return v;
-            }
+            Message::Block(b) => return self.on_block(b),
             Message::NotFound(hs) => {
                 for h in hs {
                     if self.sync.in_flight.remove(&h) {
@@ -1051,7 +1052,7 @@ impl PeerCtx {
                 let st = sh.lock();
                 let want: Vec<_> = ids
                     .into_iter()
-                    .filter(|id| !st.mempool.contains(id))
+                    .filter(|id| !st.mempool.contains(id) && !st.deferred.contains(id))
                     .collect();
                 drop(st);
                 if !want.is_empty() {
@@ -1082,7 +1083,6 @@ impl PeerCtx {
                 }
             }
             Message::Tx(tx) => {
-                let txid = tx.txid();
                 let res = {
                     let mut guard = sh.lock();
                     let st = &mut *guard;
@@ -1092,15 +1092,22 @@ impl PeerCtx {
                     if sh.shutdown.load(Ordering::SeqCst) {
                         return Verdict::Ok;
                     }
-                    let r = st.mempool.add(tx, &mut st.chain);
-                    if r.is_ok() {
-                        sh.changed.notify_all();
+                    let r = st.mempool.add(tx.clone(), &mut st.chain);
+                    match &r {
+                        Ok(_) => sh.changed.notify_all(),
+                        // Refused for where the chain is (we may still be
+                        // catching up, or a coinbase or timelock may not be
+                        // due): kept and tried again at each new tip.
+                        Err(e) if crate::mempool::Deferred::is_height_dependent(e) => {
+                            let h = st.chain.height();
+                            st.deferred.defer(tx, h);
+                        }
+                        Err(_) => {}
                     }
                     r
                 };
                 match res {
                     Ok(txid) => {
-                        self.retry_txs.remove(&txid);
                         log!(
                             sh,
                             "accepted tx {}… from peer {}",
@@ -1125,50 +1132,11 @@ impl PeerCtx {
                     )) => {
                         return Verdict::Misbehaved("relayed an invalid claim".into());
                     }
-                    // Spending an output we don't have yet: we may still be
-                    // catching up (a restarted peer announces its pool as we
-                    // connect). Asked for again once this peer's blocks are
-                    // in, a few times at most.
-                    Err(MempoolError::Invalid(ChainError::MissingInput(_))) => {
-                        if self.retry_txs.len() < MAX_RETRY_TXS
-                            || self.retry_txs.contains_key(&txid)
-                        {
-                            self.retry_txs.entry(txid).or_insert(0);
-                        }
-                    }
                     Err(_) => {}
                 }
             }
         }
         Verdict::Ok
-    }
-
-    /// Once this peer has no blocks left to send us (caught up), ask again
-    /// for the transactions it offered that spent outputs we lacked.
-    fn retry_missing_inputs(&mut self) {
-        let s = &self.sync;
-        if self.retry_txs.is_empty()
-            || !s.in_flight.is_empty()
-            || !s.queue.is_empty()
-            || !s.backlog.is_empty()
-            || s.more_headers
-        {
-            return;
-        }
-        let st = self.shared.lock();
-        let want: Vec<Hash512> = self
-            .retry_txs
-            .iter()
-            .filter(|(id, n)| **n < TX_RETRIES && !st.mempool.contains(id))
-            .map(|(id, _)| *id)
-            .collect();
-        drop(st);
-        for id in &want {
-            *self.retry_txs.get_mut(id).expect("listed") += 1;
-        }
-        for chunk in want.chunks(MAX_INV) {
-            self.send(Message::GetTxs(chunk.to_vec()));
-        }
     }
 
     /// The peer told us where it listens. For an outbound peer we already
@@ -1452,16 +1420,26 @@ impl PeerCtx {
             return Verdict::Ok;
         }
         let header = block.header.clone();
+        let mut entered = vec![];
         let res = {
             let mut guard = sh.lock();
             let st = &mut *guard;
+            // No block is taken once shutdown begins (checked under the
+            // state lock, like admission), so the final save and the
+            // database close see a still chain.
+            if sh.shutdown.load(Ordering::SeqCst) {
+                return Verdict::Ok;
+            }
             let r = st.chain.submit_block(block, Some(now_secs()));
             if let Ok(Accepted::NewTip { .. }) = r {
-                st.mempool.sync_with_chain(&st.chain);
+                entered = st.on_new_tip();
                 sh.changed.notify_all();
             }
             r
         };
+        if !entered.is_empty() {
+            sh.broadcast_tx(&Message::InvTx(entered), None);
+        }
         let verdict = match res {
             Ok(Accepted::NewTip {
                 height,
@@ -1629,7 +1607,6 @@ fn run_peer(
             getaddr_answered: false,
             got_version: false,
             queue: rqueue,
-            retry_txs: HashMap::new(),
         };
         let mut first = version;
         loop {
@@ -2116,6 +2093,7 @@ impl Node {
             state: Mutex::new(State {
                 chain,
                 mempool: Mempool::with_max_bytes(mempool_max_bytes),
+                deferred: Default::default(),
             }),
             changed: Condvar::new(),
             peers: Mutex::new(HashMap::new()),
@@ -2147,7 +2125,7 @@ impl Node {
                 return None;
             }
             let mut st = shared.lock();
-            let State { chain, mempool } = &mut *st;
+            let State { chain, mempool, .. } = &mut *st;
             let r = mempool.load(&path, chain).map_err(|e| e.to_string());
             drop(st);
             match &r {
@@ -2309,6 +2287,9 @@ impl Node {
     /// announce it. Intended for regtest: it searches nonces until it
     /// succeeds.
     pub fn mine_block(&self, reward_to: Address) -> Result<Hash512, ChainError> {
+        if self.shared.shutdown.load(Ordering::SeqCst) {
+            return Err(ChainError::ShuttingDown);
+        }
         let mut block = {
             let st = self.shared.lock();
             crate::miner::build_template(&st.chain, &st.mempool, reward_to, now_secs())
@@ -2321,16 +2302,23 @@ impl Node {
     pub fn submit_block(&self, block: Block) -> Result<Hash512, ChainError> {
         let hash = block.hash();
         let header = block.header.clone();
+        let mut entered = vec![];
         let res = {
             let mut guard = self.shared.lock();
             let st = &mut *guard;
+            if self.shared.shutdown.load(Ordering::SeqCst) {
+                return Err(ChainError::ShuttingDown);
+            }
             let r = st.chain.submit_block(block, Some(now_secs()))?;
             if let Accepted::NewTip { .. } = r {
-                st.mempool.sync_with_chain(&st.chain);
+                entered = st.on_new_tip();
                 self.shared.changed.notify_all();
             }
             r
         };
+        if !entered.is_empty() {
+            self.shared.broadcast_tx(&Message::InvTx(entered), None);
+        }
         if let Accepted::NewTip { height, .. } = res {
             log!(self.shared, "mined tip {height} {}…", &hash.to_hex()[..12]);
             self.shared.broadcast(&Message::Headers(vec![header]), None);
