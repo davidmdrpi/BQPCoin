@@ -234,3 +234,28 @@ fn a_zero_refresh_interval_still_mines() {
     assert!(r.is_ok(), "{r:?}");
     assert_eq!(n.tip().0, 1);
 }
+
+/// The miner's per-address diagnostics stay bounded however many payout
+/// addresses it mines to: the least recently updated are dropped.
+#[test]
+fn mining_diagnostics_are_bounded() {
+    use bqpcoin::net::node::MAX_MINER_PROGRESS;
+    let n = node("mine-many", unminable());
+    let addrs: Vec<Address> = (0..MAX_MINER_PROGRESS as u32 + 5)
+        .map(|i| KeyPair::from_seed(SigScheme::SlhDsaShake128f, &i.to_le_bytes()).address())
+        .collect();
+    for a in &addrs {
+        let calls = AtomicUsize::new(0);
+        // Stop after a few evaluations.
+        let _ = n.mine_block_until(*a, &|| calls.fetch_add(1, Ordering::SeqCst) >= 5);
+        assert!(n.mining_progress_len() <= MAX_MINER_PROGRESS);
+    }
+    assert_eq!(n.mining_progress_len(), MAX_MINER_PROGRESS);
+    let last = addrs.last().unwrap();
+    assert!(n.mining_progress(last).0 > 0, "the newest is kept");
+    assert_eq!(
+        n.mining_progress(&addrs[0]),
+        (0, None),
+        "the oldest dropped"
+    );
+}

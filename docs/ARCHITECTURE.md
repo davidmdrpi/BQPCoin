@@ -185,6 +185,31 @@ sighash commits to the chain ID, the spent value and the address; signing is
 deterministic; witnesses are segregated, so txids are non-malleable; and a
 signature cache with parallel verification speeds up validation.
 
+**Verification caches are bounded** (`src/bounded.rs`, `chain::CacheCaps`).
+Verified signatures (keyed by scheme, key, message and signature),
+verified claim proofs (by context and proof) and headers whose PoW was
+checked during sync each live in a two-generation set: new entries go into
+the newer generation; when it is full the generations rotate, the older
+one is dropped, and its allocation is reused. A hit in the older
+generation is promoted, so an entry in use (a transaction waiting in the
+mempool, then confirmed) survives rotations while the rest ages out.
+Default budgets: 65,536 signatures (several full blocks' inputs, mempool
+to block, and a reorg), 4,096 claim proofs (a full block holds a few
+dozen), 32,768 PoW-checked headers (more than the pending headers plus the
+download window). Memory is bounded at all times, and the PoW set no
+longer drops everything at 100,000 entries. An evicted entry is only
+verified again, so the budgets bound memory, never correctness
+(`NodeConfig::cache_caps`; a budget of 0 disables a cache). A block the
+local miner just found is marked PoW-checked, so it isn't evaluated twice.
+*Tests:* `tests/caches.rs` (a mempool signature a hit in its block; with a
+budget of 2, payments through the mempool, a block, a reorg out and a
+reorg back verifying evicted signatures again, ending on the same tip and
+UTXO digest as the default budget; a disabled cache verifying 9 times for
+3 payments, with the same outcome; every cache within its budget
+throughout); `tests/claims.rs` (a claim proof a hit in its block, and
+verified again with the claim cache disabled, the block and UTXO set the
+same); `src/bounded.rs` unit tests.
+
 ## 2b. Spending policies: multisig, timelocks, hashlocks **[built]**
 
 An address can commit to a **policy** instead of a single key
@@ -1257,8 +1282,8 @@ block was disconnected or failed validation.
 * `identity.key` holds the 64-byte node identity seed, created on first
   start with mode 0600, so a node's ID is stable across restarts.
 
-**Not persisted (yet).** The mempool, the ban list, and the signature and
-PoW verification caches.
+**Not persisted (yet).** The ban list, and the (bounded) signature, claim
+and PoW verification caches.
 
 **Ledger digest.** `Chain::utxo_digest()` is SHAKE256 over the sorted UTXO
 set. Tests use it to check that a restarted chain, and a disk-backed chain

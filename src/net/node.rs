@@ -129,6 +129,44 @@ const MAX_ANCHORS: usize = 2;
 const PEERS_SAVE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const MEMPOOL_SAVE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const SEED_RETRY: Duration = Duration::from_secs(60);
+/// Payout addresses whose mining diagnostics a node keeps.
+pub const MAX_MINER_PROGRESS: usize = 16;
+
+/// The miner's diagnostics per payout address, the least recently updated
+/// dropped past [`MAX_MINER_PROGRESS`].
+#[derive(Default)]
+struct MinerProgress {
+    /// (evaluations, last stop, update stamp).
+    entries: HashMap<Address, (u64, Option<BlockHeader>, u64)>,
+    stamp: u64,
+}
+
+impl MinerProgress {
+    fn record(&mut self, to: Address, tried: u64, stopped_at: Option<BlockHeader>) {
+        self.stamp += 1;
+        let e = self.entries.entry(to).or_insert((0, None, 0));
+        e.0 += tried;
+        e.1 = stopped_at;
+        e.2 = self.stamp;
+        if self.entries.len() > MAX_MINER_PROGRESS
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.2)
+                .map(|(a, _)| *a)
+        {
+            self.entries.remove(&oldest);
+        }
+    }
+
+    fn get(&self, to: &Address) -> (u64, Option<BlockHeader>) {
+        self.entries
+            .get(to)
+            .map(|e| (e.0, e.1.clone()))
+            .unwrap_or_default()
+    }
+}
+
 /// Two headers that differ at most in their nonce.
 fn same_but_nonce(a: &BlockHeader, b: &BlockHeader) -> bool {
     a.version == b.version
@@ -211,6 +249,8 @@ pub struct NodeConfig {
     /// How often a local miner rebuilds its template at the latest
     /// (default [`TEMPLATE_REFRESH`]).
     pub template_refresh: Duration,
+    /// Entry budgets of the chain's verification caches.
+    pub cache_caps: crate::chain::CacheCaps,
     /// Transaction IDs remembered per peer from what it announces while we
     /// are still downloading from it. Past this, the rest is asked for
     /// again with `GetPool` once caught up.
@@ -249,6 +289,7 @@ impl NodeConfig {
             send_stall_timeout: DEFAULT_SEND_STALL_TIMEOUT,
             mempool_max_bytes: crate::mempool::DEFAULT_MAX_BYTES,
             template_refresh: TEMPLATE_REFRESH,
+            cache_caps: crate::chain::CacheCaps::DEFAULT,
             max_announced_while_syncing: MAX_ANNOUNCED_WHILE_SYNCING,
         }
     }
@@ -579,8 +620,9 @@ struct Shared {
     miner_scratch: Mutex<Option<crate::pow::Scratchpad>>,
     /// Per payout address: PoW evaluations run, and where that search last
     /// stopped (the header, with its next untried nonce). For diagnostics
-    /// only: each search resumes from its own local copy.
-    miner_progress: Mutex<HashMap<Address, (u64, Option<BlockHeader>)>>,
+    /// only: each search resumes from its own local copy. Bounded to the
+    /// [`MAX_MINER_PROGRESS`] most recently updated addresses.
+    miner_progress: Mutex<MinerProgress>,
     /// Headers submitted for PoW verification (for tests).
     pow_headers: AtomicU64,
     addrs: Mutex<AddrBook>,
@@ -2343,11 +2385,12 @@ impl Node {
             ));
         }
         let node_id = config.identity.address();
-        let chain = match &config.data_dir {
+        let mut chain = match &config.data_dir {
             Some(dir) => Chain::open(config.params.clone(), &dir.join(CHAIN_DB_FILE))
                 .map_err(|e| io::Error::other(e.to_string()))?,
             None => Chain::new(config.params.clone()),
         };
+        chain.set_cache_caps(config.cache_caps);
         let listener = match config.listen {
             Some(addr) => {
                 let l = TcpListener::bind(addr)?;
@@ -2407,7 +2450,7 @@ impl Node {
             shutdown: AtomicBool::new(false),
             tip_epoch: AtomicU64::new(0),
             miner_scratch: Mutex::new(None),
-            miner_progress: Mutex::new(HashMap::new()),
+            miner_progress: Mutex::new(MinerProgress::default()),
             pow_headers: AtomicU64::new(0),
             addrs: Mutex::new(book),
             dialing: Mutex::new(HashMap::new()),
@@ -2653,12 +2696,11 @@ impl Node {
                     }
                     give_up
                 });
-            {
-                let mut p = sh.miner_progress.lock().unwrap();
-                let e = p.entry(reward_to).or_default();
-                e.0 += tried;
-                e.1 = found.is_none().then(|| block.header.clone());
-            }
+            sh.miner_progress.lock().unwrap().record(
+                reward_to,
+                tried,
+                found.is_none().then(|| block.header.clone()),
+            );
             if found.is_none() {
                 resume = Some(block.header.clone());
                 continue;
@@ -2685,13 +2727,13 @@ impl Node {
     /// the next untried nonce).
     #[doc(hidden)]
     pub fn mining_progress(&self, reward_to: &Address) -> (u64, Option<BlockHeader>) {
-        self.shared
-            .miner_progress
-            .lock()
-            .unwrap()
-            .get(reward_to)
-            .cloned()
-            .unwrap_or_default()
+        self.shared.miner_progress.lock().unwrap().get(reward_to)
+    }
+
+    /// Payout addresses the miner's diagnostics currently hold.
+    #[doc(hidden)]
+    pub fn mining_progress_len(&self) -> usize {
+        self.shared.miner_progress.lock().unwrap().entries.len()
     }
 
     /// Submit a block from outside the network (e.g. a local miner).
