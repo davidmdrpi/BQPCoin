@@ -1017,9 +1017,10 @@ make an honest or operator-pinned endpoint lead to the attacker, or
 re-point an address at an identity that will never answer there.
 
 **Gossip.**
-* Protocol version 4. Version 2 added the discovery messages, 3 added the
-  responder challenge and work puzzle, and 4 added the block-relay-only
-  flag in `Version`. The handshake rejects a version mismatch before any
+* Protocol version 5. Version 2 added the discovery messages, 3 added the
+  responder challenge and work puzzle, 4 added the block-relay-only
+  flag in `Version`, and 5 added `GetPool` (see "The mempool across
+  restarts"). The handshake rejects a version mismatch before any
   message is exchanged, so old and new nodes part ways without decode
   errors, and without bans.
 * `Version` carries the sender's listening port. The receiver pairs it with
@@ -1252,10 +1253,20 @@ A node with a data directory keeps its pool in `<datadir>/mempool.dat`:
 * **Inventory held while syncing.** While the receiver is still
   downloading from a peer (a header page asked for and unanswered, more
   to ask for, or blocks queued, in flight or in the backlog), what that
-  peer announces is remembered (at most 4,000 IDs per peer) rather than
-  requested: its transactions may spend outputs in blocks not yet here.
-  Once caught up with that peer, the receiver asks for them, on the same
-  connection, however far behind it started.
+  peer announces is remembered (at most 4,000 IDs per peer,
+  `NodeConfig::max_announced_while_syncing`) rather than requested: its
+  transactions may spend outputs in blocks not yet here. Once caught up
+  with that peer, the receiver asks for them, on the same connection,
+  however far behind it started. If more was announced than it could
+  remember, it then also sends **`GetPool`**, and the peer announces its
+  whole pool again; it is sent after the `GetTxs`, and the peer answers
+  in order, so what those fetch is already in the pool and isn't asked
+  for twice. A whole-pool announcement is large, so it is rationed:
+  a node sends one peer `GetPool` at most every `GETPOOL_INTERVAL`
+  (10 minutes; an overflow too soon after the last waits for a later
+  catch-up, at the next block) and answers one peer's at most every
+  5 minutes (a repeat is ignored, not punished), and only on full-relay
+  links.
 * **Deferred transactions.** A peer still catching up gets the
   announcement before the blocks that fund those transactions; a peer a
   block behind gets a payment from a coinbase not yet mature for it; a
@@ -1300,7 +1311,8 @@ funding block getting the payment once caught up, and one whose funding
 block is pages of headers away; a payment from a coinbase a block short
 of maturity arriving when it matures; a receiver more than 200 blocks
 behind getting the payment once caught up, on the original connection;
-shutdown saving everything
+a receiver that remembers only 2 of 3 announced payments getting all
+three through `GetPool`; shutdown saving everything
 accepted and accepting nothing after); `tests/mempool.rs` also covers the
 deferred set (entering when due, kept until then, expiring, the oldest
 evicted); `tests/node_lifecycle.rs`

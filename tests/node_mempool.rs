@@ -116,6 +116,45 @@ fn a_peer_still_syncing_gets_the_announced_pool() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// More is announced while syncing than the receiver remembers (here 2 of
+/// 3, by configuration; 4,000 by default): once caught up, it fetches what
+/// it remembered and asks the peer to announce its pool again (`GetPool`),
+/// so it gets the rest on the same connection.
+#[test]
+fn a_peer_that_couldnt_remember_everything_asks_for_the_pool_again() {
+    let ws: Vec<Wallet> = (0..3u8)
+        .map(|i| Wallet::from_seed([40 + i; 64], SigScheme::SlhDsaShake128f))
+        .collect();
+    let payee = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"payee").address();
+    let a = node("ng-a", None);
+    for w in &ws {
+        a.mine_block(w.primary_address()).unwrap();
+    }
+    for _ in 0..3 {
+        a.mine_block(ws[0].primary_address()).unwrap();
+    }
+    let txids: Vec<_> = ws
+        .iter()
+        .map(|w| {
+            let tx = a
+                .with_state(|s| w.pay(&s.chain, payee, COIN, 1_000))
+                .unwrap();
+            a.submit_tx(tx).unwrap()
+        })
+        .collect();
+    let b = node_with("ng-b", None, |c| c.max_announced_while_syncing = 2);
+    b.connect(a.local_addr().unwrap(), Some(a.node_id()))
+        .unwrap();
+    let h = a.tip().0;
+    assert!(b.wait_until(Duration::from_secs(30), |s| s.chain.height() == h));
+    assert!(
+        b.wait_until(Duration::from_secs(30), |s| txids
+            .iter()
+            .all(|t| s.mempool.contains(t))),
+        "all three payments, the third after GetPool"
+    );
+}
+
 /// Shutdown stops admission before its one final save: everything
 /// accepted is saved, and nothing is accepted after.
 #[test]

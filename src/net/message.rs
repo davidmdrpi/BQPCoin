@@ -54,6 +54,11 @@ pub enum Message {
     GetAddr,
     /// Peer addresses, each with the node ID it is expected to prove.
     Addr(Vec<PeerAddr>),
+    /// Ask a full-relay peer to announce its whole pool again (`InvTx`).
+    /// Sent by a node that had to drop part of what the peer announced
+    /// while it was still syncing; answered at most once per
+    /// `GETPOOL_INTERVAL / 2` per connection.
+    GetPool,
 }
 
 mod tag {
@@ -70,6 +75,7 @@ mod tag {
     pub const NOT_FOUND: u8 = 10;
     pub const GET_ADDR: u8 = 11;
     pub const ADDR: u8 = 12;
+    pub const GET_POOL: u8 = 13;
 }
 
 fn put_hashes(w: &mut Writer, hs: &[Hash512]) {
@@ -103,6 +109,7 @@ impl Message {
             Message::NotFound(_) => "notfound",
             Message::GetAddr => "getaddr",
             Message::Addr(_) => "addr",
+            Message::GetPool => "getpool",
         }
     }
 
@@ -166,6 +173,9 @@ impl Message {
             Message::GetAddr => {
                 w.u8(tag::GET_ADDR);
             }
+            Message::GetPool => {
+                w.u8(tag::GET_POOL);
+            }
             Message::Addr(addrs) => {
                 w.u8(tag::ADDR).varint(addrs.len() as u64);
                 for a in addrs {
@@ -225,6 +235,7 @@ impl Message {
             tag::TX => Message::Tx(Transaction::decode(&mut r)?),
             tag::NOT_FOUND => Message::NotFound(get_hashes(&mut r, MAX_INV)?),
             tag::GET_ADDR => Message::GetAddr,
+            tag::GET_POOL => Message::GetPool,
             tag::ADDR => {
                 let n = r.count(MIN_PEER_ADDR_LEN)?;
                 if n > MAX_ADDR {
@@ -267,6 +278,7 @@ mod tests {
                 block_relay_only: true,
             },
             Message::GetAddr,
+            Message::GetPool,
             Message::Addr(vec![
                 PeerAddr {
                     addr: "1.2.3.4:9333".parse().unwrap(),

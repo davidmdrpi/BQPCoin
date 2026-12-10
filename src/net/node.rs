@@ -173,6 +173,10 @@ pub struct NodeConfig {
     pub send_stall_timeout: Duration,
     /// The mempool's byte budget.
     pub mempool_max_bytes: usize,
+    /// Transaction IDs remembered per peer from what it announces while we
+    /// are still downloading from it. Past this, the rest is asked for
+    /// again with `GetPool` once caught up.
+    pub max_announced_while_syncing: usize,
 }
 
 impl NodeConfig {
@@ -202,6 +206,7 @@ impl NodeConfig {
             send_budget: DEFAULT_SEND_BUDGET,
             send_stall_timeout: DEFAULT_SEND_STALL_TIMEOUT,
             mempool_max_bytes: crate::mempool::DEFAULT_MAX_BYTES,
+            max_announced_while_syncing: MAX_ANNOUNCED_WHILE_SYNCING,
         }
     }
 
@@ -871,10 +876,24 @@ struct PeerCtx {
     /// Transactions this peer announced while we were still downloading
     /// from it (its pool, at connection): asked for once caught up.
     announced: HashSet<Hash512>,
+    /// Some of those didn't fit in `announced`: once caught up, ask the
+    /// peer to announce its pool again (`GetPool`).
+    announced_overflow: bool,
+    /// When we last sent this peer a `GetPool`.
+    getpool_sent: Option<Instant>,
+    /// When we last answered this peer's `GetPool`.
+    getpool_answered: Option<Instant>,
 }
 
-/// Transactions remembered from one peer's announcements while syncing.
-const MAX_ANNOUNCED_WHILE_SYNCING: usize = 4 * MAX_INV;
+/// Transactions remembered from one peer's announcements while syncing (the
+/// default of [`NodeConfig::max_announced_while_syncing`]).
+pub const MAX_ANNOUNCED_WHILE_SYNCING: usize = 4 * MAX_INV;
+
+/// A node asks one peer for its pool again (`GetPool`) at most this often,
+/// and answers one peer's `GetPool` at most every half of it (so an honest
+/// request is never early by the other side's clock). A whole-pool
+/// announcement is large (up to the pool's size in IDs), so it is rationed.
+pub const GETPOOL_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 impl PeerCtx {
     /// Everything this (the peer's reader) thread sends answers the peer's
@@ -903,19 +922,61 @@ impl PeerCtx {
 
     /// Once caught up with this peer, ask for the transactions it announced
     /// while we were still downloading (which we couldn't have checked).
+    /// If some of what it announced didn't fit, ask it to announce its pool
+    /// again (no more often than [`GETPOOL_INTERVAL`]; a request too soon
+    /// waits for a later catch-up, at the next block).
     fn flush_announced(&mut self) {
-        if self.announced.is_empty() || !self.caught_up() {
+        if !self.caught_up() {
             return;
         }
-        let st = self.shared.lock();
-        let want: Vec<Hash512> = self
-            .announced
-            .drain()
-            .filter(|id| !st.mempool.contains(id) && !st.deferred.contains(id))
+        if !self.announced.is_empty() {
+            let st = self.shared.lock();
+            let want: Vec<Hash512> = self
+                .announced
+                .drain()
+                .filter(|id| !st.mempool.contains(id) && !st.deferred.contains(id))
+                .collect();
+            drop(st);
+            for chunk in want.chunks(MAX_INV) {
+                self.send(Message::GetTxs(chunk.to_vec()));
+            }
+        }
+        // Sent after the `GetTxs`: the peer answers in order, so what those
+        // fetch is in our pool before its new announcement arrives, and
+        // isn't asked for twice.
+        if self.announced_overflow
+            && self
+                .getpool_sent
+                .is_none_or(|t| t.elapsed() >= GETPOOL_INTERVAL)
+        {
+            self.announced_overflow = false;
+            self.getpool_sent = Some(Instant::now());
+            self.send(Message::GetPool);
+        }
+    }
+
+    /// Transactions are relayed on this link (full-relay, both sides).
+    fn relays_gossip(&self) -> bool {
+        self.shared
+            .peers
+            .lock()
+            .unwrap()
+            .get(&self.info.id)
+            .is_some_and(|p| p.relay_gossip)
+    }
+
+    /// Announce our whole pool to this peer, split at `MAX_INV`.
+    fn announce_pool(&self) {
+        let ids: Vec<Hash512> = self
+            .shared
+            .lock()
+            .mempool
+            .in_arrival_order()
+            .iter()
+            .map(|t| t.txid())
             .collect();
-        drop(st);
-        for chunk in want.chunks(MAX_INV) {
-            self.send(Message::GetTxs(chunk.to_vec()));
+        for m in inv_tx_messages(&ids) {
+            self.send(m);
         }
     }
 
@@ -1020,27 +1081,13 @@ impl PeerCtx {
                 self.on_version_listen(listen_port);
                 // Tell a full-relay peer what the pool holds (after a
                 // restart, what it reloaded): it fetches what it lacks.
-                let gossip = sh
-                    .peers
-                    .lock()
-                    .unwrap()
-                    .get(&self.info.id)
-                    .is_some_and(|p| p.relay_gossip);
-                if gossip {
-                    let ids: Vec<Hash512> = sh
-                        .lock()
-                        .mempool
-                        .in_arrival_order()
-                        .iter()
-                        .map(|t| t.txid())
-                        .collect();
-                    for m in inv_tx_messages(&ids) {
-                        self.send(m);
-                    }
+                if self.relays_gossip() {
+                    self.announce_pool();
                 }
             }
             // No transaction or address relay on block-relay-only links.
             Message::GetAddr
+            | Message::GetPool
             | Message::Addr(_)
             | Message::InvTx(_)
             | Message::GetTxs(_)
@@ -1055,6 +1102,17 @@ impl PeerCtx {
                 }
             }
             Message::Addr(list) => self.on_addr(list),
+            Message::GetPool => {
+                // Rationed: a peer asking more often is ignored.
+                if self.relays_gossip()
+                    && self
+                        .getpool_answered
+                        .is_none_or(|t| t.elapsed() >= GETPOOL_INTERVAL / 2)
+                {
+                    self.getpool_answered = Some(Instant::now());
+                    self.announce_pool();
+                }
+            }
             Message::Ping(n) => self.send(Message::Pong(n)),
             Message::Pong(_) => {}
             Message::GetHeaders { locator } => {
@@ -1117,9 +1175,13 @@ impl PeerCtx {
                 // spend outputs in blocks we don't have yet. Remember it
                 // (boundedly) and ask once caught up.
                 if !self.caught_up() {
+                    let cap = sh.config.max_announced_while_syncing;
                     for id in want {
-                        if self.announced.len() < MAX_ANNOUNCED_WHILE_SYNCING {
+                        if self.announced.len() < cap {
                             self.announced.insert(id);
+                        } else if !self.announced.contains(&id) {
+                            // Asked for again, whole, once caught up.
+                            self.announced_overflow = true;
                         }
                     }
                 } else if !want.is_empty() {
@@ -1678,6 +1740,9 @@ fn run_peer(
             queue: rqueue,
             headers_requested: std::cell::Cell::new(false),
             announced: HashSet::new(),
+            announced_overflow: false,
+            getpool_sent: None,
+            getpool_answered: None,
         };
         let mut first = version;
         loop {
