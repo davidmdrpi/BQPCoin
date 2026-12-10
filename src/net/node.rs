@@ -128,6 +128,8 @@ const MAX_ANCHORS: usize = 2;
 const PEERS_SAVE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const MEMPOOL_SAVE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const SEED_RETRY: Duration = Duration::from_secs(60);
+/// Default of [`NodeConfig::seed_fallback_delay`].
+pub const SEED_FALLBACK_DELAY: Duration = Duration::from_secs(30);
 
 pub struct NodeConfig {
     pub params: Params,
@@ -147,6 +149,10 @@ pub struct NodeConfig {
     pub target_outbound: usize,
     /// Bootstrap peers, dialled when the address book has nothing better.
     pub seeds: Vec<(SocketAddr, Option<Address>)>,
+    /// A node that starts knowing peers (anchors or address-book entries)
+    /// leaves the seeds alone for this long, so a restart doesn't lean on
+    /// them. A node that starts knowing none uses them at once.
+    pub seed_fallback_delay: Duration,
     /// Keep non-routable addresses (loopback, private ranges) in the book.
     pub accept_private_addrs: bool,
     /// At most one outbound connection per network group (IPv4 /16).
@@ -195,6 +201,7 @@ impl NodeConfig {
             data_dir: None,
             target_outbound: 8,
             seeds: vec![],
+            seed_fallback_delay: SEED_FALLBACK_DELAY,
             // Local test networks run on loopback/private addresses, all in
             // one network group; public networks reject both.
             accept_private_addrs: local,
@@ -540,6 +547,9 @@ struct Shared {
     /// Anchors from the last run, tried before the address book.
     anchors: Mutex<Vec<PeerAddr>>,
     seed_tries: Mutex<HashMap<SocketAddr, Instant>>,
+    /// Seeds may be dialled from this moment: at start for a node that
+    /// knew no peers, after `seed_fallback_delay` otherwise.
+    seeds_from: Instant,
     /// Operator-configured identity pins, keyed by canonical endpoint.
     pins: HashMap<SocketAddr, Address>,
     /// Handshake challenges and admitted first messages (anti-DoS).
@@ -2051,7 +2061,11 @@ fn next_dial(shared: &Shared) -> Option<(SocketAddr, Option<Address>, ConnKind)>
     if let Some(pa) = shared.addrs.lock().unwrap().select(now, &ex) {
         return Some((pa.addr, pa.node_id, kind));
     }
-    // 3. Seeds, with a retry delay.
+    // 3. Seeds, with a retry delay, and only as a fallback for a node
+    //    that started knowing peers.
+    if Instant::now() < shared.seeds_from {
+        return None;
+    }
     let mut tries = shared.seed_tries.lock().unwrap();
     for (addr, id) in &shared.config.seeds {
         let ep = canonical_endpoint(*addr);
@@ -2223,6 +2237,11 @@ impl Node {
             None => (AddrBook::new(accept_private), vec![]),
         };
         let mempool_max_bytes = config.mempool_max_bytes;
+        let seeds_from = if book.is_empty() && anchors.is_empty() {
+            Instant::now()
+        } else {
+            Instant::now() + config.seed_fallback_delay
+        };
         let shared = Arc::new(Shared {
             config,
             node_id,
@@ -2247,6 +2266,7 @@ impl Node {
             },
             anchors: Mutex::new(anchors),
             seed_tries: Mutex::new(HashMap::new()),
+            seeds_from,
             pins,
             admission: handshake::Admission::new(),
             local_addr,

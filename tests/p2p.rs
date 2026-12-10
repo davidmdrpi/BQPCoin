@@ -384,6 +384,54 @@ fn bootstraps_from_seed() {
     assert!(eventually(|| has_peer(&b, a.node_id())));
 }
 
+/// Seeds are a fallback: a node that starts knowing peers (here one
+/// unreachable address-book entry) leaves them alone for
+/// `seed_fallback_delay`, then uses them.
+#[test]
+fn seeds_wait_while_the_node_knows_peers() {
+    use bqpcoin::net::addrman::PeerAddr;
+    let seed = node("seed-late");
+    let dead = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let entry = PeerAddr {
+        addr: dead,
+        node_id: Some(identity("seed-dead").address()),
+        last_seen: now_secs(),
+    };
+    let start = std::time::Instant::now();
+    let (a, dir) = node_with_book("seed-wait", vec![entry], |c| {
+        c.target_outbound = 1;
+        c.seeds = vec![(seed.local_addr().unwrap(), Some(seed.node_id()))];
+        c.seed_fallback_delay = Duration::from_secs(4);
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(
+        !has_peer(&a, seed.node_id()),
+        "the seed left alone at first"
+    );
+    assert!(eventually(|| has_peer(&a, seed.node_id())), "then used");
+    assert!(start.elapsed() >= Duration::from_secs(4));
+    drop(a);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A node that starts knowing no peers (a new data directory) uses its
+/// seeds at once, however long the fallback delay.
+#[test]
+fn a_node_knowing_no_peers_uses_seeds_at_once() {
+    let seed = node("seed-now");
+    let (a, dir) = node_with_book("seed-fresh", vec![], |c| {
+        c.target_outbound = 1;
+        c.seeds = vec![(seed.local_addr().unwrap(), Some(seed.node_id()))];
+        c.seed_fallback_delay = Duration::from_secs(3600);
+    });
+    assert!(eventually(|| has_peer(&a, seed.node_id())));
+    drop(a);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A restarted node reconnects to its previous outbound peers (anchors)
 /// and remembers verified addresses, without seeds or manual connects.
 #[test]

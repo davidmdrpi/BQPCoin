@@ -193,7 +193,7 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `tests/wallet_file.rs` | The wallet file: round trip, locked wallets, passphrases, nothing secret in the clear, tampering, sections bound to their wallet, saving, unlock checks |
 | `tests/mempool.rs` | The mempool file and budget: round trip in order, transactions invalid since saving skipped, bad files refused whole, eviction by fee rate |
 | `tests/node_mempool.rs` | A restarted node reloading its pool and announcing it to a reconnecting peer; a damaged file ignored; peers that are behind, far behind or short of maturity still getting payments; more announced than remembered recovered with `GetPool` |
-| `tests/node_lifecycle.rs` | The binary: `stop` and SIGTERM saving the pool for the next start; a node with its output closed keeps running |
+| `tests/node_lifecycle.rs` | The binary: `stop` and SIGTERM saving the pool for the next start; a node with its output closed keeps running; the seed choice (defaults, `--seed`, `--no-default-seeds`) reported |
 | `tests/rpc.rs` | The RPC: the cookie, errors, loopback only (server and client), unauthenticated bodies never read, the wallet's lock cycle (renewal needs the passphrase) and restart, payments in a row, the mainnet default scheme, restoring later addresses, rescanning after sync, a restored wallet's next address inside the next restore's gap, retrying a failed stateful creation, three nodes co-signing |
 | `tests/claim_tool.rs` | The claim tool: WIF vectors, snapshot files, a key's entries in every format, claims accepted |
 | `tests/cli.rs` | The binary end to end: node, RPC, wallet, send and claim subcommands, secrets on standard input, resuming a claim batch, a second node restoring the wallet |
@@ -208,7 +208,7 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `tests/sigagg.rs` | Signature aggregation: the reference verifier against the `slh-dsa` crate on every parameter set, exact permutation counts, the chain AIR's constraints each isolated, the whole statement bound into the transcript, the profiles' security estimates, prove and verify; ignored benchmarks (proving, counts across signatures) |
 | `tests/snapshot.rs` | Snapshot: outputs parsed from raw scripts, per-format output hashes, one spent output exposing the key's untouched outputs, x-only keys and both parities, entries keyed by outpoint (duplicates rejected, twins kept, order-independent root) |
 | `tests/claim.rs` | secp256k1 and the claim: references against `k256`, tampering, a correct-but-forbidden doubling, encoding link, statement binding, security estimates |
-| `tests/p2p.rs` | Networking tests over localhost: sync, batched headers, tx/block relay, multi-hop, cross-node reorg, identity pinning, banning, discovery, seeds, anchors, address flooding, block-relay-only links, feelers, inbound eviction, false-claim correction, invalid-claim bans, snapshot mismatch at the handshake, byte-bounded relay |
+| `tests/p2p.rs` | Networking tests over localhost: sync, batched headers, tx/block relay, multi-hop, cross-node reorg, identity pinning, banning, discovery, seeds (used at once by a new node, only after a delay by one that knows peers), anchors, address flooding, block-relay-only links, feelers, inbound eviction, false-claim correction, invalid-claim bans, snapshot mismatch at the handshake, byte-bounded relay |
 
 ## Status
 
@@ -216,8 +216,9 @@ This is a working prototype, **not audited and not for real value**.
 What exists: consensus rules, validation, reorgs, wallet, mempool, miner,
 crash-safe persistent storage, and an encrypted, authenticated P2P network
 with header-first sync and peer discovery, and a wallet with an
-encrypted wallet file, a JSON-RPC interface and command-line clients. What
-does not exist yet: a mainnet seed list.
+encrypted wallet file, a JSON-RPC interface and command-line clients.
+The seed plumbing exists (identity-pinned default seeds, used only as a
+fallback), but mainnet's list is empty until launch nodes exist.
 
 The P2P KEM crates (`frodo-kem-rs`, and `hqc-kem`, a release candidate)
 are pure Rust and unaudited. Their Fujisaki–Okamoto re-encryption checks use
