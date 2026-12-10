@@ -350,7 +350,20 @@ are clients of it.
 
 * **Transport and access.** JSON-RPC 1.0-style requests (positional
   params) over HTTP/1.1 `POST`, on **loopback addresses only** (default
-  port: the P2P port + 1). Each request is authenticated with HTTP Basic
+  port: the node's own P2P port + 1, so nodes given distinct `--listen`
+  ports get distinct RPC ports; an ephemeral P2P port, or 65535, gets an
+  ephemeral RPC port). Only the port follows `--listen`: the RPC host is
+  always `127.0.0.1`, so a node listening for peers on `0.0.0.0` still
+  serves its RPC on loopback. The node records the address in
+  `<datadir>/rpc.addr` while it runs (overwritten at each start, so one
+  left by a killed node is replaced), and the client, given `--datadir`,
+  finds it there (`--rpc` overrides). A missing, unreadable or malformed
+  record is an error, never a fallback to a default port, where another
+  node could receive the cookie. Before any command, the client asks the
+  node for its network (`getinfo`) and refuses one other than the
+  network it was given (`--network`, regtest by default), so a mainnet
+  data directory used without `--network main` reaches no wallet. Each
+  request is authenticated with HTTP Basic
   against a random cookie the node writes owner-only to
   `<datadir>/rpc.cookie` at start and removes at shutdown, compared in
   constant time; whoever can read the data directory can drive the node.
@@ -424,7 +437,7 @@ are clients of it.
   a second payment before the first confirms uses other coins instead of
   signing a conflict (which, for a stateful wallet, would spend a
   one-time leaf for nothing).
-* **Methods.** Node: `getinfo`, `stop` (a clean shutdown), `sendrawtransaction`, `getrawmempool`,
+* **Methods.** Node: `getinfo`, `getblockcount`, `stop` (a clean shutdown), `sendrawtransaction`, `getrawmempool`,
   `generatetoaddress` (regtest only). Wallet: `createwallet` (returns the
   seed once, to back up), `restorewallet` (seed, passphrase, scheme,
   `keys`), `walletpassphrase`, `walletlock`, `getwalletinfo`,

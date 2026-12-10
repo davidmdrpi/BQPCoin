@@ -67,6 +67,9 @@ const COOKIE_USER: &str = "__cookie__";
 pub const WALLET_FILE: &str = "wallet.dat";
 pub const SIGNING_STATE_FILE: &str = "wallet.signing-state";
 pub const COOKIE_FILE: &str = "rpc.cookie";
+/// Where the running node's RPC listens, so a client given only the data
+/// directory finds it whatever port it was given.
+pub const RPC_ADDR_FILE: &str = "rpc.addr";
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -242,6 +245,7 @@ pub struct RpcServer {
     ctx: Arc<Ctx>,
     addr: SocketAddr,
     cookie: PathBuf,
+    addr_file: PathBuf,
     threads: Vec<thread::JoinHandle<()>>,
 }
 
@@ -272,6 +276,7 @@ impl RpcServer {
         let listener = TcpListener::bind(listen)?;
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
+        write_private(&data_dir.join(RPC_ADDR_FILE), addr.to_string().as_bytes())?;
         let ctx = Arc::new(Ctx {
             node,
             wallet: Mutex::new(wallet),
@@ -291,6 +296,7 @@ impl RpcServer {
             ctx,
             addr,
             cookie: cookie_path,
+            addr_file: data_dir.join(RPC_ADDR_FILE),
             threads,
         })
     }
@@ -332,6 +338,7 @@ impl RpcServer {
             .unwrap_or_else(|e| e.into_inner())
             .lock();
         let _ = std::fs::remove_file(&self.cookie);
+        let _ = std::fs::remove_file(&self.addr_file);
     }
 }
 
@@ -609,6 +616,7 @@ fn seed(s: &str) -> Result<[u8; 64], RpcError> {
 pub const METHODS: &[(&str, &str)] = &[
     ("help", ""),
     ("getinfo", ""),
+    ("getblockcount", ""),
     ("stop", ""),
     ("sendrawtransaction", "hex"),
     ("getrawmempool", ""),
@@ -658,6 +666,7 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
             ctx.stop.store(true, Ordering::SeqCst);
             Ok(json!("stopping"))
         }
+        "getblockcount" => Ok(json!(node.tip().0)),
         "getinfo" => {
             let (height, tip) = node.tip();
             let (chain_id, network, snapshot, mempool, mempool_bytes) = node.with_state(|s| {
@@ -1139,6 +1148,14 @@ pub fn read_cookie(data_dir: &Path) -> io::Result<String> {
     Ok(std::fs::read_to_string(data_dir.join(COOKIE_FILE))?
         .trim()
         .to_string())
+}
+
+/// Read where a node's RPC listens, as it recorded in `data_dir`.
+pub fn read_rpc_addr(data_dir: &Path) -> io::Result<SocketAddr> {
+    std::fs::read_to_string(data_dir.join(RPC_ADDR_FILE))?
+        .trim()
+        .parse()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e}")))
 }
 
 /// Call `method` with `params` on the node at `addr`, authenticating with

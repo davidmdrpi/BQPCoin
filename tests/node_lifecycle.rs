@@ -22,6 +22,11 @@ fn dir(tag: &str) -> PathBuf {
 
 /// Start a node on `dir`; its process and RPC address.
 fn spawn(dir: &Path) -> (Child, String) {
+    spawn_with(dir, &[])
+}
+
+/// [`spawn`] with extra node arguments.
+fn spawn_with(dir: &Path, extra: &[&str]) -> (Child, String) {
     let mut child = Command::new(BIN)
         .args([
             "node",
@@ -32,6 +37,7 @@ fn spawn(dir: &Path) -> (Child, String) {
             "--max-outbound",
             "0",
         ])
+        .args(extra)
         .arg("--datadir")
         .arg(dir)
         .stdout(Stdio::piped())
@@ -323,4 +329,111 @@ fn the_seed_choice_is_reported() {
         seeds_line(&["--no-default-seeds"]),
         "none (--no-default-seeds)"
     );
+}
+
+/// A client command, given a data directory: its exit status and stderr.
+fn client(dir: &Path, args: &[&str]) -> (bool, String) {
+    let out = Command::new(BIN)
+        .args(args)
+        .arg("--datadir")
+        .arg(dir)
+        .env("BQPCOIN_PASSPHRASE", "x")
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// The client finds the RPC through `rpc.addr`, but only talks to a node on
+/// the network it was asked for: a mainnet data directory, used without
+/// `--network main`, is refused before any wallet command is sent.
+#[test]
+fn the_client_refuses_a_node_on_another_network() {
+    let d = dir("net");
+    let (mut child, _) = spawn_with(&d, &["--network", "main", "--no-default-seeds"]);
+    let (ok, err) = client(&d, &["wallet", "info"]);
+    assert!(!ok);
+    assert!(
+        err.contains("is on \"bqpcoin-main\", not bqpcoin-regtest"),
+        "{err}"
+    );
+    let (ok, err) = client(&d, &["send", "bqp1x", "1", "--network", "regtest"]);
+    assert!(!ok && err.contains("pass --network to match"), "{err}");
+    let (ok, err) = client(&d, &["rpc", "getblockcount", "--network", "main"]);
+    assert!(ok, "{err}");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A malformed or missing `rpc.addr` is an error, reported before any
+/// connection: the request never falls back to the default port, where
+/// another node could receive the cookie.
+#[test]
+fn a_bad_rpc_address_record_is_an_error_not_a_default() {
+    let d = dir("addr");
+    let (mut child, _) = spawn(&d);
+    // Something listening on the regtest default RPC port, as another node
+    // would be (skipped if the port is taken). It notes any connection and
+    // closes it at once, so a redirected request fails fast.
+    let reached = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let decoy = std::net::TcpListener::bind("127.0.0.1:19445").ok();
+    if let Some(l) = decoy {
+        let r = reached.clone();
+        std::thread::spawn(move || {
+            for c in l.incoming() {
+                r.store(true, std::sync::atomic::Ordering::SeqCst);
+                drop(c);
+            }
+        });
+    }
+    let real = std::fs::read_to_string(d.join(rpc::RPC_ADDR_FILE)).unwrap();
+    for bad in ["not an address", ""] {
+        std::fs::write(d.join(rpc::RPC_ADDR_FILE), bad).unwrap();
+        let (ok, err) = client(&d, &["wallet", "info"]);
+        assert!(
+            !ok && err.contains("cannot read the node's RPC address"),
+            "{err}"
+        );
+    }
+    std::fs::remove_file(d.join(rpc::RPC_ADDR_FILE)).unwrap();
+    let (ok, err) = client(&d, &["wallet", "info"]);
+    assert!(!ok && err.contains("is the node running"), "{err}");
+    assert!(
+        !reached.load(std::sync::atomic::Ordering::SeqCst),
+        "a request went to the default port"
+    );
+    std::fs::write(d.join(rpc::RPC_ADDR_FILE), real).unwrap();
+    let (ok, err) = client(&d, &["rpc", "getblockcount"]);
+    assert!(ok, "{err}");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A node killed outright leaves its `rpc.addr` behind: the client then
+/// reports that the node isn't reachable, and the next start overwrites
+/// the record.
+#[test]
+fn a_stale_rpc_address_is_reported_and_replaced() {
+    let d = dir("stale");
+    let (mut child, first) = spawn(&d);
+    child.kill().unwrap(); // SIGKILL: no clean shutdown
+    child.wait().unwrap();
+    assert!(d.join(rpc::RPC_ADDR_FILE).exists(), "left behind");
+    let (ok, err) = client(&d, &["rpc", "getblockcount"]);
+    assert!(!ok && err.contains("is the node running?"), "{err}");
+    let (mut child, second) = spawn(&d);
+    assert_eq!(
+        std::fs::read_to_string(d.join(rpc::RPC_ADDR_FILE)).unwrap(),
+        second
+    );
+    assert_ne!(first, second, "a new ephemeral port");
+    let (ok, err) = client(&d, &["rpc", "getblockcount"]);
+    assert!(ok, "{err}");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
 }
