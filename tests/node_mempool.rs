@@ -218,3 +218,49 @@ fn a_payment_from_an_immature_coinbase_arrives_when_it_matures() {
     drop(a);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A receiver more than 200 blocks behind (past the deferred set's age
+/// limit) still gets a reloaded payment funded at height 202+, on the
+/// original connection: what a peer announces while we are still
+/// downloading from it is asked for once we have caught up.
+#[test]
+fn a_receiver_far_behind_gets_the_payment_after_catching_up() {
+    let d = dir("far");
+    let w = Wallet::from_seed([9; 64], SigScheme::SlhDsaShake128f);
+    let other = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"other").address();
+    let payee = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"payee").address();
+    let a = node("nf-a", Some(&d));
+    // Blocks ten minutes apart (mined back to back, the difficulty would
+    // climb at every retarget).
+    let mine_timed = |to: Address| {
+        let mut b = a.with_state(|s| {
+            let t = 1_764_892_800 + 600 * (s.chain.height() as u64 + 1);
+            bqpcoin::miner::build_template(&s.chain, &s.mempool, to, t)
+        });
+        bqpcoin::miner::mine(&mut b, &Params::regtest().pow, u64::MAX);
+        a.submit_block(b).unwrap();
+    };
+    for _ in 0..201 {
+        mine_timed(other);
+    }
+    for _ in 0..4 {
+        mine_timed(w.primary_address()); // heights 202-205
+    }
+    let tx = a
+        .with_state(|s| w.pay(&s.chain, payee, COIN, 1_000))
+        .unwrap();
+    let txid = a.submit_tx(tx).unwrap();
+    drop(a);
+    let a = node("nf-a", Some(&d));
+    let b = node("nf-b", None);
+    b.connect(a.local_addr().unwrap(), Some(a.node_id()))
+        .unwrap();
+    assert!(b.wait_until(Duration::from_secs(120), |s| s.chain.height() == 205));
+    assert!(
+        b.wait_until(Duration::from_secs(30), |s| s.mempool.contains(&txid)),
+        "the payment, asked for once caught up"
+    );
+    assert_eq!(b.peers().len(), 1, "on the original connection");
+    drop(a);
+    let _ = std::fs::remove_dir_all(&d);
+}

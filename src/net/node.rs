@@ -561,6 +561,14 @@ macro_rules! log {
     };
 }
 
+/// `InvTx` messages announcing `ids`, each within the protocol's
+/// [`MAX_INV`] (a larger one gets its sender banned).
+fn inv_tx_messages(ids: &[Hash512]) -> Vec<Message> {
+    ids.chunks(MAX_INV)
+        .map(|c| Message::InvTx(c.to_vec()))
+        .collect()
+}
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -858,7 +866,15 @@ struct PeerCtx {
     got_version: bool,
     /// This peer's outbound queue.
     queue: Arc<SendQueue>,
+    /// A `GetHeaders` is out and its `Headers` hasn't come back.
+    headers_requested: std::cell::Cell<bool>,
+    /// Transactions this peer announced while we were still downloading
+    /// from it (its pool, at connection): asked for once caught up.
+    announced: HashSet<Hash512>,
 }
+
+/// Transactions remembered from one peer's announcements while syncing.
+const MAX_ANNOUNCED_WHILE_SYNCING: usize = 4 * MAX_INV;
 
 impl PeerCtx {
     /// Everything this (the peer's reader) thread sends answers the peer's
@@ -867,7 +883,40 @@ impl PeerCtx {
     /// dropped if it stays stalled), never the node. Never called with the
     /// state lock held.
     fn send(&self, m: Message) {
+        if matches!(m, Message::GetHeaders { .. }) {
+            self.headers_requested.set(true);
+        }
         let _ = self.reply(encode(&m));
+    }
+
+    /// This peer has nothing more to send us for now: no header page asked
+    /// for and unanswered, none to ask for, and no block queued, in flight
+    /// or waiting in the backlog.
+    fn caught_up(&self) -> bool {
+        let s = &self.sync;
+        !self.headers_requested.get()
+            && !s.more_headers
+            && s.in_flight.is_empty()
+            && s.queue.is_empty()
+            && s.backlog.is_empty()
+    }
+
+    /// Once caught up with this peer, ask for the transactions it announced
+    /// while we were still downloading (which we couldn't have checked).
+    fn flush_announced(&mut self) {
+        if self.announced.is_empty() || !self.caught_up() {
+            return;
+        }
+        let st = self.shared.lock();
+        let want: Vec<Hash512> = self
+            .announced
+            .drain()
+            .filter(|id| !st.mempool.contains(id) && !st.deferred.contains(id))
+            .collect();
+        drop(st);
+        for chunk in want.chunks(MAX_INV) {
+            self.send(Message::GetTxs(chunk.to_vec()));
+        }
     }
 
     /// [`send`](Self::send) an encoded message; `Err` once the peer is
@@ -985,8 +1034,8 @@ impl PeerCtx {
                         .iter()
                         .map(|t| t.txid())
                         .collect();
-                    for chunk in ids.chunks(MAX_INV) {
-                        self.send(Message::InvTx(chunk.to_vec()));
+                    for m in inv_tx_messages(&ids) {
+                        self.send(m);
                     }
                 }
             }
@@ -1017,7 +1066,12 @@ impl PeerCtx {
                 };
                 self.send(Message::Headers(hs));
             }
-            Message::Headers(hs) => return self.on_headers(hs),
+            Message::Headers(hs) => {
+                self.headers_requested.set(false);
+                let v = self.on_headers(hs);
+                self.flush_announced();
+                return v;
+            }
             Message::GetBlocks(hashes) => {
                 let mut missing = vec![];
                 let mut seen = HashSet::new();
@@ -1039,7 +1093,11 @@ impl PeerCtx {
                     self.send(Message::NotFound(missing));
                 }
             }
-            Message::Block(b) => return self.on_block(b),
+            Message::Block(b) => {
+                let v = self.on_block(b);
+                self.flush_announced();
+                return v;
+            }
             Message::NotFound(hs) => {
                 for h in hs {
                     if self.sync.in_flight.remove(&h) {
@@ -1055,7 +1113,16 @@ impl PeerCtx {
                     .filter(|id| !st.mempool.contains(id) && !st.deferred.contains(id))
                     .collect();
                 drop(st);
-                if !want.is_empty() {
+                // Still downloading from this peer: what it announces may
+                // spend outputs in blocks we don't have yet. Remember it
+                // (boundedly) and ask once caught up.
+                if !self.caught_up() {
+                    for id in want {
+                        if self.announced.len() < MAX_ANNOUNCED_WHILE_SYNCING {
+                            self.announced.insert(id);
+                        }
+                    }
+                } else if !want.is_empty() {
                     self.send(Message::GetTxs(want));
                 }
             }
@@ -1438,7 +1505,9 @@ impl PeerCtx {
             r
         };
         if !entered.is_empty() {
-            sh.broadcast_tx(&Message::InvTx(entered), None);
+            for m in inv_tx_messages(&entered) {
+                sh.broadcast_tx(&m, None);
+            }
         }
         let verdict = match res {
             Ok(Accepted::NewTip {
@@ -1607,6 +1676,8 @@ fn run_peer(
             getaddr_answered: false,
             got_version: false,
             queue: rqueue,
+            headers_requested: std::cell::Cell::new(false),
+            announced: HashSet::new(),
         };
         let mut first = version;
         loop {
@@ -2317,7 +2388,9 @@ impl Node {
             r
         };
         if !entered.is_empty() {
-            self.shared.broadcast_tx(&Message::InvTx(entered), None);
+            for m in inv_tx_messages(&entered) {
+                self.shared.broadcast_tx(&m, None);
+            }
         }
         if let Accepted::NewTip { height, .. } = res {
             log!(self.shared, "mined tip {height} {}…", &hash.to_hex()[..12]);
@@ -2392,6 +2465,27 @@ impl Drop for Node {
 mod tests {
     use super::*;
     use crate::crypto::SigScheme;
+
+    /// Every inventory the node sends fits the protocol: 1,001 IDs make two
+    /// messages that decode, where one message of 1,001 doesn't.
+    #[test]
+    fn inventory_is_split_at_the_protocol_limit() {
+        let ids: Vec<Hash512> = (0..=MAX_INV as u32)
+            .map(|i| crate::hash::tagged_hash("t", &[&i.to_le_bytes()]))
+            .collect();
+        assert_eq!(ids.len(), 1_001);
+        let msgs = inv_tx_messages(&ids);
+        assert_eq!(msgs.len(), 2);
+        let mut back = vec![];
+        for m in &msgs {
+            match Message::decode(&m.encode()).unwrap() {
+                Message::InvTx(v) => back.extend(v),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(back, ids);
+        assert!(Message::decode(&Message::InvTx(ids).encode()).is_err());
+    }
 
     fn node(tag: &str, seeds: Vec<(SocketAddr, Option<Address>)>) -> Node {
         let params = Params::regtest();

@@ -242,7 +242,8 @@ fn a_verbose_restart_with_output_closed_keeps_running() {
 
 /// `stop` while a long `generatetoaddress` is running: the mining stops
 /// between blocks, no block is taken once shutdown begins, and the node
-/// exits promptly and cleanly; it starts again on a consistent chain.
+/// exits promptly and cleanly; it starts again on a consistent chain short
+/// of the request (the RPC's cap is 1,000 blocks).
 #[test]
 fn stop_cancels_mining_in_progress() {
     let d = dir("mining");
@@ -257,10 +258,21 @@ fn stop_cancels_mining_in_progress() {
             a2.parse().unwrap(),
             &cookie,
             "generatetoaddress",
-            json!([1_000_000, me]),
+            json!([1_000, me]),
         )
     });
-    std::thread::sleep(Duration::from_millis(500));
+    // Mining under way: some blocks, far from all.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let h = call(&d, &addr, "getinfo", json!([]))["height"]
+            .as_u64()
+            .unwrap();
+        if h >= 5 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no mining progress");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let asked = Instant::now();
     call(&d, &addr, "stop", json!([]));
     assert!(wait_exit(&mut child).success());
@@ -277,7 +289,7 @@ fn stop_cancels_mining_in_progress() {
     let h = call(&d, &addr, "getinfo", json!([]))["height"]
         .as_u64()
         .unwrap();
-    assert!(h > 0 && h < 1_000_000);
+    assert!((5..1_000).contains(&h), "stopped part way: {h}");
     let _ = child.kill();
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&d);

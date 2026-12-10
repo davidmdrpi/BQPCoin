@@ -1246,6 +1246,16 @@ A node with a data directory keeps its pool in `<datadir>/mempool.dat`:
   announces its pool (`InvTx`, in batches of `MAX_INV`), and the peer
   fetches what it lacks. A restarted node's reloaded transactions reach
   the network that way; so does any pool to a newly connected peer.
+  Every inventory the node sends, at handshake or when deferred
+  transactions enter at a new tip, is split at `MAX_INV` (a larger one
+  would get it banned).
+* **Inventory held while syncing.** While the receiver is still
+  downloading from a peer (a header page asked for and unanswered, more
+  to ask for, or blocks queued, in flight or in the backlog), what that
+  peer announces is remembered (at most 4,000 IDs per peer) rather than
+  requested: its transactions may spend outputs in blocks not yet here.
+  Once caught up with that peer, the receiver asks for them, on the same
+  connection, however far behind it started.
 * **Deferred transactions.** A peer still catching up gets the
   announcement before the blocks that fund those transactions; a peer a
   block behind gets a payment from a coinbase not yet mature for it; a
@@ -1255,9 +1265,9 @@ A node with a data directory keeps its pool in `<datadir>/mempool.dat`:
   the oldest evicted first) and tried again at **every new tip**: a
   state-only check first, then full admission, and relay once it enters.
   It is dropped when it enters, fails for another reason, or 200 blocks
-  pass. Nothing is downloaded again, and no count runs out while the
-  peer pages through headers. Announcements of deferred transactions
-  aren't requested again.
+  pass; the inventory held while syncing keeps that age limit from
+  mattering during a long catch-up. Nothing is downloaded again, and
+  announcements of deferred transactions aren't requested again.
 * **A clean stop** (Ctrl-C or SIGTERM on Linux, or the `stop` RPC) runs in
   one order, owned by `Node::shutdown`: the RPC first (no new connections,
   open ones closed and drained; a `generatetoaddress` in progress stops
@@ -1288,14 +1298,16 @@ its pool and announces it to a reconnecting peer, which fetches the
 payment it missed; a damaged file ignored; a peer still behind the
 funding block getting the payment once caught up, and one whose funding
 block is pages of headers away; a payment from a coinbase a block short
-of maturity arriving when it matures; shutdown saving everything
+of maturity arriving when it matures; a receiver more than 200 blocks
+behind getting the payment once caught up, on the original connection;
+shutdown saving everything
 accepted and accepting nothing after); `tests/mempool.rs` also covers the
 deferred set (entering when due, kept until then, expiring, the oldest
 evicted); `tests/node_lifecycle.rs`
 (the binary: `stop` and SIGTERM each save the pool for the next start,
 `stop` closing an idle RPC connection rather than waiting it out, `stop`
-cutting a long `generatetoaddress` short and starting again on a
-consistent chain, and a
+cutting a `generatetoaddress` of 1,000 blocks short (the restarted chain
+below that) and starting again on a consistent chain, and a
 node started, or restarted verbose, with its output closed keeps
 running). Each guarantee's
 test fails without it (checked by mutation).
