@@ -392,8 +392,11 @@ are clients of it.
   and signs with its fallback. The passphrase is checked before any state
   is made; if the wallet file then can't be written, the state this call
   made is removed (its seed is gone with the failed wallet, so no key of
-  it ever signed), so a retry works. State already there is never
-  touched: creation refuses until it is moved aside.
+  it ever signed), so a retry works; so are the files of a state whose
+  own creation fails partway (the lock it had made, a half-written
+  state), removed by the constructor, which knows they are its own.
+  State already there, or a stray lock file, is never touched: creation
+  refuses until it is moved aside.
 * **New wallets** default to SLH-DSA-SHAKE-256s (category 5) on mainnet,
   and 128f on regtest; a scheme the network doesn't allow is refused.
 * **Restoring from the seed.** The seed doesn't say how many addresses were
@@ -406,6 +409,12 @@ are clients of it.
   shows, deriving only keys the wallet lacks. Discovery checks addresses
   against one snapshot of the chain's funded addresses, so the node's
   lock is held for one pass over the UTXO set, not while keys derive.
+  The keys discovery derives to *look* are not *issued*: the wallet keeps
+  a separate, persisted issuance cursor, moved past keys handed out
+  (`getnewaddress`, `newpolicykey`, imported origins) and keys found
+  funded, never past the lookahead. A wallet restored with nothing to
+  find hands out index 1 next, not 20, so its first payment lands inside
+  the gap the next default restore or rescan scans.
   Policy keys come back with their descriptors (§2b).
 * **Payments in a row.** `send` never selects an output a pooled
   transaction already spends, and holds the wallet through submission, so
@@ -439,7 +448,11 @@ are clients of it.
   the file's root against the node's (`getinfo`), proves one claim per
   entry (seconds each) paying its value less a fee to a BQPCoin address,
   and submits them (`sendrawtransaction`), or prints them with
-  `--dry-run`. Each entry is handled on its own, so an interrupted run can
+  `--dry-run`. The snapshot file's root is checked against the node's
+  first, before any entry is skipped or proved. Outpoints are shown and
+  selected (`--outpoint`, any case) with the txid as Bitcoin prints it,
+  in reversed byte order; the snapshot stores the internal order. Each
+  entry is handled on its own, so an interrupted run can
   simply be repeated: entries already claimed on chain or pending in the
   pool (`claimstatus`, by nullifier) are reported and skipped before any
   proving, as is an entry worth no more than the fee, and a failure on
@@ -460,15 +473,20 @@ without reading its body, the wallet's create/lock/unlock/relock/restart
 cycle with a wrong passphrase unable to renew it, two payments before
 either confirms, the mainnet default scheme, a restore finding a later
 address's funds and spending them (and `keys` past the gap), a restore
-before sync completed by a rescan after it, a failed stateful creation
-retried with existing state left alone, and three nodes co-signing a
-2-of-3 over the RPC); `tests/claim_tool.rs`
+before sync completed by a rescan after it, a restored wallet's next
+address (index 1, also after a reopen) found by a later default restore
+and rescan, a failed stateful creation retried with existing state and
+a stray lock left alone, and three nodes co-signing a 2-of-3 over the
+RPC); `tests/stateful.rs` adds a state creation failing partway and
+leaving nothing behind; `tests/claim_tool.rs`
 (the Bitcoin wiki's WIF vectors, snapshot files, a key's entries in every
 format, claims built for the right snapshot and accepted); `tests/cli.rs`
 (the binary: a node with its RPC and a regtest snapshot, driven by the
 wallet, send, rpc and claim subcommands: secrets on standard input and
 refused as arguments (the claim key, a preimage, raw RPC parameters), a
-claim of one selected output and then a rerun claiming the other three
+wrong snapshot refused before anything is skipped, a claim of one
+output selected by its txid as Bitcoin prints it (upper case), then a
+rerun claiming the other three
 while skipping the claimed one and one below the fee, and a second node
 restoring the wallet from a seed on standard input to the same balance). Each
 guarantee's test fails without it (checked by mutation).

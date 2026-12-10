@@ -142,8 +142,10 @@ pub struct WalletPublic {
     pub scheme: SigScheme,
     pub id: crate::hash::Hash512,
     pub fingerprint: [u8; 4],
+    /// The issuance cursor: the next index `new_address` hands out.
     pub next_index: u32,
-    /// Public keys by derivation index.
+    /// Public keys by derivation index (issued ones, and discovery's
+    /// lookahead past the cursor).
     pub keys: Vec<(u32, PublicKey)>,
     pub descriptors: Vec<Descriptor>,
     pub preimage_hashes: Vec<[u8; 32]>,
@@ -156,7 +158,11 @@ pub struct Wallet {
     /// Public keys by index (key `i` derives from the seed and `i` alone,
     /// so any index derives on its own).
     pubs: BTreeMap<u32, PublicKey>,
-    /// The index `new_address` derives next: past every derived key.
+    /// The issuance cursor: the next index `new_address` (or
+    /// `new_policy_key`) hands out. Past every key handed out or seen
+    /// funded, but not past discovery's lookahead: those keys are derived to
+    /// look for funds, not issued, so a restored wallet's next address is
+    /// the first unused one, inside the gap the next restore scans.
     next_index: u32,
     by_address: HashMap<Address, u32>,
     by_key: HashMap<PublicKey, u32>,
@@ -256,7 +262,6 @@ impl Wallet {
     }
 
     fn add_public(&mut self, index: u32, pk: PublicKey) {
-        self.next_index = self.next_index.max(index.saturating_add(1));
         self.by_address.insert(pk.address(), index);
         self.by_key.insert(pk.clone(), index);
         self.pubs.insert(index, pk);
@@ -357,13 +362,18 @@ impl Wallet {
     pub fn new_address(&mut self) -> Result<Address, WalletError> {
         let index = self.next_index;
         self.derive(index)?;
+        self.issued(index);
         Ok(self.pubs[&index].address())
+    }
+
+    /// Key `index` is handed out (or known in use): never issue it again.
+    fn issued(&mut self, index: u32) {
+        self.next_index = self.next_index.max(index.saturating_add(1));
     }
 
     /// Derive key `index` (if it isn't yet), from the seed and `index`.
     fn derive(&mut self, index: u32) -> Result<(), WalletError> {
         if self.pubs.contains_key(&index) {
-            self.next_index = self.next_index.max(index.saturating_add(1));
             return Ok(());
         }
         let secrets = self.secrets.as_mut().ok_or(WalletError::Locked)?;
@@ -385,6 +395,7 @@ impl Wallet {
     pub fn new_policy_key(&mut self) -> Result<(PublicKey, KeyOrigin), WalletError> {
         let index = self.next_index;
         self.derive(index)?;
+        self.issued(index);
         Ok((
             self.pubs[&index].clone(),
             KeyOrigin {
@@ -420,6 +431,7 @@ impl Wallet {
         }
         for (_, index) in mine {
             self.derive(index)?;
+            self.issued(index);
         }
         let addr = d.address();
         self.descriptors.insert(addr, d.clone());
@@ -780,7 +792,8 @@ impl Wallet {
     }
 
     /// Derive receiving keys until `gap` consecutive indices hold no
-    /// funds by `funded`, as a restored wallet must: the seed alone doesn't
+    /// funds by `funded`, as a restored wallet must (moving the issuance
+    /// cursor past funded ones only, so the lookahead stays unissued): the seed alone doesn't
     /// say how many addresses were handed out. At least `keys` keys are
     /// derived regardless. Repeatable: keys the wallet has aren't derived
     /// again, so after more of the chain arrives it continues from where
@@ -807,6 +820,7 @@ impl Wallet {
             self.derive(index)?;
             if funded(&self.pubs[&index].address()) {
                 last_used = Some(index);
+                self.issued(index);
             }
             index += 1;
         }

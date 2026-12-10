@@ -819,18 +819,31 @@ mod client {
             .get("--fee")
             .map(|f| amount(f))
             .unwrap_or(rpc::DEFAULT_FEE);
+        // The file must be the node's snapshot before anything is
+        // interpreted: skipping an entry as claimed or below the fee means
+        // nothing for a different snapshot.
+        if bqpcoin::snapshot::snapshot_root(&entries) != root {
+            die(format!(
+                "{file} is not this network's snapshot (its root differs from the node's snapshot root)"
+            ));
+        }
         let mut claims = claimable(&entries, &k).unwrap_or_else(|| die("bad key"));
+        // Outpoints as Bitcoin shows them: the txid in the conventional
+        // (reversed) byte order, as block explorers and wallets print it,
+        // while the snapshot stores the internal order.
         let label = |e: &bqpcoin::snapshot::SnapshotEntry| {
-            format!(
-                "{}:{}",
-                bqpcoin::hash::to_hex(&e.outpoint.txid),
-                e.outpoint.vout
-            )
+            let mut txid = e.outpoint.txid;
+            txid.reverse();
+            format!("{}:{}", bqpcoin::hash::to_hex(&txid), e.outpoint.vout)
         };
-        // --outpoint TXID:VOUT[,TXID:VOUT...]: only these entries.
+        // --outpoint TXID:VOUT[,TXID:VOUT...]: only these entries (the
+        // txid as Bitcoin prints it).
         if let Some(sel) = a.flags.get("--outpoint") {
-            let wanted: Vec<&str> = sel.split(',').collect();
-            claims.retain(|c| wanted.contains(&label(&c.entry).as_str()));
+            let wanted: Vec<String> = sel
+                .split(',')
+                .map(|x| x.trim().to_ascii_lowercase())
+                .collect();
+            claims.retain(|c| wanted.contains(&label(&c.entry)));
         }
         if claims.is_empty() {
             die("the snapshot holds no (selected) output of this key");

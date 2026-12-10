@@ -131,14 +131,11 @@ fn the_cli_drives_a_wallet_payments_and_claims() {
         .iter()
         .enumerate()
         .map(|(i, o)| {
-            (
-                BtcOutPoint {
-                    txid: [i as u8 + 1; 32],
-                    vout: 0,
-                },
-                *o,
-                COIN,
-            )
+            // A txid that reads differently in each byte order, so that
+            // selecting by the order Bitcoin prints is tested.
+            let mut txid = [i as u8 + 1; 32];
+            txid[0] = 0xa0 + i as u8;
+            (BtcOutPoint { txid, vout: 0 }, *o, COIN)
         })
         .collect();
     // A fifth output of the key, worth less than the fee.
@@ -199,8 +196,40 @@ fn the_cli_drives_a_wallet_payments_and_claims() {
     );
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("never as an argument"));
+    // Another snapshot, whose only output of the key is below the fee
+    // (so it would only be skipped), is refused before anything else.
+    let wrong = dir.join("wrong.snap");
+    std::fs::write(
+        &wrong,
+        encode_snapshot(&build_snapshot(&outputs[4..], &[]).unwrap()),
+    )
+    .unwrap();
+    let mismatch = node.run(
+        &[
+            "claim",
+            "--snapshot",
+            wrong.to_str().unwrap(),
+            "--to",
+            &addr,
+            "--fee",
+            "1000",
+        ],
+        &format!("{WIF}\n"),
+    );
+    assert!(!mismatch.status.success());
+    assert!(
+        String::from_utf8_lossy(&mismatch.stderr).contains("not this network's snapshot"),
+        "{}",
+        String::from_utf8_lossy(&mismatch.stderr)
+    );
     // One selected output first, as an interrupted run would leave it.
-    let first = format!("{}:0", bqpcoin::hash::to_hex(&[1u8; 32]));
+    // The first output's txid as a Bitcoin wallet prints it (reversed),
+    // in upper case as some do.
+    let mut shown = [1u8; 32];
+    shown[0] = 0xa0;
+    shown.reverse();
+    let first = format!("{}:0", bqpcoin::hash::to_hex(&shown));
+    assert_ne!(shown[0], 0xa0);
     let claimed = node.cli_in(
         &[
             "claim",
@@ -211,7 +240,7 @@ fn the_cli_drives_a_wallet_payments_and_claims() {
             "--fee",
             "1000",
             "--outpoint",
-            &first,
+            &first.to_uppercase(),
         ],
         &format!("{WIF}\n"),
     );

@@ -712,7 +712,8 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
                 // Only a new seed can have signing state: its keys have
                 // never signed. Existing state is never touched.
                 None if sch.is_stateful() => {
-                    if state_path.exists() {
+                    let lock = PathBuf::from(format!("{}.lock", state_path.display()));
+                    if state_path.exists() || lock.exists() {
                         return Err(err(
                             codes::WALLET,
                             format!(

@@ -300,28 +300,43 @@ impl SigningState {
                 .write(true)
                 .create_new(true)
                 .open(&s.lock_path)?;
-            file.lock()?;
-            let mut held = Held {
-                _local: local,
-                file,
-            };
-            let mut token = [0u8; 32];
-            getrandom::fill(&mut token).map_err(|e| io::Error::other(e.to_string()))?;
-            let state = State {
-                wallet,
-                token,
-                count: 0,
-                next: BTreeMap::new(),
-            };
-            let (tmp, id) = s.write_pending(&state)?;
-            held.write(&Lock {
-                token,
-                count: 0,
-                file: id,
-                prev: NO_FILE,
-                pending: NO_PENDING,
-            })?;
-            s.install(&tmp)?;
+            // From here every file this creates is its own (the lock was
+            // created exclusively, and the state didn't exist): on any
+            // failure they are removed, so a retry can start afresh.
+            let result = (|| {
+                file.lock()?;
+                let mut held = Held {
+                    _local: local,
+                    file,
+                };
+                let mut token = [0u8; 32];
+                getrandom::fill(&mut token).map_err(|e| io::Error::other(e.to_string()))?;
+                let state = State {
+                    wallet,
+                    token,
+                    count: 0,
+                    next: BTreeMap::new(),
+                };
+                let (tmp, id) = s.write_pending(&state)?;
+                held.write(&Lock {
+                    token,
+                    count: 0,
+                    file: id,
+                    prev: NO_FILE,
+                    pending: NO_PENDING,
+                })?;
+                s.install(&tmp)
+            })();
+            if let Err(e) = result {
+                let mut tmp = s.path.as_os_str().to_owned();
+                tmp.push(".tmp");
+                // `remove_file` never removes a directory, so a path that
+                // was never ours is left alone.
+                let _ = std::fs::remove_file(PathBuf::from(tmp));
+                let _ = std::fs::remove_file(&s.path);
+                let _ = std::fs::remove_file(&s.lock_path);
+                return Err(e);
+            }
         }
         Ok(s)
     }

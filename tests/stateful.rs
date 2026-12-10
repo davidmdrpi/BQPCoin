@@ -773,3 +773,23 @@ fn signing_state_needs_inode_generations() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Creating signing state that fails partway (here the pending state file
+/// can't be written) leaves nothing behind: not the lock it had already
+/// made, nor the state. A retry then succeeds.
+#[test]
+fn a_failed_state_write_leaves_nothing_behind() {
+    let dir = state_dir("partial");
+    let path = dir.join("signing-state");
+    let lock = PathBuf::from(format!("{}.lock", path.display()));
+    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+    std::fs::create_dir(&tmp).unwrap();
+    assert!(Wallet::generate_with_signing_state(SigScheme::SlhDsaShake128f, &path).is_err());
+    assert!(!lock.exists(), "the lock it made is removed");
+    assert!(!path.exists());
+    assert!(tmp.is_dir(), "what wasn't its own is left alone");
+    std::fs::remove_dir(&tmp).unwrap();
+    let w = Wallet::generate_with_signing_state(SigScheme::SlhDsaShake128f, &path).unwrap();
+    assert!(w.has_signing_state());
+    let _ = std::fs::remove_dir_all(&dir);
+}

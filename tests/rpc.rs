@@ -503,8 +503,75 @@ fn a_failed_stateful_creation_can_be_retried() {
     assert!(e.message.contains("move it aside"), "{}", e.message);
     assert_eq!(std::fs::read(&state).unwrap(), b"not ours");
     std::fs::remove_file(&state).unwrap();
+    // A stray lock file is somebody's state too.
+    let lock = PathBuf::from(format!("{}.lock", state.display()));
+    std::fs::write(&lock, b"").unwrap();
+    let e = r
+        .call("createwallet", json!(["pass", "hybrid"]))
+        .unwrap_err();
+    assert!(e.message.contains("move it aside"), "{}", e.message);
+    std::fs::remove_file(&lock).unwrap();
     let created = r.ok("createwallet", json!(["pass", "hybrid"]));
     assert_eq!(created["one_time_signing"], true);
     assert!(state.exists());
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Discovery's lookahead isn't issued: a wallet restored with nothing to
+/// find hands out index 1 next (not 20), and keeps that cursor across a
+/// reopen, so the first payment it receives is inside the gap every later
+/// restore scans by default.
+#[test]
+fn a_restored_wallets_next_address_is_inside_the_next_restores_gap() {
+    let nodes: Vec<Arc<Node>> = (0..3).map(|i| node(&format!("rpc-cursor-{i}"))).collect();
+    for i in 1..3 {
+        nodes[i]
+            .connect(nodes[0].local_addr().unwrap(), Some(nodes[0].node_id()))
+            .unwrap();
+    }
+    let dirs: Vec<PathBuf> = (0..3).map(|i| dir(&format!("cursor-{i}"))).collect();
+    let rpcs: Vec<Rpc> = (0..3).map(|i| Rpc::start(&nodes[i], &dirs[i])).collect();
+    // The original wallet, for the addresses its seed derives.
+    let seed = rpcs[0].ok("createwallet", json!(["pass"]))["seed"].clone();
+    rpcs[0].ok("walletpassphrase", json!(["pass", 600]));
+    let index1 = rpcs[0].ok("getnewaddress", json!([]));
+    let index2 = rpcs[0].ok("getnewaddress", json!([]));
+    // Restored on another node, nothing funded: 20 keys looked at, and the
+    // next address is index 1, then (after a reopen) index 2.
+    assert_eq!(
+        rpcs[1].ok("restorewallet", json!([seed, "pass"]))["keys"],
+        20
+    );
+    rpcs[1].ok("walletpassphrase", json!(["pass", 600]));
+    assert_eq!(rpcs[1].ok("getnewaddress", json!([])), index1);
+    let mut rpcs = rpcs;
+    drop(rpcs.remove(1));
+    rpcs.insert(1, Rpc::start(&nodes[1], &dirs[1]));
+    rpcs[1].ok("walletpassphrase", json!(["pass", 600]));
+    assert_eq!(rpcs[1].ok("getnewaddress", json!([])), index2);
+    // Index 1 receives the wallet's only payment.
+    let payee = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"payee")
+        .address()
+        .to_string();
+    mine(&nodes[0], index1.as_str().unwrap(), 1);
+    mine(&nodes[0], &payee, 2);
+    let h = nodes[0].tip().0;
+    for n in &nodes {
+        assert!(n.wait_until(Duration::from_secs(30), |s| s.chain.height() == h));
+    }
+    let subsidy = Params::regtest().subsidy(1);
+    // A default restore elsewhere, and a default rescan, both find it.
+    rpcs[2].ok("restorewallet", json!([seed, "pass"]));
+    assert_eq!(
+        rpcs[2].ok("getbalance", json!([])).as_u64().unwrap(),
+        subsidy
+    );
+    let r = rpcs[1].ok("rescanwallet", json!([]));
+    assert_eq!(r["balance"].as_u64().unwrap(), subsidy);
+    // And the cursor is past the funded key, never before it.
+    rpcs[2].ok("walletpassphrase", json!(["pass", 600]));
+    assert_eq!(rpcs[2].ok("getnewaddress", json!([])), index2);
+    for d in dirs {
+        let _ = std::fs::remove_dir_all(d);
+    }
 }
