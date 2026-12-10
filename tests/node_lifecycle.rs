@@ -294,3 +294,33 @@ fn stop_cancels_mining_in_progress() {
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Which seeds a node uses is predictable and reported: the network's
+/// defaults (none on regtest) unless `--seed` replaces them or
+/// `--no-default-seeds` turns them off.
+#[test]
+fn the_seed_choice_is_reported() {
+    let seeds_line = |extra: &[&str]| -> String {
+        let mut child = Command::new(BIN)
+            .args(["node", "--listen", "127.0.0.1:0", "--max-outbound", "0"])
+            .args(extra)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let line = BufReader::new(child.stdout.take().unwrap())
+            .lines()
+            .map(|l| l.unwrap())
+            .find_map(|l| l.strip_prefix("seeds").map(|s| s.trim().to_string()))
+            .expect("the node reported its seeds");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        line
+    };
+    assert_eq!(seeds_line(&[]), "0 default");
+    assert_eq!(seeds_line(&["--seed", "127.0.0.1:1"]), "1 given");
+    assert_eq!(
+        seeds_line(&["--no-default-seeds"]),
+        "none (--no-default-seeds)"
+    );
+}

@@ -31,6 +31,7 @@ use super::addrman::{
 };
 use super::handshake::{self, Established, HandshakeConfig, HandshakeError};
 use super::message::{MAX_ADDR, MAX_BLOCK_REQUEST, MAX_HEADERS, MAX_INV, MAX_LOCATOR, Message};
+use super::seeds::SeedSpec;
 use super::transport::CipherState;
 use crate::block::Block;
 use crate::chain::{Accepted, Chain, ChainError};
@@ -128,6 +129,12 @@ const MAX_ANCHORS: usize = 2;
 const PEERS_SAVE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const MEMPOOL_SAVE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const SEED_RETRY: Duration = Duration::from_secs(60);
+/// Default of [`NodeConfig::seed_fallback_delay`].
+pub const SEED_FALLBACK_DELAY: Duration = Duration::from_secs(30);
+
+/// Resolves a seed's name to its addresses (DNS by default; replaceable
+/// for tests).
+pub type SeedResolver = Arc<dyn Fn(&SeedSpec) -> io::Result<Vec<SocketAddr>> + Send + Sync>;
 
 pub struct NodeConfig {
     pub params: Params,
@@ -147,6 +154,22 @@ pub struct NodeConfig {
     pub target_outbound: usize,
     /// Bootstrap peers, dialled when the address book has nothing better.
     pub seeds: Vec<(SocketAddr, Option<Address>)>,
+    /// Bootstrap peers given by name. The node resolves them when it needs
+    /// seeds, and again every `seed_retry`, so DNS that is down at start,
+    /// or addresses that change, don't leave it isolated. Every address a
+    /// name resolves to (several, or IPv6 and IPv4) is a candidate, pinned
+    /// to the seed's identity; one identity is dialled through one address
+    /// at a time.
+    pub seed_names: Vec<SeedSpec>,
+    /// How soon a seed address is dialled again, and a seed name resolved
+    /// again.
+    pub seed_retry: Duration,
+    /// How seed names are resolved.
+    pub seed_resolver: SeedResolver,
+    /// A node that starts knowing peers (anchors or address-book entries)
+    /// leaves the seeds alone for this long, so a restart doesn't lean on
+    /// them. A node that starts knowing none uses them at once.
+    pub seed_fallback_delay: Duration,
     /// Keep non-routable addresses (loopback, private ranges) in the book.
     pub accept_private_addrs: bool,
     /// At most one outbound connection per network group (IPv4 /16).
@@ -195,6 +218,10 @@ impl NodeConfig {
             data_dir: None,
             target_outbound: 8,
             seeds: vec![],
+            seed_fallback_delay: SEED_FALLBACK_DELAY,
+            seed_names: vec![],
+            seed_retry: SEED_RETRY,
+            seed_resolver: Arc::new(|s: &SeedSpec| s.resolve()),
             // Local test networks run on loopback/private addresses, all in
             // one network group; public networks reject both.
             accept_private_addrs: local,
@@ -540,7 +567,18 @@ struct Shared {
     /// Anchors from the last run, tried before the address book.
     anchors: Mutex<Vec<PeerAddr>>,
     seed_tries: Mutex<HashMap<SocketAddr, Instant>>,
-    /// Operator-configured identity pins, keyed by canonical endpoint.
+    /// Seeds may be dialled from this moment: at start for a node that
+    /// knew no peers, after `seed_fallback_delay` otherwise.
+    seeds_from: Instant,
+    /// What the seed names last resolved to: their candidates and the pins
+    /// derived from them, replaced together on each resolution (so a pin
+    /// leaves with the answer that produced it).
+    seed_answers: Mutex<SeedAnswers>,
+    /// When the seed names were last resolved, and whether that's running.
+    seed_resolved: Mutex<Option<Instant>>,
+    seed_resolving: AtomicBool,
+    /// Operator-configured identity pins, keyed by canonical endpoint, for
+    /// the life of the configuration. They win over DNS-derived ones.
     pins: HashMap<SocketAddr, Address>,
     /// Handshake challenges and admitted first messages (anti-DoS).
     admission: handshake::Admission,
@@ -604,6 +642,15 @@ fn load_anchors(path: &Path) -> Vec<PeerAddr> {
 }
 
 impl Shared {
+    /// The identity pinned for `ep`: configured first, then the current
+    /// seed-name answers.
+    fn pin(&self, ep: &SocketAddr) -> Option<Address> {
+        self.pins
+            .get(ep)
+            .copied()
+            .or_else(|| self.seed_answers.lock().unwrap().pins.get(ep).copied())
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap()
     }
@@ -1924,7 +1971,8 @@ fn dial(
         return Err(NodeError::ShuttingDown);
     }
     let addr = canonical_endpoint(addr);
-    let expected = match (shared.pins.get(&addr), requested) {
+    let pin = shared.pin(&addr);
+    let expected = match (pin.as_ref(), requested) {
         // The operator asked for one identity and configured another.
         (Some(pin), Requested::Explicit(Some(req))) if *pin != req => {
             return Err(NodeError::PinConflict {
@@ -1957,8 +2005,7 @@ fn dial(
 fn note_dial_failure(shared: &Shared, addr: SocketAddr, err: &NodeError) {
     if let NodeError::Handshake(HandshakeError::UnexpectedPeer { got, .. }) = err {
         let ep = canonical_endpoint(addr);
-        if !shared.pins.contains_key(&ep) && shared.addrs.lock().unwrap().correct_claim(&ep, **got)
-        {
+        if shared.pin(&ep).is_none() && shared.addrs.lock().unwrap().correct_claim(&ep, **got) {
             log!(shared, "corrected a false identity claim for {ep}");
         }
     }
@@ -1989,7 +2036,7 @@ fn dial_exclusions(shared: &Shared) -> Exclusions {
 
 /// Pick the next outbound dial, if full-relay or block-relay-only
 /// connections are below target.
-fn next_dial(shared: &Shared) -> Option<(SocketAddr, Option<Address>, ConnKind)> {
+fn next_dial(shared: &Arc<Shared>) -> Option<(SocketAddr, Option<Address>, ConnKind)> {
     let (mut full, mut block) = (0, 0);
     for p in shared.peers.lock().unwrap().values() {
         if !p.info.inbound {
@@ -2051,17 +2098,107 @@ fn next_dial(shared: &Shared) -> Option<(SocketAddr, Option<Address>, ConnKind)>
     if let Some(pa) = shared.addrs.lock().unwrap().select(now, &ex) {
         return Some((pa.addr, pa.node_id, kind));
     }
-    // 3. Seeds, with a retry delay.
+    // 3. Seeds, with a retry delay, and only as a fallback for a node
+    //    that started knowing peers.
+    if Instant::now() < shared.seeds_from {
+        return None;
+    }
+    resolve_seed_names(shared);
+    let mut candidates = shared.config.seeds.clone();
+    candidates.extend(
+        shared
+            .seed_answers
+            .lock()
+            .unwrap()
+            .candidates
+            .iter()
+            .copied(),
+    );
+    // One dial per identity at a time: a seed reachable at several
+    // addresses (IPv6 and IPv4, say) is tried through one of them.
+    let busy: HashSet<Address> = {
+        let dialing = shared.dialing.lock().unwrap();
+        candidates
+            .iter()
+            .filter(|(a, _)| dialing.contains_key(&canonical_endpoint(*a)))
+            .filter_map(|(_, id)| *id)
+            .collect()
+    };
     let mut tries = shared.seed_tries.lock().unwrap();
-    for (addr, id) in &shared.config.seeds {
-        let ep = canonical_endpoint(*addr);
-        let due = tries.get(&ep).is_none_or(|t| t.elapsed() >= SEED_RETRY);
-        if due && usable(&ep, id) {
+    for (addr, id) in candidates {
+        let ep = canonical_endpoint(addr);
+        let due = tries
+            .get(&ep)
+            .is_none_or(|t| t.elapsed() >= shared.config.seed_retry);
+        if due && usable(&ep, &id) && !id.is_some_and(|i| busy.contains(&i)) {
             tries.insert(ep, Instant::now());
-            return Some((ep, *id, kind));
+            return Some((ep, id, kind));
         }
     }
     None
+}
+
+/// One round of seed-name answers: dial candidates and the identity pins
+/// they imply, published together.
+#[derive(Default)]
+struct SeedAnswers {
+    candidates: Vec<(SocketAddr, Option<Address>)>,
+    pins: HashMap<SocketAddr, Address>,
+}
+
+/// Resolve the seed names in the background, if due (never yet, or
+/// `seed_retry` since the last time) and not already running. Each
+/// resolution replaces the last; a name that fails is logged and tried
+/// again next time.
+fn resolve_seed_names(shared: &Arc<Shared>) {
+    if shared.config.seed_names.is_empty() {
+        return;
+    }
+    let mut last = shared.seed_resolved.lock().unwrap();
+    if last.is_some_and(|t| t.elapsed() < shared.config.seed_retry)
+        || shared.seed_resolving.swap(true, Ordering::SeqCst)
+    {
+        return;
+    }
+    *last = Some(Instant::now());
+    drop(last);
+    let sh = shared.clone();
+    thread::spawn(move || {
+        // Built from scratch from this round's answers: a pin derived from
+        // an address a name no longer resolves to is gone with it.
+        let mut answers = SeedAnswers::default();
+        for spec in &sh.config.seed_names {
+            match (sh.config.seed_resolver)(spec) {
+                Ok(addrs) => {
+                    for a in addrs {
+                        let ep = canonical_endpoint(a);
+                        if let Some(id) = spec.node_id {
+                            let taken = sh
+                                .pins
+                                .get(&ep)
+                                .or_else(|| answers.pins.get(&ep))
+                                .is_some_and(|p| *p != id);
+                            if taken {
+                                log!(
+                                    sh,
+                                    "seed {}: {ep} is pinned to another node; skipped",
+                                    spec.host
+                                );
+                                continue;
+                            }
+                            answers.pins.insert(ep, id);
+                        }
+                        if !answers.candidates.contains(&(ep, spec.node_id)) {
+                            answers.candidates.push((ep, spec.node_id));
+                        }
+                    }
+                }
+                Err(e) => log!(sh, "seed {}:{} not resolved: {e}", spec.host, spec.port),
+            }
+        }
+        *sh.seed_answers.lock().unwrap() = answers;
+        sh.seed_resolving.store(false, Ordering::SeqCst);
+    });
 }
 
 /// Pick a new-table entry to test with a feeler, if none is running.
@@ -2223,6 +2360,11 @@ impl Node {
             None => (AddrBook::new(accept_private), vec![]),
         };
         let mempool_max_bytes = config.mempool_max_bytes;
+        let seeds_from = if book.is_empty() && anchors.is_empty() {
+            Instant::now()
+        } else {
+            Instant::now() + config.seed_fallback_delay
+        };
         let shared = Arc::new(Shared {
             config,
             node_id,
@@ -2247,6 +2389,10 @@ impl Node {
             },
             anchors: Mutex::new(anchors),
             seed_tries: Mutex::new(HashMap::new()),
+            seeds_from,
+            seed_answers: Mutex::new(SeedAnswers::default()),
+            seed_resolved: Mutex::new(None),
+            seed_resolving: AtomicBool::new(false),
             pins,
             admission: handshake::Admission::new(),
             local_addr,

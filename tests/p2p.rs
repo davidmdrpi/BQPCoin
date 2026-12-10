@@ -384,6 +384,231 @@ fn bootstraps_from_seed() {
     assert!(eventually(|| has_peer(&b, a.node_id())));
 }
 
+/// Seeds are a fallback: a node that starts knowing peers (here one
+/// unreachable address-book entry) leaves them alone for
+/// `seed_fallback_delay`, then uses them.
+#[test]
+fn seeds_wait_while_the_node_knows_peers() {
+    use bqpcoin::net::addrman::PeerAddr;
+    let seed = node("seed-late");
+    let dead = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let entry = PeerAddr {
+        addr: dead,
+        node_id: Some(identity("seed-dead").address()),
+        last_seen: now_secs(),
+    };
+    let start = std::time::Instant::now();
+    let (a, dir) = node_with_book("seed-wait", vec![entry], |c| {
+        c.target_outbound = 1;
+        c.seeds = vec![(seed.local_addr().unwrap(), Some(seed.node_id()))];
+        c.seed_fallback_delay = Duration::from_secs(4);
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(
+        !has_peer(&a, seed.node_id()),
+        "the seed left alone at first"
+    );
+    assert!(eventually(|| has_peer(&a, seed.node_id())), "then used");
+    assert!(start.elapsed() >= Duration::from_secs(4));
+    drop(a);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A node that starts knowing no peers (a new data directory) uses its
+/// seeds at once, however long the fallback delay.
+#[test]
+fn a_node_knowing_no_peers_uses_seeds_at_once() {
+    let seed = node("seed-now");
+    let (a, dir) = node_with_book("seed-fresh", vec![], |c| {
+        c.target_outbound = 1;
+        c.seeds = vec![(seed.local_addr().unwrap(), Some(seed.node_id()))];
+        c.seed_fallback_delay = Duration::from_secs(3600);
+    });
+    assert!(eventually(|| has_peer(&a, seed.node_id())));
+    drop(a);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A seed given by name, with its resolver replaced: `answers` is what each
+/// call returns in turn (the last repeats).
+fn named_seed(
+    c: &mut NodeConfig,
+    id: Address,
+    answers: Vec<std::io::Result<Vec<std::net::SocketAddr>>>,
+) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+    use bqpcoin::net::seeds::SeedSpec;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let n = calls.clone();
+    let answers: Vec<_> = answers
+        .into_iter()
+        .map(|r| r.map_err(|e| e.to_string()))
+        .collect();
+    c.seed_names = vec![SeedSpec {
+        node_id: Some(id),
+        host: "seed.test".into(),
+        port: 1,
+    }];
+    c.seed_resolver = std::sync::Arc::new(move |_: &SeedSpec| {
+        let i = n.fetch_add(1, Ordering::SeqCst).min(answers.len() - 1);
+        answers[i].clone().map_err(std::io::Error::other)
+    });
+    calls
+}
+
+/// DNS down when the node starts: the seed name is resolved again later,
+/// and the node connects without a restart.
+#[test]
+fn a_seed_name_unresolved_at_start_is_resolved_later() {
+    let seed = node("seed-dns-late");
+    let ep = seed.local_addr().unwrap();
+    let mut calls = None;
+    let a = node_with("seed-dns-a", |c| {
+        c.target_outbound = 1;
+        c.seed_retry = Duration::from_millis(500);
+        calls = Some(named_seed(
+            c,
+            seed.node_id(),
+            vec![Err(std::io::Error::other("no DNS yet")), Ok(vec![ep])],
+        ));
+    });
+    assert!(eventually(|| has_peer(&a, seed.node_id())));
+    assert!(calls.unwrap().load(std::sync::atomic::Ordering::SeqCst) >= 2);
+}
+
+/// A name with several addresses: the first is dead, the second reached.
+#[test]
+fn every_address_a_seed_name_resolves_to_is_tried() {
+    let seed = node("seed-multi");
+    let dead = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let a = node_with("seed-multi-a", |c| {
+        c.target_outbound = 1;
+        c.seed_retry = Duration::from_secs(3600);
+        named_seed(
+            c,
+            seed.node_id(),
+            vec![Ok(vec![dead, seed.local_addr().unwrap()])],
+        );
+    });
+    assert!(eventually(|| has_peer(&a, seed.node_id())));
+}
+
+/// One seed at two addresses (as a dual-stack name resolves to an IPv6 and
+/// an IPv4 one): connected once, and not dropped.
+#[test]
+fn a_seed_at_two_addresses_is_connected_once() {
+    let seed = node_with("seed-two", |c| {
+        c.listen = Some("0.0.0.0:0".parse().unwrap())
+    });
+    let port = seed.local_addr().unwrap().port();
+    let addrs = vec![
+        format!("127.0.0.1:{port}").parse().unwrap(),
+        format!("127.0.0.2:{port}").parse().unwrap(),
+    ];
+    let a = node_with("seed-two-a", |c| {
+        c.target_outbound = 2;
+        c.seed_retry = Duration::from_millis(300);
+        named_seed(c, seed.node_id(), vec![Ok(addrs)]);
+    });
+    assert!(eventually(|| has_peer(&a, seed.node_id())));
+    std::thread::sleep(Duration::from_secs(2));
+    // Still exactly one link: no duplicate, and no ban (which would have
+    // dropped it).
+    assert_eq!(a.peers().len(), 1);
+    assert_eq!(seed.peers().len(), 1);
+}
+
+/// A seed name, its identity, and its resolver's answers in turn.
+type NamedSeed<'a> = (&'a str, Address, Vec<Option<Vec<std::net::SocketAddr>>>);
+
+/// Several seed names, each with its own answers in turn (the last
+/// repeats). A host's answers are `None` for a failed lookup.
+fn seed_names(c: &mut NodeConfig, names: Vec<NamedSeed>) {
+    use bqpcoin::net::seeds::SeedSpec;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    let mut table = HashMap::new();
+    c.seed_names = names
+        .into_iter()
+        .map(|(host, id, answers)| {
+            table.insert(host.to_string(), (Mutex::new(0usize), answers));
+            SeedSpec {
+                node_id: Some(id),
+                host: host.into(),
+                port: 1,
+            }
+        })
+        .collect();
+    c.seed_resolver = std::sync::Arc::new(move |s: &SeedSpec| {
+        let (n, answers) = &table[&s.host];
+        let mut n = n.lock().unwrap();
+        let i = (*n).min(answers.len() - 1);
+        *n += 1;
+        answers[i]
+            .clone()
+            .ok_or_else(|| std::io::Error::other("no answer"))
+    });
+}
+
+/// DNS moves seed A off endpoint X and seed B onto it: the pin X → A
+/// leaves with the answer that produced it, and the node reaches both.
+#[test]
+fn a_seed_endpoint_handed_to_another_seed_follows_the_answers() {
+    let sa = node("seed-hand-a");
+    let sb = node("seed-hand-b");
+    let x = sb.local_addr().unwrap();
+    let n = node_with("seed-hand-n", |c| {
+        c.target_outbound = 2;
+        c.seed_retry = Duration::from_millis(300);
+        seed_names(
+            c,
+            vec![
+                (
+                    "a.test",
+                    sa.node_id(),
+                    vec![Some(vec![x]), Some(vec![sa.local_addr().unwrap()])],
+                ),
+                ("b.test", sb.node_id(), vec![None, Some(vec![x])]),
+            ],
+        );
+    });
+    assert!(
+        eventually(|| has_peer(&n, sa.node_id())),
+        "A at its new address"
+    );
+    assert!(
+        eventually(|| has_peer(&n, sb.node_id())),
+        "B at X, once A's old pin is gone"
+    );
+}
+
+/// A configured (literal) pin wins over a seed name on a real conflict:
+/// the name's answer for that endpoint is skipped.
+#[test]
+fn a_configured_pin_wins_over_a_seed_name() {
+    let sb = node("seed-pin-b");
+    let x = sb.local_addr().unwrap();
+    let other = identity("seed-pin-other").address();
+    let n = node_with("seed-pin-n", |c| {
+        c.target_outbound = 1;
+        c.seed_retry = Duration::from_millis(300);
+        c.seeds = vec![(x, Some(sb.node_id()))];
+        seed_names(c, vec![("a.test", other, vec![Some(vec![x])])]);
+    });
+    assert!(eventually(|| has_peer(&n, sb.node_id())));
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(matches!(
+        n.connect(x, Some(other)),
+        Err(NodeError::PinConflict { .. })
+    ));
+}
+
 /// A restarted node reconnects to its previous outbound peers (anchors)
 /// and remembers verified addresses, without seeds or manual connects.
 #[test]

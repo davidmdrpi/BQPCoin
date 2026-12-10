@@ -116,6 +116,11 @@ pub struct Params {
     pub snapshot_root: Option<Hash512>,
     /// Largest accepted claim proof, in bytes.
     pub max_claim_proof_bytes: usize,
+    /// Default bootstrap peers, each `NODEID@HOST:PORT` (identity-pinned;
+    /// see [`crate::net::seeds`]). Used only when the operator gives no
+    /// `--seed` and not `--no-default-seeds`. P2P-only, so not part of the
+    /// consensus digest: the list can change without forking anything.
+    pub default_seeds: &'static [&'static str],
 }
 
 impl Params {
@@ -158,6 +163,12 @@ impl Params {
             // No snapshot is fixed for mainnet yet.
             snapshot_root: None,
             max_claim_proof_bytes: DEFAULT_MAX_CLAIM_PROOF_BYTES,
+            // Empty until launch nodes exist. Each entry will be a launch
+            // node's identity (its `node id` line), `@`, and a stable DNS
+            // name or IP with the port, e.g.
+            // "bqp1…@seed-1.example.org:9333"; a unit test checks every
+            // entry parses and is pinned.
+            default_seeds: &[],
         }
     }
 
@@ -188,6 +199,8 @@ impl Params {
             // Tests that exercise claims set their own snapshot.
             snapshot_root: None,
             max_claim_proof_bytes: DEFAULT_MAX_CLAIM_PROOF_BYTES,
+            // Never dial out on its own: test networks are local.
+            default_seeds: &[],
         }
     }
 

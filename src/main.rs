@@ -23,6 +23,7 @@ USAGE:
     bqpcoin pow-bench [--evals N]
     bqpcoin node   [--network regtest|main] [--listen HOST:PORT]
                    [--connect [NODEID@]HOST:PORT]... [--seed [NODEID@]HOST:PORT]...
+                   [--no-default-seeds]
                    [--max-outbound N] [--datadir DIR] [--identity-seed TEXT]
                    [--mine-to ADDRESS [--mine-every SECS]] [--verbose]
                    [--rpc HOST:PORT] [--snapshot FILE]
@@ -67,7 +68,15 @@ USAGE:
     --max-outbound 0 disables all automatic connections, feelers included.
     Peers are dialled from the address book with their identities pinned.
     --seed adds bootstrap peers; --connect dials a peer immediately. With
-    --datadir the address book and last outbound peers also persist."
+    --datadir the address book and last outbound peers also persist.
+
+    Seeds are the last resort: the last run's outbound peers and the address
+    book are dialled first, and a node that starts knowing peers waits 30 s
+    before using a seed. Without --seed, the network's default seeds are
+    used (identity-pinned; none on regtest, none on main until launch);
+    any --seed replaces them, and --no-default-seeds turns them off. For a
+    private network, pass --no-default-seeds and --connect, with
+    --max-outbound 0 to dial nothing else."
     );
     std::process::exit(2)
 }
@@ -328,6 +337,7 @@ fn run_node(args: &[String]) {
     let mut verbose = false;
     let mut rpc_listen: Option<String> = None;
     let mut snapshot: Option<std::path::PathBuf> = None;
+    let mut default_seeds = true;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = || it.next().cloned().unwrap_or_else(|| usage());
@@ -342,6 +352,7 @@ fn run_node(args: &[String]) {
             "--listen" => listen = Some(val()),
             "--connect" => connects.push(val()),
             "--seed" => seeds.push(val()),
+            "--no-default-seeds" => default_seeds = false,
             "--max-outbound" => max_outbound = Some(val().parse().unwrap_or_else(|_| usage())),
             "--identity-seed" => seed = Some(val()),
             "--datadir" => datadir = Some(val().into()),
@@ -396,16 +407,29 @@ fn run_node(args: &[String]) {
             None => (None, resolve(c)),
         }
     };
-    cfg.seeds = seeds
-        .iter()
-        .map(|c| {
-            let (id, addr) = peer_spec(c);
-            (addr, id)
-        })
-        .collect();
+    // The operator's --seed entries replace the network's defaults;
+    // --no-default-seeds leaves none. IP literals are pinned now; names are
+    // resolved by the node when it needs seeds (and again later), so DNS
+    // that is down at start doesn't leave it isolated.
+    let chosen = bqpcoin::net::seeds::choose(params.default_seeds, &seeds, default_seeds)
+        .unwrap_or_else(|e| {
+            warn!("bad seed: {e}");
+            std::process::exit(2)
+        });
+    for spec in &chosen {
+        match spec.literal() {
+            Some(addr) => cfg.seeds.push((addr, spec.node_id)),
+            None => cfg.seed_names.push(spec.clone()),
+        }
+    }
     if let Some(n) = max_outbound {
         cfg.set_max_outbound(n);
     }
+    let node_seeds = match (seeds.is_empty(), default_seeds) {
+        (false, _) => format!("{} given", chosen.len()),
+        (true, true) => format!("{} default", chosen.len()),
+        (true, false) => "none (--no-default-seeds)".to_string(),
+    };
     let node = std::sync::Arc::new(Node::start(cfg).expect("failed to start node"));
     install_stop_signals();
     let mut rpc = datadir.as_ref().map(|d| {
@@ -425,6 +449,7 @@ fn run_node(args: &[String]) {
         server
     });
     say!("network   {}", params.network);
+    say!("seeds     {}", node_seeds);
     say!("node id   {}", node.node_id());
     say!("listening {}", node.local_addr().unwrap());
     match &datadir {

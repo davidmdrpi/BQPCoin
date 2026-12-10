@@ -462,9 +462,9 @@ are clients of it.
   one entry doesn't stop the rest. `--outpoint` selects entries. On regtest, `node --snapshot FILE` sets the snapshot root
   from a file, for testing claims end to end.
 
-What it doesn't do yet: the mempool isn't persisted across restarts, and
-there is no mainnet seed list (the next two steps). The key derivation
-is fixed per wallet file; changing the passphrase means a new file.
+What it doesn't do yet: the key derivation is fixed per wallet file;
+changing the passphrase means a new file. (The mempool now persists
+across restarts, and the seed plumbing exists: §5b.)
 
 *Tests:* `tests/wallet_file.rs` (round trip, locked wallets refusing
 everything secret, wrong passphrases, no secret in the clear, owner-only
@@ -1070,7 +1070,48 @@ Sources, in order:
    block-relay-only slots first.
 2. The address book: tried or new with equal probability, skipping retry
    backoff (doubling from 60 s).
-3. Seeds (`--seed`), retried every 60 s.
+3. Seeds, retried every 60 s, and only as a fallback: a node that
+   starts knowing peers (anchors or address-book entries) leaves them
+   alone for `NodeConfig::seed_fallback_delay` (30 s), so a restart
+   doesn't lean on them; a node that starts knowing none (a new data
+   directory) uses them at once.
+
+**Seeds** (`src/net/seeds.rs`). Each network's default list is
+`Params::default_seeds`, P2P-only (not in the consensus digest, so it can
+change without forking anything). Every entry is identity-pinned,
+`NODEID@HOST:PORT`, the same form as `--seed`; a unit test checks each
+network's entries parse and carry an identity. An IP literal (IPv6 in
+brackets, stored bare) is pinned at start. A **name** is resolved by the
+node only when it needs seeds, in the background, and again every
+`NodeConfig::seed_retry` (60 s) while it still does: DNS that is down at
+start, or addresses that change, don't leave a node isolated until a
+restart. **Every address** a name resolves to (several, or IPv6 and IPv4)
+is a candidate pinned to the seed's identity, each with its own retry, so
+a dead first answer doesn't block a live second one; one identity is
+dialled through one address at a time, and a second link to it would be
+refused as a duplicate anyway. The identity pins a name's answers imply
+are rebuilt from each round's answers and published with its
+candidates, so a pin leaves with the answer that produced it: when DNS
+moves one seed off an endpoint and another onto it, the new one's
+identity is accepted there. Configured pins (`--seed` IP literals) last
+for the life of the configuration and win over DNS-derived ones; a name
+resolving to an endpoint pinned to another node has that answer skipped. Which list the node uses (`seeds::choose`,
+unit-tested with a non-empty default list):
+* no `--seed`: the network's defaults;
+* any `--seed`: those only, replacing the defaults;
+* `--no-default-seeds`: none (with `--connect` and `--max-outbound 0`, a
+  private network that dials nothing else).
+
+The node prints which it chose (`seeds  N default`, `N given`, or none).
+**Regtest's list is empty**, so tests and local networks never dial out
+on their own. **Mainnet's is empty until launch nodes exist**; adding one
+is a parameters change: the launch node's `node id`, `@`, and a stable
+DNS name or IP with the port.
+
+There are **no DNS seeds**: a DNS answer carries addresses, not
+identities, so it could hand a new node only unpinned peers. A pinned
+entry's name can be re-pointed by whoever controls DNS, but the
+handshake then fails rather than connecting to someone else.
 
 It keeps **at most one outbound connection per network group** and never
 dials an address or identity it is already connected to, or itself.
@@ -1144,7 +1185,9 @@ Both are written atomically (a temporary file, then a rename).
 
 **Not yet:**
 * Tor and I2P addresses;
-* DNS seeds. Mainnet has no seed list, since it is not launched.
+* mainnet seed entries: the plumbing exists, but the list stays empty
+  until launch nodes exist. (DNS seeds are left out on purpose; see
+  "Seeds" above.)
 
 ## 5a. Persistent storage **[built]**
 
@@ -2043,7 +2086,7 @@ path. That is a policy outcome for the snapshot **[decision]**.
    to set M and R from data rather than illustration (§4).
 6. **PoW verification cost vs. memory-hardness:** a light-verification mode
    would allow GiB-scale scratchpads (§4).
-7. **Further eclipse resistance** (§5b): a mainnet seed list, Tor and I2P
+7. **Further eclipse resistance** (§5b): mainnet seed entries (at launch), Tor and I2P
    addresses, and protecting outbound slots against stale-tip peers.
 8. **Storage scaling.** The UTXO set and block index are held fully in
    memory and loaded at start-up (§5a). At scale the UTXO set should move to
