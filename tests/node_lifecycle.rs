@@ -419,21 +419,42 @@ fn a_bad_rpc_address_record_is_an_error_not_a_default() {
 #[test]
 fn a_stale_rpc_address_is_reported_and_replaced() {
     let d = dir("stale");
-    let (mut child, first) = spawn(&d);
+    let (mut child, _) = spawn(&d);
     child.kill().unwrap(); // SIGKILL: no clean shutdown
     child.wait().unwrap();
     assert!(d.join(rpc::RPC_ADDR_FILE).exists(), "left behind");
     let (ok, err) = client(&d, &["rpc", "getblockcount"]);
     assert!(!ok && err.contains("is the node running?"), "{err}");
+    // The next start rewrites the record with its own address (the OS may
+    // hand out the same ephemeral port again, so the port isn't compared).
+    std::fs::write(d.join(rpc::RPC_ADDR_FILE), "stale").unwrap();
     let (mut child, second) = spawn(&d);
     assert_eq!(
         std::fs::read_to_string(d.join(rpc::RPC_ADDR_FILE)).unwrap(),
         second
     );
-    assert_ne!(first, second, "a new ephemeral port");
     let (ok, err) = client(&d, &["rpc", "getblockcount"]);
     assert!(ok, "{err}");
     child.kill().unwrap();
     child.wait().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `--mine-to` mines on its own thread: the node mines blocks, still
+/// answers its RPC, and a `stop` exits cleanly.
+#[test]
+fn a_mining_node_answers_and_stops_cleanly() {
+    let d = dir("miner");
+    let to = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"m")
+        .address()
+        .encode();
+    let (mut child, rpc) = spawn_with(&d, &["--mine-to", &to, "--mine-every", "0"]);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while call(&d, &rpc, "getblockcount", json!([])).as_u64().unwrap() < 3 {
+        assert!(Instant::now() < deadline, "no blocks mined");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    call(&d, &rpc, "stop", json!([]));
+    assert!(wait_exit(&mut child).success());
     let _ = std::fs::remove_dir_all(&d);
 }

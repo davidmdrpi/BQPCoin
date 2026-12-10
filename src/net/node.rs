@@ -33,7 +33,7 @@ use super::handshake::{self, Established, HandshakeConfig, HandshakeError};
 use super::message::{MAX_ADDR, MAX_BLOCK_REQUEST, MAX_HEADERS, MAX_INV, MAX_LOCATOR, Message};
 use super::seeds::SeedSpec;
 use super::transport::CipherState;
-use crate::block::Block;
+use crate::block::{Block, BlockHeader};
 use crate::chain::{Accepted, Chain, ChainError};
 use crate::crypto::{Address, KeyPair};
 use crate::hash::Hash512;
@@ -129,6 +129,18 @@ const MAX_ANCHORS: usize = 2;
 const PEERS_SAVE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const MEMPOOL_SAVE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const SEED_RETRY: Duration = Duration::from_secs(60);
+/// Two headers that differ at most in their nonce.
+fn same_but_nonce(a: &BlockHeader, b: &BlockHeader) -> bool {
+    a.version == b.version
+        && a.prev == b.prev
+        && a.merkle_root == b.merkle_root
+        && a.time == b.time
+        && a.target == b.target
+}
+
+/// A local miner rebuilds its block template at least this often, to pick
+/// up transactions that arrived since (and at once on a new tip).
+pub const TEMPLATE_REFRESH: Duration = Duration::from_secs(30);
 /// Default of [`NodeConfig::seed_fallback_delay`].
 pub const SEED_FALLBACK_DELAY: Duration = Duration::from_secs(30);
 
@@ -196,6 +208,9 @@ pub struct NodeConfig {
     pub send_stall_timeout: Duration,
     /// The mempool's byte budget.
     pub mempool_max_bytes: usize,
+    /// How often a local miner rebuilds its template at the latest
+    /// (default [`TEMPLATE_REFRESH`]).
+    pub template_refresh: Duration,
     /// Transaction IDs remembered per peer from what it announces while we
     /// are still downloading from it. Past this, the rest is asked for
     /// again with `GetPool` once caught up.
@@ -233,6 +248,7 @@ impl NodeConfig {
             send_budget: DEFAULT_SEND_BUDGET,
             send_stall_timeout: DEFAULT_SEND_STALL_TIMEOUT,
             mempool_max_bytes: crate::mempool::DEFAULT_MAX_BYTES,
+            template_refresh: TEMPLATE_REFRESH,
             max_announced_while_syncing: MAX_ANNOUNCED_WHILE_SYNCING,
         }
     }
@@ -556,6 +572,15 @@ struct Shared {
     next_id: AtomicU64,
     handshakes: AtomicUsize,
     shutdown: AtomicBool,
+    /// Bumped at every new tip, so a miner sees it between evaluations
+    /// without taking the state lock.
+    tip_epoch: AtomicU64,
+    /// The local miner's scratchpad, reused across blocks and templates.
+    miner_scratch: Mutex<Option<crate::pow::Scratchpad>>,
+    /// Per payout address: PoW evaluations run, and where that search last
+    /// stopped (the header, with its next untried nonce). For diagnostics
+    /// only: each search resumes from its own local copy.
+    miner_progress: Mutex<HashMap<Address, (u64, Option<BlockHeader>)>>,
     /// Headers submitted for PoW verification (for tests).
     pow_headers: AtomicU64,
     addrs: Mutex<AddrBook>,
@@ -1609,6 +1634,7 @@ impl PeerCtx {
             let r = st.chain.submit_block(block, Some(now_secs()));
             if let Ok(Accepted::NewTip { .. }) = r {
                 entered = st.on_new_tip();
+                sh.tip_epoch.fetch_add(1, Ordering::SeqCst);
                 sh.changed.notify_all();
             }
             r
@@ -2379,6 +2405,9 @@ impl Node {
             next_id: AtomicU64::new(1),
             handshakes: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
+            tip_epoch: AtomicU64::new(0),
+            miner_scratch: Mutex::new(None),
+            miner_progress: Mutex::new(HashMap::new()),
             pow_headers: AtomicU64::new(0),
             addrs: Mutex::new(book),
             dialing: Mutex::new(HashMap::new()),
@@ -2569,19 +2598,120 @@ impl Node {
     /// announce it. Intended for regtest: it searches nonces until it
     /// succeeds.
     pub fn mine_block(&self, reward_to: Address) -> Result<Hash512, ChainError> {
-        if self.shared.shutdown.load(Ordering::SeqCst) {
-            return Err(ChainError::ShuttingDown);
-        }
-        let mut block = {
-            let st = self.shared.lock();
-            crate::miner::build_template(&st.chain, &st.mempool, reward_to, now_secs())
+        self.mine_block_until(reward_to, &|| false)
+    }
+
+    /// Mine one block, checking before **every** PoW evaluation whether to
+    /// give up or start over:
+    /// * `stop()` or shutdown: give up (`ChainError::ShuttingDown`), within
+    ///   one evaluation;
+    /// * a new tip (from a peer, or another local submission): build a new
+    ///   template on it, so no work goes on a stale parent;
+    /// * [`TEMPLATE_REFRESH`] since the template was built: build a new one,
+    ///   picking up transactions that arrived meanwhile.
+    ///
+    /// One scratchpad is reused across templates and calls.
+    pub fn mine_block_until(
+        &self,
+        reward_to: Address,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Hash512, ChainError> {
+        let sh = &self.shared;
+        let mut scratch = sh.miner_scratch.lock().unwrap().take().unwrap_or_default();
+        let stopped = || stop() || sh.shutdown.load(Ordering::SeqCst);
+        // Where this search last stopped, kept local to it: another miner on
+        // the node (another payout) can't take it or overwrite it.
+        let mut resume: Option<BlockHeader> = None;
+        let res = loop {
+            if stopped() {
+                break Err(ChainError::ShuttingDown);
+            }
+            let epoch = sh.tip_epoch.load(Ordering::SeqCst);
+            let mut block = {
+                let st = sh.lock();
+                crate::miner::build_template(&st.chain, &st.mempool, reward_to, now_secs())
+            };
+            // Same header as where the last search stopped (same parent,
+            // transactions and timestamp): carry on from its next nonce.
+            if let Some(r) = resume.take()
+                && same_but_nonce(&r, &block.header)
+            {
+                block.header.nonce = r.nonce;
+            }
+            let built = Instant::now();
+            let refresh = sh.config.template_refresh;
+            let mut tried = 0u64;
+            let found =
+                crate::miner::mine_until(&mut block, &sh.config.params.pow, &mut scratch, || {
+                    // A refresh comes only after at least one nonce, so even
+                    // a zero interval makes progress.
+                    let give_up = stopped()
+                        || sh.tip_epoch.load(Ordering::SeqCst) != epoch
+                        || (tried > 0 && built.elapsed() >= refresh);
+                    if !give_up {
+                        tried += 1;
+                    }
+                    give_up
+                });
+            {
+                let mut p = sh.miner_progress.lock().unwrap();
+                let e = p.entry(reward_to).or_default();
+                e.0 += tried;
+                e.1 = found.is_none().then(|| block.header.clone());
+            }
+            if found.is_none() {
+                resume = Some(block.header.clone());
+                continue;
+            }
+            // A stop request or a new tip may have come during the winning
+            // evaluation: check again, and submit only onto the parent it
+            // was mined on, under the lock submission takes.
+            if stopped() {
+                break Err(ChainError::ShuttingDown);
+            }
+            let parent = block.header.prev;
+            match self.submit_block_on(block, Some(parent), true) {
+                Ok(Some(h)) => break Ok(h),
+                Ok(None) => continue, // the tip moved: mine on the new one
+                Err(e) => break Err(e),
+            }
         };
-        crate::miner::mine(&mut block, &self.shared.config.params.pow, u64::MAX);
-        self.submit_block(block)
+        *sh.miner_scratch.lock().unwrap() = Some(scratch);
+        res
+    }
+
+    /// For a payout address: PoW evaluations the local miner has run for
+    /// it, and where its last unfinished search stopped (the header, with
+    /// the next untried nonce).
+    #[doc(hidden)]
+    pub fn mining_progress(&self, reward_to: &Address) -> (u64, Option<BlockHeader>) {
+        self.shared
+            .miner_progress
+            .lock()
+            .unwrap()
+            .get(reward_to)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Submit a block from outside the network (e.g. a local miner).
     pub fn submit_block(&self, block: Block) -> Result<Hash512, ChainError> {
+        Ok(self
+            .submit_block_on(block, None, false)?
+            .expect("no parent required"))
+    }
+
+    /// [`submit_block`](Self::submit_block), but if `parent` is given and
+    /// is no longer the active tip (checked under the state lock), nothing
+    /// is submitted and `Ok(None)` is returned. `pow_checked`: the local
+    /// miner just saw this exact header meet its target, so its PoW isn't
+    /// evaluated again under the state lock.
+    fn submit_block_on(
+        &self,
+        block: Block,
+        parent: Option<Hash512>,
+        pow_checked: bool,
+    ) -> Result<Option<Hash512>, ChainError> {
         let hash = block.hash();
         let header = block.header.clone();
         let mut entered = vec![];
@@ -2591,9 +2721,16 @@ impl Node {
             if self.shared.shutdown.load(Ordering::SeqCst) {
                 return Err(ChainError::ShuttingDown);
             }
+            if parent.is_some_and(|p| p != st.chain.tip()) {
+                return Ok(None);
+            }
+            if pow_checked {
+                st.chain.mark_pow_verified([hash]);
+            }
             let r = st.chain.submit_block(block, Some(now_secs()))?;
             if let Accepted::NewTip { .. } = r {
                 entered = st.on_new_tip();
+                self.shared.tip_epoch.fetch_add(1, Ordering::SeqCst);
                 self.shared.changed.notify_all();
             }
             r
@@ -2607,7 +2744,7 @@ impl Node {
             log!(self.shared, "mined tip {height} {}…", &hash.to_hex()[..12]);
             self.shared.broadcast(&Message::Headers(vec![header]), None);
         }
-        Ok(hash)
+        Ok(Some(hash))
     }
 
     /// Block until `pred` holds or `timeout` passes. Re-evaluated whenever

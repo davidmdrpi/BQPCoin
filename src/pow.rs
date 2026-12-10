@@ -202,14 +202,34 @@ pub fn meets_target(header: &BlockHeader, p: &PowParams) -> bool {
 /// Search nonces until the header meets its target. Returns the number of
 /// PoW evaluations tried, or `None` if `max_tries` was exhausted.
 pub fn mine_header(header: &mut BlockHeader, p: &PowParams, max_tries: u64) -> Option<u64> {
-    let mut scratch = Scratchpad::new();
-    for i in 0..max_tries {
+    let mut tries = 0u64;
+    mine_header_until(header, p, &mut Scratchpad::new(), || {
+        tries += 1;
+        tries > max_tries
+    })
+}
+
+/// Search nonces with `scratch` until the header meets its target,
+/// calling `stop` before **every** evaluation: a search ends within one
+/// evaluation of `stop` turning true. Returns the evaluations tried, or
+/// `None` if stopped.
+pub fn mine_header_until(
+    header: &mut BlockHeader,
+    p: &PowParams,
+    scratch: &mut Scratchpad,
+    mut stop: impl FnMut() -> bool,
+) -> Option<u64> {
+    let mut i = 0u64;
+    loop {
+        if stop() {
+            return None;
+        }
+        i += 1;
         if scratch.meets_target(header, p) {
-            return Some(i + 1);
+            return Some(i);
         }
         header.nonce = header.nonce.wrapping_add(1);
     }
-    None
 }
 
 // ---------------------------------------------------------------------------
