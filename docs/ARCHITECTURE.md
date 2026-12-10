@@ -406,8 +406,10 @@ are clients of it.
   wallets that handed out more than 20 unfunded addresses in a row; more
   than 100,000 is refused, not capped). A restore on a node that hasn't
   synced sees few funds, so discovery is **repeatable**: `rescanwallet`
-  (unlocked, since it may derive keys) continues from what the chain now
-  shows, deriving only keys the wallet lacks. Discovery checks addresses
+  continues from what the chain now shows, deriving only keys the wallet
+  lacks. It needs the wallet unlocked only when it must derive a new key
+  (`WalletLocked` otherwise); checking keys it already has works locked,
+  and issues none of them. Discovery checks addresses
   against one snapshot of the chain's funded addresses, so the node's
   lock is held for one pass over the UTXO set, not while keys derive.
   The keys discovery derives to *look* are not *issued*: the wallet keeps
@@ -422,7 +424,7 @@ are clients of it.
   a second payment before the first confirms uses other coins instead of
   signing a conflict (which, for a stateful wallet, would spend a
   one-time leaf for nothing).
-* **Methods.** Node: `getinfo`, `sendrawtransaction`, `getrawmempool`,
+* **Methods.** Node: `getinfo`, `stop` (a clean shutdown), `sendrawtransaction`, `getrawmempool`,
   `generatetoaddress` (regtest only). Wallet: `createwallet` (returns the
   seed once, to back up), `restorewallet` (seed, passphrase, scheme,
   `keys`), `walletpassphrase`, `walletlock`, `getwalletinfo`,
@@ -1015,9 +1017,10 @@ make an honest or operator-pinned endpoint lead to the attacker, or
 re-point an address at an identity that will never answer there.
 
 **Gossip.**
-* Protocol version 4. Version 2 added the discovery messages, 3 added the
-  responder challenge and work puzzle, and 4 added the block-relay-only
-  flag in `Version`. The handshake rejects a version mismatch before any
+* Protocol version 5. Version 2 added the discovery messages, 3 added the
+  responder challenge and work puzzle, 4 added the block-relay-only
+  flag in `Version`, and 5 added `GetPool` (see "The mempool across
+  restarts"). The handshake rejects a version mismatch before any
   message is exchanged, so old and new nodes part ways without decode
   errors, and without bans.
 * `Version` carries the sender's listening port. The receiver pairs it with
@@ -1205,6 +1208,121 @@ PoW verification caches.
 set. Tests use it to check that a restarted chain, and a disk-backed chain
 against an in-memory one, agree exactly. It is also the natural starting
 point for a future UTXO commitment.
+
+### The mempool across restarts **[built]**
+
+The pool (`src/mempool.rs`) holds at most a **byte budget** of serialized
+transactions (300 MB by default, `NodeConfig::mempool_max_bytes`). When
+full, a new transaction gets in only by paying a higher fee rate than the
+lowest-rate entries it evicts (`MempoolError::Full` otherwise, or when it
+alone is larger than the budget). Before, the pool had no bound.
+
+A node with a data directory keeps its pool in `<datadir>/mempool.dat`:
+
+* **Format:** the magic `BQPMEM1` and a version byte, the chain ID (which
+  commits to the network and genesis), a count, the transactions with
+  their witnesses, and a tagged checksum. Transactions are in arrival
+  order. Every pooled transaction spends confirmed outputs only (no
+  unconfirmed chains), so any order loads; arrival order would also put a
+  parent before its child.
+* **Saving:** at shutdown and every ten minutes, written atomically (a
+  temporary file, flushed, renamed over) and owner-only. The pool is
+  copied under the state lock and encoded, hashed and written without it,
+  so block processing and admission never wait on the disk; writers are
+  serialized, so snapshots reach the file in the order taken.
+* **Loading:** at start, **every transaction is checked again as if new**,
+  through the pool's own admission path: one spent, confirmed or
+  double-spent while the node was down, an LMS leaf or a snapshot entry
+  recorded on chain meanwhile, a timelock a reorg undid, or a transaction
+  the budget no longer fits is skipped and counted (`LoadReport`). The
+  whole file is refused, with nothing added and the start going on, if it
+  is larger than the budget allows (not even read), not a mempool file of
+  this version, saved for another chain, truncated or damaged. It is read
+  through one handle and a limit (the size checked is the size read), its
+  framing checked before anything is allocated per entry, and every
+  transaction decoded (and dropped) before any is added; the admission
+  pass then decodes them again one at a time from the same bytes, so at
+  most one decoded transaction is held at once.
+* **Relay:** when a full-relay peer's handshake completes, the node
+  announces its pool (`InvTx`, in batches of `MAX_INV`), and the peer
+  fetches what it lacks. A restarted node's reloaded transactions reach
+  the network that way; so does any pool to a newly connected peer.
+  Every inventory the node sends, at handshake or when deferred
+  transactions enter at a new tip, is split at `MAX_INV` (a larger one
+  would get it banned).
+* **Inventory held while syncing.** While the receiver is still
+  downloading from a peer (a header page asked for and unanswered, more
+  to ask for, or blocks queued, in flight or in the backlog), what that
+  peer announces is remembered (at most 4,000 IDs per peer,
+  `NodeConfig::max_announced_while_syncing`) rather than requested: its
+  transactions may spend outputs in blocks not yet here. Once caught up
+  with that peer, the receiver asks for them, on the same connection,
+  however far behind it started. If more was announced than it could
+  remember, it then also sends **`GetPool`**, and the peer announces its
+  whole pool again; it is sent after the `GetTxs`, and the peer answers
+  in order, so what those fetch is already in the pool and isn't asked
+  for twice. A whole-pool announcement is large, so it is rationed:
+  a node sends one peer `GetPool` at most every `GETPOOL_INTERVAL`
+  (10 minutes; an overflow too soon after the last waits for a later
+  catch-up, at the next block) and answers one peer's at most every
+  5 minutes (a repeat is ignored, not punished), and only on full-relay
+  links.
+* **Deferred transactions.** A peer still catching up gets the
+  announcement before the blocks that fund those transactions; a peer a
+  block behind gets a payment from a coinbase not yet mature for it; a
+  policy spend can arrive before its timelock. A transaction refused only
+  for such a reason (a missing input, an immature coinbase, a timelock not
+  reached) is kept, not dropped (`mempool::Deferred`, node-wide, 16 MiB,
+  the oldest evicted first) and tried again at **every new tip**: a
+  state-only check first, then full admission, and relay once it enters.
+  It is dropped when it enters, fails for another reason, or 200 blocks
+  pass; the inventory held while syncing keeps that age limit from
+  mattering during a long catch-up. Nothing is downloaded again, and
+  announcements of deferred transactions aren't requested again.
+* **A clean stop** (Ctrl-C or SIGTERM on Linux, or the `stop` RPC) runs in
+  one order, owned by `Node::shutdown`: the RPC first (no new connections,
+  open ones closed and drained; a `generatetoaddress` in progress stops
+  between blocks), then admission stops (checked under the state lock,
+  for transactions and for blocks, local or from peers, so neither the
+  pool nor the chain changes after), peers are disconnected
+  and the node's threads joined, then **one** final mempool save, then
+  the chain database is closed. A failed final save is an error exit
+  (status 1). The signal handler only sets an atomic flag (the code
+  base's second `unsafe`), which the main loop checks every 200 ms; a
+  regtest `--mine-to` search in progress finishes first. A node killed
+  otherwise loses at most the last ten minutes of its pool; the chain
+  database is crash-safe regardless.
+* **Output:** the node's status lines and its `--verbose` log ignore a
+  closed standard output or error, so a node in the background, its
+  output piped to something that exits, keeps running (`println!` and
+  `eprintln!` would panic on the broken pipe).
+
+*Tests:* `tests/mempool.rs` (a round trip in arrival order, owner-only
+and atomic; transactions confirmed or double-spent meanwhile skipped and
+counted; another chain's, damaged, truncated, foreign, other-version and
+over-budget files refused whole; the budget evicting the lowest rates and
+refusing a lower one or one larger than the budget; eviction all or
+nothing; an evicted LMS transaction's one-time leaf freed and the
+transaction taken again later);
+`tests/node_mempool.rs` (a node restarted from its data directory reloads
+its pool and announces it to a reconnecting peer, which fetches the
+payment it missed; a damaged file ignored; a peer still behind the
+funding block getting the payment once caught up, and one whose funding
+block is pages of headers away; a payment from a coinbase a block short
+of maturity arriving when it matures; a receiver more than 200 blocks
+behind getting the payment once caught up, on the original connection;
+a receiver that remembers only 2 of 3 announced payments getting all
+three through `GetPool`; shutdown saving everything
+accepted and accepting nothing after); `tests/mempool.rs` also covers the
+deferred set (entering when due, kept until then, expiring, the oldest
+evicted); `tests/node_lifecycle.rs`
+(the binary: `stop` and SIGTERM each save the pool for the next start,
+`stop` closing an idle RPC connection rather than waiting it out, `stop`
+cutting a `generatetoaddress` of 1,000 blocks short (the restarted chain
+below that) and starting again on a consistent chain, and a
+node started, or restarted verbose, with its output closed keeps
+running). Each guarantee's
+test fails without it (checked by mutation).
 
 ## 6. Migrating BTC value: claim proofs **[in progress]**
 

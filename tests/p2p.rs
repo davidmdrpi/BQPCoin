@@ -567,6 +567,67 @@ fn getaddr_answered_once_per_connection() {
     assert_eq!(addrs, 1);
 }
 
+/// `GetPool` is answered on full-relay links only, and at most once per
+/// half `GETPOOL_INTERVAL`: a repeat is ignored, not punished.
+#[test]
+fn getpool_is_rationed_and_full_relay_only() {
+    let a = node("a-getpool");
+    let w = Wallet::from_seed([21; 64], SigScheme::SlhDsaShake128f);
+    mine(&a, 3, w.primary_address());
+    let tx = a
+        .with_state(|s| w.pay(&s.chain, reward(), COIN, 1_000))
+        .unwrap();
+    a.submit_tx(tx).unwrap();
+    // Counts the `InvTx` up to the `Pong` for `nonce`, after an optional
+    // `GetPool`.
+    fn invs(
+        s: &mut TcpStream,
+        est: &mut bqpcoin::net::handshake::Established,
+        getpool: bool,
+        nonce: u64,
+    ) -> usize {
+        if getpool {
+            est.send
+                .write_record(s, &Message::GetPool.encode())
+                .unwrap();
+        }
+        est.send
+            .write_record(s, &Message::Ping(nonce).encode())
+            .unwrap();
+        let mut n = 0;
+        loop {
+            match Message::decode(&est.recv.read_record(s).unwrap()).unwrap() {
+                Message::InvTx(_) => n += 1,
+                Message::Pong(p) if p == nonce => return n,
+                _ => {}
+            }
+        }
+    }
+    let (mut s, mut est) = raw_client(&a, "pool-asker");
+    assert_eq!(
+        invs(&mut s, &mut est, false, 1),
+        1,
+        "the handshake announcement"
+    );
+    assert_eq!(
+        invs(&mut s, &mut est, true, 2),
+        1,
+        "announced again on request"
+    );
+    assert_eq!(
+        invs(&mut s, &mut est, true, 3),
+        0,
+        "a repeat too soon is ignored"
+    );
+    let (mut s, mut est) = raw_client_mode(&a, "pool-relay-only", Some(true));
+    assert_eq!(
+        invs(&mut s, &mut est, true, 4),
+        0,
+        "no pool on a block-relay-only link"
+    );
+    assert_eq!(a.peers().len(), 2, "neither is punished");
+}
+
 // ---------------------------------------------------------------------------
 // Discovery review regressions (PR #2)
 // ---------------------------------------------------------------------------
@@ -1434,10 +1495,24 @@ fn responder_cannot_change_outbound_slot_type() {
 #[test]
 fn outbound_gossip_starts_after_responder_version() {
     let (before, after) = outbound_gossip_with_responder("slot-gossip", false);
+    // b answers our Version with its locator (`GetHeaders`): what it sent
+    // before that, it queued before processing our Version.
+    let answered = before
+        .iter()
+        .position(|m| matches!(m, Message::GetHeaders { .. }))
+        .expect("b answered our Version");
     assert_eq!(
-        has_gossip(&before),
+        has_gossip(&before[..answered]),
         (false, false),
         "nothing before its Version"
+    );
+    // Processing it, b announced its pool (the transaction queued while
+    // gossip was off), so it isn't lost to us.
+    assert!(
+        before[answered..]
+            .iter()
+            .any(|m| matches!(m, Message::InvTx(_))),
+        "the pool announced once gossip started"
     );
     assert_eq!(has_gossip(&after), (true, true), "both kinds once it asked");
 }

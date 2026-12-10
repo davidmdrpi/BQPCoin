@@ -30,7 +30,7 @@ use super::addrman::{
     random_u64,
 };
 use super::handshake::{self, Established, HandshakeConfig, HandshakeError};
-use super::message::{MAX_ADDR, MAX_BLOCK_REQUEST, MAX_HEADERS, MAX_LOCATOR, Message};
+use super::message::{MAX_ADDR, MAX_BLOCK_REQUEST, MAX_HEADERS, MAX_INV, MAX_LOCATOR, Message};
 use super::transport::CipherState;
 use crate::block::Block;
 use crate::chain::{Accepted, Chain, ChainError};
@@ -55,6 +55,9 @@ pub const CHAIN_DB_FILE: &str = "chain.redb";
 pub const IDENTITY_FILE: &str = "identity.key";
 /// Address book file inside a node's data directory.
 pub const PEERS_FILE: &str = "peers.dat";
+/// The mempool, saved at shutdown and every few minutes, and loaded (each
+/// transaction checked again) at start.
+pub const MEMPOOL_FILE: &str = "mempool.dat";
 /// Outbound peers at last shutdown, reconnected first on start.
 pub const ANCHORS_FILE: &str = "anchors.dat";
 
@@ -123,6 +126,7 @@ const MAX_CONCURRENT_DIALS: usize = 2;
 pub const DEFAULT_BLOCK_RELAY: usize = 2;
 const MAX_ANCHORS: usize = 2;
 const PEERS_SAVE_INTERVAL: Duration = Duration::from_secs(10 * 60);
+const MEMPOOL_SAVE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const SEED_RETRY: Duration = Duration::from_secs(60);
 
 pub struct NodeConfig {
@@ -167,6 +171,12 @@ pub struct NodeConfig {
     /// How long an answer to a request may wait for room in the peer's
     /// queue before the peer is dropped as stalled.
     pub send_stall_timeout: Duration,
+    /// The mempool's byte budget.
+    pub mempool_max_bytes: usize,
+    /// Transaction IDs remembered per peer from what it announces while we
+    /// are still downloading from it. Past this, the rest is asked for
+    /// again with `GetPool` once caught up.
+    pub max_announced_while_syncing: usize,
 }
 
 impl NodeConfig {
@@ -195,6 +205,8 @@ impl NodeConfig {
             feeler_interval: Some(FEELER_INTERVAL),
             send_budget: DEFAULT_SEND_BUDGET,
             send_stall_timeout: DEFAULT_SEND_STALL_TIMEOUT,
+            mempool_max_bytes: crate::mempool::DEFAULT_MAX_BYTES,
+            max_announced_while_syncing: MAX_ANNOUNCED_WHILE_SYNCING,
         }
     }
 
@@ -489,9 +501,25 @@ enum ConnKind {
 pub struct State {
     pub chain: Chain,
     pub mempool: Mempool,
+    /// Transactions refused only because of the chain's height (an input
+    /// not there yet, a coinbase not mature, a timelock not reached), tried
+    /// again at every new tip.
+    pub deferred: crate::mempool::Deferred,
+}
+
+impl State {
+    /// After a new tip: the pool follows the chain, and deferred
+    /// transactions that can now enter do. Returns those, to announce.
+    fn on_new_tip(&mut self) -> Vec<Hash512> {
+        self.mempool.sync_with_chain(&self.chain);
+        self.deferred.retry(&mut self.chain, &mut self.mempool)
+    }
 }
 
 struct Shared {
+    /// Held while a mempool snapshot is taken and written, so snapshots
+    /// reach the file in the order they were taken.
+    mempool_save: Mutex<()>,
     config: NodeConfig,
     node_id: Address,
     state: Mutex<State>,
@@ -526,9 +554,24 @@ struct Shared {
 macro_rules! log {
     ($sh:expr, $($arg:tt)*) => {
         if $sh.config.verbose {
-            eprintln!("[{}] {}", &$sh.node_id.encode()[4..12], format!($($arg)*));
+            // Ignore a closed stderr: logging must never stop the node.
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "[{}] {}",
+                &$sh.node_id.encode()[4..12],
+                format!($($arg)*)
+            );
         }
     };
+}
+
+/// `InvTx` messages announcing `ids`, each within the protocol's
+/// [`MAX_INV`] (a larger one gets its sender banned).
+fn inv_tx_messages(ids: &[Hash512]) -> Vec<Message> {
+    ids.chunks(MAX_INV)
+        .map(|c| Message::InvTx(c.to_vec()))
+        .collect()
 }
 
 fn now_secs() -> u64 {
@@ -711,6 +754,25 @@ impl Shared {
     }
 
     /// Persist the address book and the current outbound peers.
+    /// Save the mempool to the data directory (if there is one): a copy
+    /// taken under the state lock, then encoded and written without it, so
+    /// block processing and admission never wait on the disk. Writers are
+    /// serialized, each snapshot written in the order it was taken.
+    fn save_mempool(&self) -> io::Result<Option<usize>> {
+        let Some(dir) = &self.config.data_dir else {
+            return Ok(None);
+        };
+        let _writer = self.mempool_save.lock().unwrap_or_else(|e| e.into_inner());
+        let (txs, chain_id) = {
+            let st = self.lock();
+            let txs: Vec<Transaction> =
+                st.mempool.in_arrival_order().into_iter().cloned().collect();
+            (txs, *st.chain.chain_id())
+        };
+        crate::mempool::write_file(&dir.join(MEMPOOL_FILE), &chain_id, &txs)?;
+        Ok(Some(txs.len()))
+    }
+
     fn save_peers(&self) {
         let Some(dir) = &self.config.data_dir else {
             return;
@@ -809,7 +871,29 @@ struct PeerCtx {
     got_version: bool,
     /// This peer's outbound queue.
     queue: Arc<SendQueue>,
+    /// A `GetHeaders` is out and its `Headers` hasn't come back.
+    headers_requested: std::cell::Cell<bool>,
+    /// Transactions this peer announced while we were still downloading
+    /// from it (its pool, at connection): asked for once caught up.
+    announced: HashSet<Hash512>,
+    /// Some of those didn't fit in `announced`: once caught up, ask the
+    /// peer to announce its pool again (`GetPool`).
+    announced_overflow: bool,
+    /// When we last sent this peer a `GetPool`.
+    getpool_sent: Option<Instant>,
+    /// When we last answered this peer's `GetPool`.
+    getpool_answered: Option<Instant>,
 }
+
+/// Transactions remembered from one peer's announcements while syncing (the
+/// default of [`NodeConfig::max_announced_while_syncing`]).
+pub const MAX_ANNOUNCED_WHILE_SYNCING: usize = 4 * MAX_INV;
+
+/// A node asks one peer for its pool again (`GetPool`) at most this often,
+/// and answers one peer's `GetPool` at most every half of it (so an honest
+/// request is never early by the other side's clock). A whole-pool
+/// announcement is large (up to the pool's size in IDs), so it is rationed.
+pub const GETPOOL_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 impl PeerCtx {
     /// Everything this (the peer's reader) thread sends answers the peer's
@@ -818,7 +902,82 @@ impl PeerCtx {
     /// dropped if it stays stalled), never the node. Never called with the
     /// state lock held.
     fn send(&self, m: Message) {
+        if matches!(m, Message::GetHeaders { .. }) {
+            self.headers_requested.set(true);
+        }
         let _ = self.reply(encode(&m));
+    }
+
+    /// This peer has nothing more to send us for now: no header page asked
+    /// for and unanswered, none to ask for, and no block queued, in flight
+    /// or waiting in the backlog.
+    fn caught_up(&self) -> bool {
+        let s = &self.sync;
+        !self.headers_requested.get()
+            && !s.more_headers
+            && s.in_flight.is_empty()
+            && s.queue.is_empty()
+            && s.backlog.is_empty()
+    }
+
+    /// Once caught up with this peer, ask for the transactions it announced
+    /// while we were still downloading (which we couldn't have checked).
+    /// If some of what it announced didn't fit, ask it to announce its pool
+    /// again (no more often than [`GETPOOL_INTERVAL`]; a request too soon
+    /// waits for a later catch-up, at the next block).
+    fn flush_announced(&mut self) {
+        if !self.caught_up() {
+            return;
+        }
+        if !self.announced.is_empty() {
+            let st = self.shared.lock();
+            let want: Vec<Hash512> = self
+                .announced
+                .drain()
+                .filter(|id| !st.mempool.contains(id) && !st.deferred.contains(id))
+                .collect();
+            drop(st);
+            for chunk in want.chunks(MAX_INV) {
+                self.send(Message::GetTxs(chunk.to_vec()));
+            }
+        }
+        // Sent after the `GetTxs`: the peer answers in order, so what those
+        // fetch is in our pool before its new announcement arrives, and
+        // isn't asked for twice.
+        if self.announced_overflow
+            && self
+                .getpool_sent
+                .is_none_or(|t| t.elapsed() >= GETPOOL_INTERVAL)
+        {
+            self.announced_overflow = false;
+            self.getpool_sent = Some(Instant::now());
+            self.send(Message::GetPool);
+        }
+    }
+
+    /// Transactions are relayed on this link (full-relay, both sides).
+    fn relays_gossip(&self) -> bool {
+        self.shared
+            .peers
+            .lock()
+            .unwrap()
+            .get(&self.info.id)
+            .is_some_and(|p| p.relay_gossip)
+    }
+
+    /// Announce our whole pool to this peer, split at `MAX_INV`.
+    fn announce_pool(&self) {
+        let ids: Vec<Hash512> = self
+            .shared
+            .lock()
+            .mempool
+            .in_arrival_order()
+            .iter()
+            .map(|t| t.txid())
+            .collect();
+        for m in inv_tx_messages(&ids) {
+            self.send(m);
+        }
     }
 
     /// [`send`](Self::send) an encoded message; `Err` once the peer is
@@ -920,9 +1079,15 @@ impl PeerCtx {
                 let m = sh.locator_message();
                 self.send(m);
                 self.on_version_listen(listen_port);
+                // Tell a full-relay peer what the pool holds (after a
+                // restart, what it reloaded): it fetches what it lacks.
+                if self.relays_gossip() {
+                    self.announce_pool();
+                }
             }
             // No transaction or address relay on block-relay-only links.
             Message::GetAddr
+            | Message::GetPool
             | Message::Addr(_)
             | Message::InvTx(_)
             | Message::GetTxs(_)
@@ -937,6 +1102,17 @@ impl PeerCtx {
                 }
             }
             Message::Addr(list) => self.on_addr(list),
+            Message::GetPool => {
+                // Rationed: a peer asking more often is ignored.
+                if self.relays_gossip()
+                    && self
+                        .getpool_answered
+                        .is_none_or(|t| t.elapsed() >= GETPOOL_INTERVAL / 2)
+                {
+                    self.getpool_answered = Some(Instant::now());
+                    self.announce_pool();
+                }
+            }
             Message::Ping(n) => self.send(Message::Pong(n)),
             Message::Pong(_) => {}
             Message::GetHeaders { locator } => {
@@ -948,7 +1124,12 @@ impl PeerCtx {
                 };
                 self.send(Message::Headers(hs));
             }
-            Message::Headers(hs) => return self.on_headers(hs),
+            Message::Headers(hs) => {
+                self.headers_requested.set(false);
+                let v = self.on_headers(hs);
+                self.flush_announced();
+                return v;
+            }
             Message::GetBlocks(hashes) => {
                 let mut missing = vec![];
                 let mut seen = HashSet::new();
@@ -970,7 +1151,11 @@ impl PeerCtx {
                     self.send(Message::NotFound(missing));
                 }
             }
-            Message::Block(b) => return self.on_block(b),
+            Message::Block(b) => {
+                let v = self.on_block(b);
+                self.flush_announced();
+                return v;
+            }
             Message::NotFound(hs) => {
                 for h in hs {
                     if self.sync.in_flight.remove(&h) {
@@ -983,10 +1168,23 @@ impl PeerCtx {
                 let st = sh.lock();
                 let want: Vec<_> = ids
                     .into_iter()
-                    .filter(|id| !st.mempool.contains(id))
+                    .filter(|id| !st.mempool.contains(id) && !st.deferred.contains(id))
                     .collect();
                 drop(st);
-                if !want.is_empty() {
+                // Still downloading from this peer: what it announces may
+                // spend outputs in blocks we don't have yet. Remember it
+                // (boundedly) and ask once caught up.
+                if !self.caught_up() {
+                    let cap = sh.config.max_announced_while_syncing;
+                    for id in want {
+                        if self.announced.len() < cap {
+                            self.announced.insert(id);
+                        } else if !self.announced.contains(&id) {
+                            // Asked for again, whole, once caught up.
+                            self.announced_overflow = true;
+                        }
+                    }
+                } else if !want.is_empty() {
                     self.send(Message::GetTxs(want));
                 }
             }
@@ -1017,9 +1215,23 @@ impl PeerCtx {
                 let res = {
                     let mut guard = sh.lock();
                     let st = &mut *guard;
-                    let r = st.mempool.add(tx, &mut st.chain);
-                    if r.is_ok() {
-                        sh.changed.notify_all();
+                    // Admission stops when shutdown begins (checked under the
+                    // state lock), so the final save holds everything
+                    // accepted.
+                    if sh.shutdown.load(Ordering::SeqCst) {
+                        return Verdict::Ok;
+                    }
+                    let r = st.mempool.add(tx.clone(), &mut st.chain);
+                    match &r {
+                        Ok(_) => sh.changed.notify_all(),
+                        // Refused for where the chain is (we may still be
+                        // catching up, or a coinbase or timelock may not be
+                        // due): kept and tried again at each new tip.
+                        Err(e) if crate::mempool::Deferred::is_height_dependent(e) => {
+                            let h = st.chain.height();
+                            st.deferred.defer(tx, h);
+                        }
+                        Err(_) => {}
                     }
                     r
                 };
@@ -1337,16 +1549,28 @@ impl PeerCtx {
             return Verdict::Ok;
         }
         let header = block.header.clone();
+        let mut entered = vec![];
         let res = {
             let mut guard = sh.lock();
             let st = &mut *guard;
+            // No block is taken once shutdown begins (checked under the
+            // state lock, like admission), so the final save and the
+            // database close see a still chain.
+            if sh.shutdown.load(Ordering::SeqCst) {
+                return Verdict::Ok;
+            }
             let r = st.chain.submit_block(block, Some(now_secs()));
             if let Ok(Accepted::NewTip { .. }) = r {
-                st.mempool.sync_with_chain(&st.chain);
+                entered = st.on_new_tip();
                 sh.changed.notify_all();
             }
             r
         };
+        if !entered.is_empty() {
+            for m in inv_tx_messages(&entered) {
+                sh.broadcast_tx(&m, None);
+            }
+        }
         let verdict = match res {
             Ok(Accepted::NewTip {
                 height,
@@ -1514,6 +1738,11 @@ fn run_peer(
             getaddr_answered: false,
             got_version: false,
             queue: rqueue,
+            headers_requested: std::cell::Cell::new(false),
+            announced: HashSet::new(),
+            announced_overflow: false,
+            getpool_sent: None,
+            getpool_answered: None,
         };
         let mut first = version;
         loop {
@@ -1858,6 +2087,7 @@ fn next_feeler(shared: &Shared) -> Option<(SocketAddr, Option<Address>)> {
 fn maintenance_loop(shared: Arc<Shared>) {
     let mut last_ping = Instant::now();
     let mut last_save = Instant::now();
+    let mut last_mempool_save = Instant::now();
     let mut last_feeler = Instant::now();
     let mut nonce = 0u64;
     while !shared.shutdown.load(Ordering::Relaxed) {
@@ -1870,6 +2100,12 @@ fn maintenance_loop(shared: Arc<Shared>) {
         if last_save.elapsed() >= PEERS_SAVE_INTERVAL {
             last_save = Instant::now();
             shared.save_peers();
+        }
+        if last_mempool_save.elapsed() >= MEMPOOL_SAVE_INTERVAL {
+            last_mempool_save = Instant::now();
+            if let Err(e) = shared.save_mempool() {
+                log!(shared, "saving the mempool failed: {e}");
+            }
         }
         if let Some((addr, expected, kind)) = next_dial(&shared) {
             shared.addrs.lock().unwrap().mark_attempt(&addr, now_secs());
@@ -1921,7 +2157,8 @@ fn maintenance_loop(shared: Arc<Shared>) {
 pub struct Node {
     shared: Arc<Shared>,
     local_addr: Option<SocketAddr>,
-    threads: Vec<JoinHandle<()>>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+    mempool_loaded: Option<Result<crate::mempool::LoadReport, String>>,
 }
 
 impl Node {
@@ -1985,12 +2222,14 @@ impl Node {
             }
             None => (AddrBook::new(accept_private), vec![]),
         };
+        let mempool_max_bytes = config.mempool_max_bytes;
         let shared = Arc::new(Shared {
             config,
             node_id,
             state: Mutex::new(State {
                 chain,
-                mempool: Mempool::new(),
+                mempool: Mempool::with_max_bytes(mempool_max_bytes),
+                deferred: Default::default(),
             }),
             changed: Condvar::new(),
             peers: Mutex::new(HashMap::new()),
@@ -2012,6 +2251,29 @@ impl Node {
             admission: handshake::Admission::new(),
             local_addr,
             tx_encodings: Mutex::new(HashMap::new()),
+            mempool_save: Mutex::new(()),
+        });
+        // The saved mempool, each transaction checked again; a bad file is
+        // reported and ignored, never fatal.
+        let mempool_loaded = shared.config.data_dir.as_ref().and_then(|dir| {
+            let path = dir.join(MEMPOOL_FILE);
+            if !path.exists() {
+                return None;
+            }
+            let mut st = shared.lock();
+            let State { chain, mempool, .. } = &mut *st;
+            let r = mempool.load(&path, chain).map_err(|e| e.to_string());
+            drop(st);
+            match &r {
+                Ok(rep) => log!(
+                    shared,
+                    "mempool: {} transaction(s) reloaded, {} no longer valid",
+                    rep.accepted,
+                    rep.rejected
+                ),
+                Err(e) => log!(shared, "mempool file ignored: {e}"),
+            }
+            Some(r)
         });
         let mut threads = vec![];
         if let Some(listener) = listener {
@@ -2024,7 +2286,8 @@ impl Node {
         Ok(Node {
             shared,
             local_addr,
-            threads,
+            threads: Mutex::new(threads),
+            mempool_loaded,
         })
     }
 
@@ -2123,6 +2386,18 @@ impl Node {
         (st.chain.height(), st.chain.tip())
     }
 
+    /// Save the mempool to the data directory now (it is also saved at
+    /// shutdown and every ten minutes). `None` without a data directory.
+    pub fn save_mempool(&self) -> io::Result<Option<usize>> {
+        self.shared.save_mempool()
+    }
+
+    /// What loading the saved mempool did at start: `None` if there was no
+    /// file (or no data directory).
+    pub fn mempool_loaded(&self) -> Option<Result<crate::mempool::LoadReport, String>> {
+        self.mempool_loaded.clone()
+    }
+
     /// Run a closure with read access to the chain and mempool.
     pub fn with_state<R>(&self, f: impl FnOnce(&State) -> R) -> R {
         f(&self.shared.lock())
@@ -2133,6 +2408,9 @@ impl Node {
         let txid = {
             let mut guard = self.shared.lock();
             let st = &mut *guard;
+            if self.shared.shutdown.load(Ordering::SeqCst) {
+                return Err(MempoolError::ShuttingDown);
+            }
             let id = st.mempool.add(tx, &mut st.chain)?;
             self.shared.changed.notify_all();
             id
@@ -2145,6 +2423,9 @@ impl Node {
     /// announce it. Intended for regtest: it searches nonces until it
     /// succeeds.
     pub fn mine_block(&self, reward_to: Address) -> Result<Hash512, ChainError> {
+        if self.shared.shutdown.load(Ordering::SeqCst) {
+            return Err(ChainError::ShuttingDown);
+        }
         let mut block = {
             let st = self.shared.lock();
             crate::miner::build_template(&st.chain, &st.mempool, reward_to, now_secs())
@@ -2157,16 +2438,25 @@ impl Node {
     pub fn submit_block(&self, block: Block) -> Result<Hash512, ChainError> {
         let hash = block.hash();
         let header = block.header.clone();
+        let mut entered = vec![];
         let res = {
             let mut guard = self.shared.lock();
             let st = &mut *guard;
+            if self.shared.shutdown.load(Ordering::SeqCst) {
+                return Err(ChainError::ShuttingDown);
+            }
             let r = st.chain.submit_block(block, Some(now_secs()))?;
             if let Accepted::NewTip { .. } = r {
-                st.mempool.sync_with_chain(&st.chain);
+                entered = st.on_new_tip();
                 self.shared.changed.notify_all();
             }
             r
         };
+        if !entered.is_empty() {
+            for m in inv_tx_messages(&entered) {
+                self.shared.broadcast_tx(&m, None);
+            }
+        }
         if let Accepted::NewTip { height, .. } = res {
             log!(self.shared, "mined tip {height} {}…", &hash.to_hex()[..12]);
             self.shared.broadcast(&Message::Headers(vec![header]), None);
@@ -2196,9 +2486,14 @@ impl Node {
         }
     }
 
-    pub fn shutdown(&mut self) {
-        if self.shared.shutdown.swap(true, Ordering::Relaxed) {
-            return;
+    /// Stop the node, in order: admission stops (from here no transaction
+    /// enters the pool), peers are disconnected and the node's threads
+    /// joined, then one final mempool save, then the chain database is
+    /// closed. The final save's error, if any, is returned (the database is
+    /// closed regardless). A second call does nothing.
+    pub fn shutdown(&self) -> io::Result<()> {
+        if self.shared.shutdown.swap(true, Ordering::SeqCst) {
+            return Ok(());
         }
         // Record the outbound peers as anchors before disconnecting.
         self.shared.save_peers();
@@ -2206,18 +2501,28 @@ impl Node {
         for id in ids {
             self.shared.disconnect(id);
         }
-        for t in self.threads.drain(..) {
+        let threads: Vec<JoinHandle<()>> = self
+            .threads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
+        for t in threads {
             let _ = t.join();
         }
+        let saved = self.shared.save_mempool();
         // Commit and release the database now, even if a peer thread still
         // holds a reference to the shared state for a moment longer.
         self.shared.lock().chain.close();
+        saved.map(|_| ())
     }
 }
 
 impl Drop for Node {
     fn drop(&mut self) {
-        self.shutdown();
+        if let Err(e) = self.shutdown() {
+            log!(self.shared, "saving the mempool failed: {e}");
+        }
     }
 }
 
@@ -2225,6 +2530,27 @@ impl Drop for Node {
 mod tests {
     use super::*;
     use crate::crypto::SigScheme;
+
+    /// Every inventory the node sends fits the protocol: 1,001 IDs make two
+    /// messages that decode, where one message of 1,001 doesn't.
+    #[test]
+    fn inventory_is_split_at_the_protocol_limit() {
+        let ids: Vec<Hash512> = (0..=MAX_INV as u32)
+            .map(|i| crate::hash::tagged_hash("t", &[&i.to_le_bytes()]))
+            .collect();
+        assert_eq!(ids.len(), 1_001);
+        let msgs = inv_tx_messages(&ids);
+        assert_eq!(msgs.len(), 2);
+        let mut back = vec![];
+        for m in &msgs {
+            match Message::decode(&m.encode()).unwrap() {
+                Message::InvTx(v) => back.extend(v),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(back, ids);
+        assert!(Message::decode(&Message::InvTx(ids).encode()).is_err());
+    }
 
     fn node(tag: &str, seeds: Vec<(SocketAddr, Option<Address>)>) -> Node {
         let params = Params::regtest();

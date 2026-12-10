@@ -271,6 +271,46 @@ fn pow_bench(evals: u32) {
     );
 }
 
+/// Write a line to standard output, ignoring a closed one: a node run in
+/// the background, its output piped to something that exits, must keep
+/// running (`println!` panics on a broken pipe).
+macro_rules! say {
+    ($($t:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stdout(), $($t)*);
+    }};
+}
+
+/// The same, for standard error.
+macro_rules! warn {
+    ($($t:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), $($t)*);
+    }};
+}
+
+/// Set by SIGINT or SIGTERM: the node stops cleanly at its next tick.
+static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+fn install_stop_signals() {
+    extern "C" fn on_signal(_: libc::c_int) {
+        STOP.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    // SAFETY: the handler only stores to an atomic, which is
+    // async-signal-safe, and it is a valid `extern "C"` function for the
+    // whole program.
+    unsafe {
+        libc::signal(libc::SIGINT, handler);
+        libc::signal(libc::SIGTERM, handler);
+    }
+}
+
+/// Elsewhere, only the `stop` RPC stops a node cleanly.
+#[cfg(not(target_os = "linux"))]
+fn install_stop_signals() {}
+
 fn run_node(args: &[String]) {
     use bqpcoin::net::node::{Node, NodeConfig};
     use std::net::{SocketAddr, ToSocketAddrs};
@@ -322,7 +362,7 @@ fn run_node(args: &[String]) {
 
     if let Some(f) = &snapshot {
         if !params.network.ends_with("regtest") {
-            eprintln!(
+            warn!(
                 "--snapshot is for regtest only: a network's snapshot root is a consensus parameter"
             );
             std::process::exit(2);
@@ -367,7 +407,8 @@ fn run_node(args: &[String]) {
         cfg.set_max_outbound(n);
     }
     let node = std::sync::Arc::new(Node::start(cfg).expect("failed to start node"));
-    let _rpc = datadir.as_ref().map(|d| {
+    install_stop_signals();
+    let mut rpc = datadir.as_ref().map(|d| {
         let listen = resolve(
             rpc_listen
                 .as_deref()
@@ -380,25 +421,25 @@ fn run_node(args: &[String]) {
             bqpcoin::wallet_file::KdfParams::DEFAULT,
         )
         .unwrap_or_else(|e| panic!("cannot start the RPC on {listen}: {e}"));
-        println!("rpc       {}", server.local_addr());
+        say!("rpc       {}", server.local_addr());
         server
     });
-    println!("network   {}", params.network);
-    println!("node id   {}", node.node_id());
-    println!("listening {}", node.local_addr().unwrap());
+    say!("network   {}", params.network);
+    say!("node id   {}", node.node_id());
+    say!("listening {}", node.local_addr().unwrap());
     match &datadir {
-        Some(d) => println!("datadir   {}", d.display()),
+        Some(d) => say!("datadir   {}", d.display()),
         None if seed.is_none() => {
-            println!("(in-memory node with a random identity; pass --datadir to persist both)")
+            say!("(in-memory node with a random identity; pass --datadir to persist both)")
         }
-        None => println!("(in-memory node; pass --datadir to persist the chain)"),
+        None => say!("(in-memory node; pass --datadir to persist the chain)"),
     }
 
     for c in &connects {
         let (expected, addr) = peer_spec(c);
         match node.connect(addr, expected) {
-            Ok(p) => println!("connected to {} as {}", p.addr, p.identity),
-            Err(e) => eprintln!("connect {c} failed: {e}"),
+            Ok(p) => say!("connected to {} as {}", p.addr, p.identity),
+            Err(e) => warn!("connect {c} failed: {e}"),
         }
     }
 
@@ -406,12 +447,34 @@ fn run_node(args: &[String]) {
     let mut last_mine = Instant::now();
     loop {
         std::thread::sleep(Duration::from_millis(200));
+        // A clean stop (Ctrl-C, SIGTERM, or the `stop` RPC): the RPC stops
+        // first (its open connections closed and drained), then the node
+        // (admission stopped, peers and threads gone, one final mempool
+        // save, the database closed). A failed final save is an error exit.
+        if STOP.load(std::sync::atomic::Ordering::SeqCst)
+            || rpc.as_ref().is_some_and(|r| r.stop_requested())
+        {
+            say!("stopping");
+            if let Some(mut r) = rpc.take() {
+                r.shutdown();
+            }
+            match node.shutdown() {
+                Ok(()) => {
+                    say!("stopped");
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    warn!("saving the mempool failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         if let Some(to) = mine_to
             && last_mine.elapsed() >= Duration::from_secs(mine_every)
         {
             last_mine = Instant::now();
             if let Err(e) = node.mine_block(to) {
-                eprintln!("mining failed: {e}");
+                warn!("mining failed: {e}");
             }
         }
         if last_status.elapsed() >= Duration::from_secs(10) {
@@ -420,7 +483,7 @@ fn run_node(args: &[String]) {
             let pool = node.with_state(|s| s.mempool.len());
             let peers = node.peers();
             let outbound = peers.iter().filter(|p| !p.inbound).count();
-            println!(
+            say!(
                 "height {h:>6}  tip {}…  peers {} out / {} in  known {}  mempool {pool}",
                 &tip.to_hex()[..16],
                 outbound,

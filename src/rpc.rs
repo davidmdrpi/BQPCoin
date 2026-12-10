@@ -229,6 +229,12 @@ struct Ctx {
     auth: String,
     shutdown: AtomicBool,
     connections: AtomicUsize,
+    /// Set by the `stop` method: the node's owner should shut down.
+    stop: AtomicBool,
+    /// Open connections, so shutdown can close them (ending reads that
+    /// would otherwise wait for their timeout).
+    streams: Mutex<std::collections::HashMap<u64, TcpStream>>,
+    next_stream: std::sync::atomic::AtomicU64,
 }
 
 /// A running JSON-RPC server; stops when shut down or dropped.
@@ -272,6 +278,9 @@ impl RpcServer {
             auth: format!("Basic {}", base64(cookie.as_bytes())),
             shutdown: AtomicBool::new(false),
             connections: AtomicUsize::new(0),
+            stop: AtomicBool::new(false),
+            streams: Mutex::new(std::collections::HashMap::new()),
+            next_stream: std::sync::atomic::AtomicU64::new(0),
         });
         let mut threads = vec![];
         let c = ctx.clone();
@@ -290,10 +299,32 @@ impl RpcServer {
         self.addr
     }
 
+    /// Whether a client called `stop`: the node's owner should shut down
+    /// (saving the mempool, closing the chain database).
+    pub fn stop_requested(&self) -> bool {
+        self.ctx.stop.load(Ordering::SeqCst)
+    }
+
+    /// Stop serving: no new connections, open ones closed (a request being
+    /// handled finishes, but can't answer), and their threads waited for,
+    /// up to ten seconds. Then the wallet is locked and the cookie removed.
     pub fn shutdown(&mut self) {
         self.ctx.shutdown.store(true, Ordering::SeqCst);
         for t in self.threads.drain(..) {
             let _ = t.join();
+        }
+        for s in self
+            .ctx
+            .streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+        {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.ctx.connections.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
         }
         self.ctx
             .wallet
@@ -318,9 +349,20 @@ fn accept_loop(ctx: Arc<Ctx>, listener: TcpListener) {
                     ctx.connections.fetch_sub(1, Ordering::SeqCst);
                     continue;
                 }
+                let id = ctx.next_stream.fetch_add(1, Ordering::SeqCst);
+                if let Ok(clone) = stream.try_clone() {
+                    ctx.streams
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(id, clone);
+                }
                 let c = ctx.clone();
                 thread::spawn(move || {
                     let _ = serve(&c, stream);
+                    c.streams
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&id);
                     c.connections.fetch_sub(1, Ordering::SeqCst);
                 });
             }
@@ -567,6 +609,7 @@ fn seed(s: &str) -> Result<[u8; 64], RpcError> {
 pub const METHODS: &[(&str, &str)] = &[
     ("help", ""),
     ("getinfo", ""),
+    ("stop", ""),
     ("sendrawtransaction", "hex"),
     ("getrawmempool", ""),
     ("generatetoaddress", "count address (regtest only)"),
@@ -611,14 +654,19 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
                 .map(|(m, a)| format!("{m} {a}").trim().to_string())
                 .collect::<Vec<_>>()
         )),
+        "stop" => {
+            ctx.stop.store(true, Ordering::SeqCst);
+            Ok(json!("stopping"))
+        }
         "getinfo" => {
             let (height, tip) = node.tip();
-            let (chain_id, network, snapshot, mempool) = node.with_state(|s| {
+            let (chain_id, network, snapshot, mempool, mempool_bytes) = node.with_state(|s| {
                 (
                     *s.chain.chain_id(),
                     s.chain.params().network,
                     s.chain.params().snapshot_root,
                     s.mempool.len(),
+                    s.mempool.bytes(),
                 )
             });
             let w = wallet();
@@ -630,6 +678,7 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
                 "tip": tip.to_hex(),
                 "peers": node.peers().len(),
                 "mempool": mempool,
+                "mempool_bytes": mempool_bytes,
                 "node_id": node.node_id().to_string(),
                 "wallet": w.loaded.as_ref().map(|(_, w)| json!({"locked": w.is_locked()})),
             }))
@@ -657,6 +706,10 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
             let to = address(p.str(1, "address")?)?;
             let mut hashes = vec![];
             for _ in 0..n {
+                // Cancelled by shutdown between blocks.
+                if ctx.shutdown.load(Ordering::SeqCst) {
+                    return Err(err(codes::MISC, "shutting down"));
+                }
                 let h = node
                     .mine_block(to)
                     .map_err(|e| err(codes::MISC, format!("mining failed: {e}")))?;

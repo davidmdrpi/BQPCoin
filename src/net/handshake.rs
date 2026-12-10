@@ -49,7 +49,8 @@ use std::io::{self, Read, Write};
 /// v3: the responder opens with a challenge; the first message echoes it
 /// and carries a work puzzle.
 /// v4: `Version` carries a block-relay-only flag.
-pub const PROTOCOL_VERSION: u32 = 4;
+/// v5: `GetPool` added.
+pub const PROTOCOL_VERSION: u32 = 5;
 /// Responder challenges rotate this often. The current and the previous
 /// one are accepted, so a challenge stays valid for 60–120 s.
 pub const CHALLENGE_SECS: u64 = 60;
