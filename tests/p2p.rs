@@ -432,6 +432,98 @@ fn a_node_knowing_no_peers_uses_seeds_at_once() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A seed given by name, with its resolver replaced: `answers` is what each
+/// call returns in turn (the last repeats).
+fn named_seed(
+    c: &mut NodeConfig,
+    id: Address,
+    answers: Vec<std::io::Result<Vec<std::net::SocketAddr>>>,
+) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+    use bqpcoin::net::seeds::SeedSpec;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let n = calls.clone();
+    let answers: Vec<_> = answers
+        .into_iter()
+        .map(|r| r.map_err(|e| e.to_string()))
+        .collect();
+    c.seed_names = vec![SeedSpec {
+        node_id: Some(id),
+        host: "seed.test".into(),
+        port: 1,
+    }];
+    c.seed_resolver = std::sync::Arc::new(move |_: &SeedSpec| {
+        let i = n.fetch_add(1, Ordering::SeqCst).min(answers.len() - 1);
+        answers[i].clone().map_err(std::io::Error::other)
+    });
+    calls
+}
+
+/// DNS down when the node starts: the seed name is resolved again later,
+/// and the node connects without a restart.
+#[test]
+fn a_seed_name_unresolved_at_start_is_resolved_later() {
+    let seed = node("seed-dns-late");
+    let ep = seed.local_addr().unwrap();
+    let mut calls = None;
+    let a = node_with("seed-dns-a", |c| {
+        c.target_outbound = 1;
+        c.seed_retry = Duration::from_millis(500);
+        calls = Some(named_seed(
+            c,
+            seed.node_id(),
+            vec![Err(std::io::Error::other("no DNS yet")), Ok(vec![ep])],
+        ));
+    });
+    assert!(eventually(|| has_peer(&a, seed.node_id())));
+    assert!(calls.unwrap().load(std::sync::atomic::Ordering::SeqCst) >= 2);
+}
+
+/// A name with several addresses: the first is dead, the second reached.
+#[test]
+fn every_address_a_seed_name_resolves_to_is_tried() {
+    let seed = node("seed-multi");
+    let dead = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let a = node_with("seed-multi-a", |c| {
+        c.target_outbound = 1;
+        c.seed_retry = Duration::from_secs(3600);
+        named_seed(
+            c,
+            seed.node_id(),
+            vec![Ok(vec![dead, seed.local_addr().unwrap()])],
+        );
+    });
+    assert!(eventually(|| has_peer(&a, seed.node_id())));
+}
+
+/// One seed at two addresses (as a dual-stack name resolves to an IPv6 and
+/// an IPv4 one): connected once, and not dropped.
+#[test]
+fn a_seed_at_two_addresses_is_connected_once() {
+    let seed = node_with("seed-two", |c| {
+        c.listen = Some("0.0.0.0:0".parse().unwrap())
+    });
+    let port = seed.local_addr().unwrap().port();
+    let addrs = vec![
+        format!("127.0.0.1:{port}").parse().unwrap(),
+        format!("127.0.0.2:{port}").parse().unwrap(),
+    ];
+    let a = node_with("seed-two-a", |c| {
+        c.target_outbound = 2;
+        c.seed_retry = Duration::from_millis(300);
+        named_seed(c, seed.node_id(), vec![Ok(addrs)]);
+    });
+    assert!(eventually(|| has_peer(&a, seed.node_id())));
+    std::thread::sleep(Duration::from_secs(2));
+    // Still exactly one link: no duplicate, and no ban (which would have
+    // dropped it).
+    assert_eq!(a.peers().len(), 1);
+    assert_eq!(seed.peers().len(), 1);
+}
+
 /// A restarted node reconnects to its previous outbound peers (anchors)
 /// and remembers verified addresses, without seeds or manual connects.
 #[test]

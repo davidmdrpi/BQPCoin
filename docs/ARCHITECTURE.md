@@ -1080,8 +1080,17 @@ Sources, in order:
 `Params::default_seeds`, P2P-only (not in the consensus digest, so it can
 change without forking anything). Every entry is identity-pinned,
 `NODEID@HOST:PORT`, the same form as `--seed`; a unit test checks each
-network's entries parse and carry an identity. A name that doesn't
-resolve at start is reported and skipped. Which list the node uses:
+network's entries parse and carry an identity. An IP literal (IPv6 in
+brackets, stored bare) is pinned at start. A **name** is resolved by the
+node only when it needs seeds, in the background, and again every
+`NodeConfig::seed_retry` (60 s) while it still does: DNS that is down at
+start, or addresses that change, don't leave a node isolated until a
+restart. **Every address** a name resolves to (several, or IPv6 and IPv4)
+is a candidate pinned to the seed's identity, each with its own retry, so
+a dead first answer doesn't block a live second one; one identity is
+dialled through one address at a time, and a second link to it would be
+refused as a duplicate anyway. Which list the node uses (`seeds::choose`,
+unit-tested with a non-empty default list):
 * no `--seed`: the network's defaults;
 * any `--seed`: those only, replacing the defaults;
 * `--no-default-seeds`: none (with `--connect` and `--max-outbound 0`, a

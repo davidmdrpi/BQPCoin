@@ -407,31 +407,27 @@ fn run_node(args: &[String]) {
             None => (None, resolve(c)),
         }
     };
-    cfg.seeds = seeds
-        .iter()
-        .map(|c| {
-            let (id, addr) = peer_spec(c);
-            (addr, id)
-        })
-        .collect();
-    // The network's default seeds, unless the operator chose their own (or
-    // none). A bad entry is a bug in the parameters; one that doesn't
-    // resolve is skipped.
-    if seeds.is_empty() && default_seeds {
-        let specs = bqpcoin::net::seeds::parse_all(params.default_seeds)
-            .unwrap_or_else(|e| panic!("bad default seed: {e}"));
-        let (resolved, failed) = bqpcoin::net::seeds::resolve_all(&specs);
-        for f in &failed {
-            warn!("default seed {f} not resolved; skipped");
+    // The operator's --seed entries replace the network's defaults;
+    // --no-default-seeds leaves none. IP literals are pinned now; names are
+    // resolved by the node when it needs seeds (and again later), so DNS
+    // that is down at start doesn't leave it isolated.
+    let chosen = bqpcoin::net::seeds::choose(params.default_seeds, &seeds, default_seeds)
+        .unwrap_or_else(|e| {
+            warn!("bad seed: {e}");
+            std::process::exit(2)
+        });
+    for spec in &chosen {
+        match spec.literal() {
+            Some(addr) => cfg.seeds.push((addr, spec.node_id)),
+            None => cfg.seed_names.push(spec.clone()),
         }
-        cfg.seeds = resolved;
     }
     if let Some(n) = max_outbound {
         cfg.set_max_outbound(n);
     }
     let node_seeds = match (seeds.is_empty(), default_seeds) {
-        (false, _) => format!("{} given", cfg.seeds.len()),
-        (true, true) => format!("{} default", cfg.seeds.len()),
+        (false, _) => format!("{} given", chosen.len()),
+        (true, true) => format!("{} default", chosen.len()),
         (true, false) => "none (--no-default-seeds)".to_string(),
     };
     let node = std::sync::Arc::new(Node::start(cfg).expect("failed to start node"));
