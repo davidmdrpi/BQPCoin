@@ -9,11 +9,27 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 fn node(tag: &str, params: Params) -> Arc<Node> {
+    node_with(tag, params, |_| {})
+}
+
+fn node_with(tag: &str, params: Params, f: impl FnOnce(&mut NodeConfig)) -> Arc<Node> {
     let id = KeyPair::from_seed(params.p2p_identity_scheme, tag.as_bytes());
     let mut c = NodeConfig::new(params, id);
     c.listen = Some("127.0.0.1:0".parse().unwrap());
     c.set_max_outbound(0);
+    f(&mut c);
     Arc::new(Node::start(c).unwrap())
+}
+
+/// Regtest where every nonce wins: each search ends at its first
+/// evaluation, so a test can act at a known point around it. The stop hook
+/// is called before the template is built (1), before the evaluation (2),
+/// and again once it has won (3).
+fn every_nonce_wins() -> Params {
+    let mut p = Params::regtest();
+    p.pow_limit = u128::MAX;
+    p.genesis_target = u128::MAX;
+    p
 }
 
 /// Regtest with a target no nonce will meet in a test's lifetime: every
@@ -98,4 +114,72 @@ fn a_new_tip_during_a_search_moves_the_template() {
     assert_ne!(competing_hash, genesis);
     assert_eq!(found.header.prev, competing_hash, "built on the new tip");
     assert_eq!(n.tip(), (2, h));
+}
+
+/// A stop request that comes during the winning evaluation is honoured:
+/// nothing is submitted.
+#[test]
+fn a_stop_during_the_winning_evaluation_submits_nothing() {
+    let n = node("mine-win-stop", every_nonce_wins());
+    let calls = AtomicUsize::new(0);
+    let r = n.mine_block_until(to(), &|| calls.fetch_add(1, Ordering::SeqCst) + 1 >= 3);
+    assert!(matches!(r, Err(ChainError::ShuttingDown)), "{r:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 3, "asked again after the win");
+    assert_eq!(n.tip().0, 0, "nothing submitted");
+}
+
+/// A competing block that arrives during the winning evaluation: the found
+/// block is not submitted onto the old parent (it would be a side branch);
+/// the miner starts over on the new tip and extends it.
+#[test]
+fn a_tip_moving_during_the_winning_evaluation_moves_the_miner() {
+    let n = node("mine-win-tip", every_nonce_wins());
+    let other = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"other").address();
+    let competing =
+        n.with_state(|s| miner::build_template(&s.chain, &s.mempool, other, 1_764_892_900));
+    let competing_hash = competing.hash();
+    let calls = AtomicUsize::new(0);
+    let pending = std::sync::Mutex::new(Some(competing));
+    let h = n
+        .mine_block_until(to(), &|| {
+            if calls.fetch_add(1, Ordering::SeqCst) + 1 == 3
+                && let Some(b) = pending.lock().unwrap().take()
+            {
+                n.submit_block(b).unwrap();
+            }
+            false
+        })
+        .unwrap();
+    assert!(pending.lock().unwrap().is_none(), "arrived after the win");
+    let found = n.with_state(|s| s.chain.block(&h)).unwrap();
+    assert_eq!(found.header.prev, competing_hash, "built on the new tip");
+    assert_eq!(n.tip(), (2, h), "the returned block is the tip");
+}
+
+/// A refreshed template with the same header (same parent, transactions
+/// and timestamp, held fixed here by a minimum timestamp ahead of wall
+/// time) resumes at the next untried nonce: across many refreshes, the
+/// nonces tried are exactly the evaluations run, none repeated.
+#[test]
+fn a_refreshed_template_resumes_its_nonce() {
+    let mut params = Params::regtest();
+    params.genesis_target = 1; // never found
+    params.genesis_time = 4_000_000_000; // the template time stays fixed
+    let n = node_with("mine-resume", params, |c| {
+        c.template_refresh = Duration::from_millis(40)
+    });
+    let stop = Arc::new(AtomicBool::new(false));
+    let (m, s) = (n.clone(), stop.clone());
+    let search = std::thread::spawn(move || m.mine_block_until(to(), &|| s.load(Ordering::SeqCst)));
+    std::thread::sleep(Duration::from_millis(500)); // about 12 refreshes
+    stop.store(true, Ordering::SeqCst);
+    assert!(search.join().unwrap().is_err());
+    let (evals, resume) = n.mining_progress();
+    let resume = resume.expect("stopped mid-search");
+    assert!(evals > 0);
+    assert_eq!(resume.time, 4_000_000_001);
+    assert_eq!(
+        resume.nonce, evals,
+        "resumed at each refresh, never restarted"
+    );
 }

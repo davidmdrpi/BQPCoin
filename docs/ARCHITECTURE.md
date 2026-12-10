@@ -1392,14 +1392,29 @@ per evaluation, a search averaging minutes) it reacts within one:
 * **a new tip** (from a peer, or another local submission; the node bumps
   an atomic tip counter, so the check takes no lock): the template is
   rebuilt on it, so no work goes on a stale parent;
-* **`TEMPLATE_REFRESH`** (30 s) since the template was built: it is
-  rebuilt, picking up transactions that arrived meanwhile.
+* **`NodeConfig::template_refresh`** (30 s) since the template was
+  built: it is rebuilt, picking up transactions that arrived meanwhile.
+  A rebuilt header that differs from the last one only in its nonce (the
+  same parent, transactions and timestamp, as when the chain's minimum
+  timestamp is ahead of the clock) resumes at the next untried nonce
+  instead of searching the same ones again.
+
+A win is checked again before it is submitted: a stop request that came
+during the winning evaluation is honoured (nothing submitted), and the
+block is submitted only if its parent is still the active tip, checked
+under the same state lock submission takes. Otherwise the miner starts
+over on the new tip, so `generatetoaddress` never returns a side-branch
+block as one it generated.
 
 One 8 MiB scratchpad is reused across templates and blocks rather than
 allocated per search. *Tests:* `tests/node_mining.rs` (shutdown and a
 stop request each ending a search no nonce could finish, within seconds
 and with nothing submitted; a competing block submitted during a search
-moving the miner onto it, the block it finds extending the new tip);
+moving the miner onto it, the block it finds extending the new tip; on a
+regtest variant where every nonce wins, a stop request during the
+winning evaluation submitting nothing, and a competing block arriving
+during it moving the miner onto it; across a dozen refreshes of a header
+held fixed, the next nonce equal to the evaluations run);
 `tests/rpc.rs` (an RPC shutdown ending an unfinished `generatetoaddress`
 promptly, the call answered "shutting down"); `tests/node_lifecycle.rs`
 (a `--mine-to` node mining, answering its RPC and stopping cleanly).
