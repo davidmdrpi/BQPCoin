@@ -488,6 +488,13 @@ are clients of it.
   `partialcombine`, `partialdecode`, `partialfinalize`. Amounts are
   integers in base units; transactions and partial transactions travel
   as hex.
+* **Amounts on the command line say their unit** (`src/amount.rs`): a
+  decimal or a number with `bqp` is coins (`1.5`, `2.0`, `2bqp`), a whole
+  number with `base` is base units (`2000base`), and `0` is either. A bare
+  whole number such as `2` is refused as ambiguous, with both spellings in
+  the error, for `send`'s amount and every `--fee`: neither `send ADDR 2`
+  (2 base units, or 2 BQP?) nor `--fee 2000` can be misread 10^8 times
+  over. JSON-RPC parameters stay base-unit integers.
 * **Secrets never on the command line.** Arguments are kept by shell
   history and shown in the process list, so the CLI reads a restored seed
   (`wallet restore`), a claim's Bitcoin key and a hashlock preimage

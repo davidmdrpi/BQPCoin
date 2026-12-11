@@ -515,3 +515,26 @@ fn the_client_refuses_a_node_of_a_reset_network() {
     drop(server);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A bare whole number is refused as an amount or fee, naming both
+/// spellings, and nothing is sent: `send ADDR 2` can't silently send 2
+/// base units, and `--fee 2000` can't be read as 2,000 BQP.
+#[test]
+fn the_client_refuses_amounts_without_a_unit() {
+    let d = dir("units");
+    let (mut child, rpc) = spawn(&d);
+    let to = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"u")
+        .address()
+        .encode();
+    let (ok, err) = client(&d, &["send", &to, "2"]);
+    assert!(
+        !ok && err.contains("write 2.0 (or 2bqp) for BQP, or 2base"),
+        "{err}"
+    );
+    let (ok, err) = client(&d, &["send", &to, "2.0", "--fee", "2000"]);
+    assert!(!ok && err.contains("2000base"), "{err}");
+    assert_eq!(pool(&d, &rpc).len(), 0, "nothing sent");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}

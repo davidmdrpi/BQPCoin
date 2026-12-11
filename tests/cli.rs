@@ -183,7 +183,7 @@ fn the_cli_drives_a_wallet_payments_and_claims() {
     let payee = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"payee")
         .address()
         .to_string();
-    let txid = node.cli(&["send", &payee, "1.5", "--fee", "2000"]);
+    let txid = node.cli(&["send", &payee, "1.5", "--fee", "2000base"]);
     let pool = node.json(&["rpc", "getrawmempool"]);
     assert!(pool.as_array().unwrap().contains(&Value::String(txid)));
     // Claim all four outputs of the Bitcoin key to the wallet.
@@ -212,7 +212,7 @@ fn the_cli_drives_a_wallet_payments_and_claims() {
             "--to",
             &addr,
             "--fee",
-            "1000",
+            "1000base",
         ],
         &format!("{WIF}\n"),
     );
@@ -238,7 +238,7 @@ fn the_cli_drives_a_wallet_payments_and_claims() {
             "--to",
             &addr,
             "--fee",
-            "1000",
+            "1000base",
             "--outpoint",
             &first.to_uppercase(),
         ],
@@ -249,7 +249,15 @@ fn the_cli_drives_a_wallet_payments_and_claims() {
     // Run again over everything: the claimed one and the one below the fee
     // are skipped, and the other three are claimed.
     let rerun = node.run(
-        &["claim", "--snapshot", snap, "--to", &addr, "--fee", "1000"],
+        &[
+            "claim",
+            "--snapshot",
+            snap,
+            "--to",
+            &addr,
+            "--fee",
+            "1000base",
+        ],
         &format!("{WIF}\n"),
     );
     assert!(

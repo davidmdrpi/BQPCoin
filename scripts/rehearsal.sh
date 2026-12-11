@@ -148,7 +148,7 @@ start D --max-outbound 0
 start C --max-outbound 0 --connect "$(pin D)"
 wait_peers A 1; wait_peers C 1
 cli A wallet unlock 3600 >/dev/null
-cli A send "$ADDR_C" 3.0 >/dev/null
+PAY2=$(cli A send "$ADDR_C" 3.0)
 for _ in $(seq 100); do [ "$(info B mempool)" = 1 ] && break; sleep 0.2; done
 mine A 1                       # payment 2, confirmed on {A, B} only
 wait_all height 13 A B
@@ -165,8 +165,10 @@ TIP=$(same_txout A B C D)
 echo "converged on ${TIP%% *}"
 # Payment 2 was confirmed only on the losing side: the reorg returns it to
 # the pool, it is relayed, and mined again.
-for _ in $(seq 150); do [ "$(info D mempool)" = 1 ] && break; sleep 0.2; done
-[ "$(info D mempool)" = 1 ] || fail "payment 2 didn't come back"
+in_pool() { cli "$1" rpc getrawmempool | grep -q "$2"; }
+for _ in $(seq 150); do in_pool D "$PAY2" && break; sleep 0.2; done
+in_pool D "$PAY2" || fail "payment 2 ($PAY2) didn't come back to D's pool"
+echo "payment 2 ($PAY2) back in D's pool, unresubmitted"
 mine D 1
 wait_all height 16 A B C D
 same_txout A B C D >/dev/null
@@ -177,7 +179,11 @@ say "report"
 echo "late joiner sync: ${SYNC}s for 10 blocks"
 for n in A B C D; do
     sample_peak "$n"
-    hwm="${PEAK[$n]} kB (across restarts)"
+    if [ -n "${PEAK[$n]:-}" ] && [ "${PEAK[$n]}" -gt 0 ]; then
+        hwm="${PEAK[$n]} kB (across restarts)"
+    else
+        hwm="unavailable (no /proc/<pid>/status VmHWM here)"
+    fi
     caches=$(cli "$n" rpc getinfo | python3 -c "import json,sys; print(json.load(sys.stdin)['verification_caches'])")
     echo "$n: peak memory $hwm, verification caches $caches"
 done

@@ -38,10 +38,12 @@ USAGE:
                                              `-` reads an argument from stdin)
       common:      [--datadir DIR] [--rpc HOST:PORT] [--network regtest|test|main]
 
-    AMOUNT is in base units (1 coin = 100000000), or coins with a decimal
-    point (1.5). P is a partial transaction: hex, @FILE, or - for stdin.
-    INPUTS is JSON [[\"TXID:INDEX\", CLAUSE], ...]; OUTPUTS is JSON
-    [[\"ADDRESS\", AMOUNT], ...]. Secrets are never arguments: a restored
+    AMOUNT and --fee N say their unit: coins as a decimal or with bqp (1.5,
+    2.0, 2bqp), or base units with base (2000base; 1 coin = 100000000).
+    A bare whole number such as 2 is refused as ambiguous. P is a partial
+    transaction: hex, @FILE, or - for stdin. INPUTS is JSON
+    [[\"TXID:INDEX\", CLAUSE], ...]; OUTPUTS is JSON [[\"ADDRESS\", N], ...]
+    with N in base units. Secrets are never arguments: a restored
     seed, a claim's Bitcoin key (WIF or hex) and a hashlock preimage come
     from the file option or standard input, and passphrases from
     BQPCOIN_PASSPHRASE or standard input (after the seed or key). With
@@ -401,8 +403,7 @@ fn run_node(args: &[String]) {
     // accept loopback and private addresses, and drop the one-outbound-
     // per-network-group rule, which would otherwise allow one loopback peer.
     if local_peers {
-        cfg.accept_private_addrs = true;
-        cfg.outbound_netgroup_diversity = false;
+        cfg.allow_local_peers();
     }
     let peer_spec = |c: &str| -> (Option<Address>, SocketAddr) {
         match c.split_once('@') {
@@ -687,24 +688,7 @@ mod client {
     }
 
     fn amount(s: &str) -> u64 {
-        let bad = || die(format!("bad amount {s}"));
-        match s.split_once('.') {
-            None => s.parse().unwrap_or_else(|_| bad()),
-            Some((whole, frac)) => {
-                if frac.is_empty() || frac.len() > 8 || !frac.bytes().all(|b| b.is_ascii_digit()) {
-                    bad();
-                }
-                let w: u64 = if whole.is_empty() {
-                    0
-                } else {
-                    whole.parse().unwrap_or_else(|_| bad())
-                };
-                let f: u64 = format!("{frac:0<8}").parse().unwrap_or_else(|_| bad());
-                w.checked_mul(COIN)
-                    .and_then(|x| x.checked_add(f))
-                    .unwrap_or_else(bad)
-            }
-        }
+        bqpcoin::amount::parse_amount(s).unwrap_or_else(|e| die(e))
     }
 
     /// A partial transaction argument: hex, @FILE, or - for stdin.

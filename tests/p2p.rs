@@ -2087,3 +2087,54 @@ fn a_reading_peer_is_served_beyond_its_send_budget() {
     assert_eq!(blocks, hashes);
     assert_eq!(a.peers().len(), 1);
 }
+
+/// A public network's peer rules, and `--local-peers` relaxing them: c
+/// knows only b, which is connected to a, all on 127.0.0.1. Under the
+/// testnet's rules c refuses a's gossiped loopback address (and would
+/// allow one peer per network group anyway); with local peers allowed it
+/// discovers and dials a.
+#[test]
+fn local_peers_relax_a_public_networks_peer_rules() {
+    // The testnet's rules, with fast identities and handshake work so the
+    // test needn't pay for 192s signing (the peer rules are the node's).
+    let mut params = Params::testnet();
+    params.p2p_identity_scheme = SigScheme::SlhDsaShake128f;
+    params.p2p_puzzle_bits = 4;
+    let start = |tag: &str, local: bool| {
+        let mut c = NodeConfig::new(params.clone(), identity(tag));
+        c.listen = Some("127.0.0.1:0".parse().unwrap());
+        c.set_max_outbound(0);
+        c.target_outbound = 2;
+        c.feeler_interval = None;
+        if local {
+            c.allow_local_peers();
+        }
+        Node::start(c).unwrap()
+    };
+    for local in [false, true] {
+        let tag = |t: &str| format!("lp-{t}-{local}");
+        let a = start(&tag("a"), local);
+        let b = start(&tag("b"), local);
+        a.connect(b.local_addr().unwrap(), Some(b.node_id()))
+            .unwrap();
+        let c = start(&tag("c"), local);
+        c.connect(b.local_addr().unwrap(), Some(b.node_id()))
+            .unwrap();
+        if local {
+            assert!(
+                eventually(|| has_peer(&c, a.node_id())),
+                "discovered and dialled a"
+            );
+        } else {
+            std::thread::sleep(Duration::from_secs(3));
+            assert!(
+                !has_peer(&c, a.node_id()),
+                "no loopback peers on a public network"
+            );
+            assert!(
+                c.known_address(&a.local_addr().unwrap()).is_none(),
+                "not even kept"
+            );
+        }
+    }
+}
