@@ -156,7 +156,9 @@ target/release/bqpcoin wallet unlock 60 --datadir ./node-b
 target/release/bqpcoin wallet address --datadir ./node-b
 ```
 
-A pays B 1.5 BQP, and a block confirms it:
+A pays B 1.5 BQP, and a block confirms it (amounts say their unit: `1.5`
+or `1.5bqp` for coins, `2000base` for base units; a bare `2` is refused as
+ambiguous):
 
 ```bash
 target/release/bqpcoin send <B's address> 1.5 --datadir ./node-a

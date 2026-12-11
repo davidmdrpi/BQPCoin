@@ -2087,3 +2087,59 @@ fn a_reading_peer_is_served_beyond_its_send_budget() {
     assert_eq!(blocks, hashes);
     assert_eq!(a.peers().len(), 1);
 }
+
+/// A public network's peer rules, and `--local-peers` relaxing them. A
+/// peer gossips a's loopback address straight to c (a raw `Addr`, so no
+/// relay can drop it first). Under the testnet's rules c refuses it,
+/// neither keeping nor dialling it; with local peers allowed it keeps it
+/// and dials a.
+#[test]
+fn local_peers_relax_a_public_networks_peer_rules() {
+    use bqpcoin::net::addrman::PeerAddr;
+    // The testnet's rules, with fast identities and handshake work so the
+    // test needn't pay for 192s signing (the peer rules are the node's).
+    let mut params = Params::testnet();
+    params.p2p_identity_scheme = SigScheme::SlhDsaShake128f;
+    params.p2p_puzzle_bits = 4;
+    let start = |tag: &str, local: bool| {
+        let mut c = NodeConfig::new(params.clone(), identity(tag));
+        c.listen = Some("127.0.0.1:0".parse().unwrap());
+        c.set_max_outbound(0);
+        c.target_outbound = 2;
+        c.feeler_interval = None;
+        if local {
+            c.allow_local_peers();
+        }
+        Node::start(c).unwrap()
+    };
+    for local in [false, true] {
+        let tag = |t: &str| format!("lp-{t}-{local}");
+        let a = start(&tag("a"), local);
+        let c = start(&tag("c"), local);
+        let a_addr = a.local_addr().unwrap();
+        let (mut s, mut est) = raw_client_with(&c, &tag("gossip"), Some(false), &params);
+        let gossip = Message::Addr(vec![PeerAddr {
+            addr: a_addr,
+            node_id: Some(a.node_id()),
+            last_seen: now_secs(),
+        }]);
+        est.send.write_record(&mut s, &gossip.encode()).unwrap();
+        // The Pong to this Ping comes after c has processed the Addr.
+        est.send
+            .write_record(&mut s, &Message::Ping(1).encode())
+            .unwrap();
+        while Message::decode(&est.recv.read_record(&mut s).unwrap()).unwrap() != Message::Pong(1) {
+        }
+        if local {
+            assert!(c.known_address(&a_addr).is_some(), "kept");
+            assert!(eventually(|| has_peer(&c, a.node_id())), "and dialled");
+        } else {
+            assert!(
+                c.known_address(&a_addr).is_none(),
+                "a loopback address refused"
+            );
+            std::thread::sleep(Duration::from_secs(2));
+            assert!(!has_peer(&c, a.node_id()), "and never dialled");
+        }
+    }
+}

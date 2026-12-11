@@ -294,6 +294,15 @@ impl NodeConfig {
         }
     }
 
+    /// Run several nodes of a public network on one machine (the CLI's
+    /// `--local-peers`): accept loopback and private addresses, and drop
+    /// the one-outbound-peer-per-network-group rule, which would otherwise
+    /// allow a single loopback peer.
+    pub fn allow_local_peers(&mut self) {
+        self.accept_private_addrs = true;
+        self.outbound_netgroup_diversity = false;
+    }
+
     /// Cap every connection the node opens by itself at `n` (the operator's
     /// `--max-outbound`). The persistent slots are split between
     /// full-relay and block-relay-only: up to [`DEFAULT_BLOCK_RELAY`]

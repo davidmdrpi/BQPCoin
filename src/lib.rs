@@ -9,6 +9,7 @@
 //!
 //! See `docs/THREAT_MODEL.md` for the full rationale.
 
+pub mod amount;
 pub mod block;
 pub mod bounded;
 pub mod chain;
