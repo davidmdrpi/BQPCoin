@@ -15,6 +15,7 @@ USAGE:
     bqpcoin keygen [--scheme 128f|128s|192s|256s|hybrid]
     bqpcoin params
     bqpcoin pow-bench [--evals N]
+    bqpcoin pow-quantum   (a Grover mining cost model for the PoW)
     bqpcoin node   [--network regtest|test|main] [--listen HOST:PORT]
                    [--connect [NODEID@]HOST:PORT]... [--seed [NODEID@]HOST:PORT]...
                    [--no-default-seeds] [--local-peers]
@@ -119,6 +120,7 @@ fn main() {
         Some("keygen") => keygen(scheme),
         Some("params") => params(),
         Some("pow-bench") => pow_bench(blocks.max(1)),
+        Some("pow-quantum") => pow_quantum(),
         _ => usage(),
     }
 }
@@ -282,6 +284,60 @@ fn pow_bench(evals: u32) {
         p.sequential_hashes(),
         per
     );
+}
+
+/// The quantum resource model (`pow_quantum`) for mainnet's PoW, and the
+/// trade-off as the PoW shrinks or grows.
+fn pow_quantum() {
+    use bqpcoin::pow::PowParams;
+    use bqpcoin::pow_quantum::*;
+    let block = 600.0;
+    let eval = bqpcoin::params::MAINNET_POW_EVAL_MS as f64 / 1000.0;
+    let main = Params::mainnet().pow;
+    println!(
+        "mainnet PoW: M = R = 2^17, {} sequential Keccak-f per evaluation, {eval} s on one core",
+        keccak_calls_per_evaluation(&main)
+    );
+    println!(
+        "one core: {:.0} evaluations per {block} s block\n",
+        classical_evaluations_per_core(eval, block)
+    );
+    for a in [
+        QuantumAssumptions::PROJECTED,
+        QuantumAssumptions::OPTIMISTIC,
+    ] {
+        let e = estimate(&main, &a, block);
+        println!("{}:", a.name);
+        println!(
+            "  oracle T-depth {:.2e}, T-count {:.2e}",
+            e.oracle_t_depth, e.oracle_t_count
+        );
+        println!(
+            "  one Grover iteration {:.1} s; {} per block; ~{:.0} evaluations' worth",
+            e.iteration_seconds, e.iterations_per_block, e.equivalent_evaluations
+        );
+        println!(
+            "  {:.2e} logical qubits, {:.2e} physical\n",
+            e.logical_qubits, e.physical_qubits
+        );
+    }
+    println!(
+        "M = R = 2^k: one optimistic quantum machine against one core, and a node's verification time"
+    );
+    println!("   k   verify (s)   quantum / core   logical qubits");
+    for k in 10..=20u32 {
+        let p = PowParams {
+            memory_blocks: 1 << k,
+            rounds: 1 << k,
+        };
+        let verify = eval * (2u64 << k) as f64 / (2u64 << 17) as f64;
+        let e = estimate(&p, &QuantumAssumptions::OPTIMISTIC, block);
+        let share = e.equivalent_evaluations / classical_evaluations_per_core(verify, block);
+        println!(
+            "  {k:>2}   {verify:>10.4}   {share:>14.4}   {:>14.2e}",
+            e.logical_qubits
+        );
+    }
 }
 
 /// Write a line to standard output, ignoring a closed one: a node run in
