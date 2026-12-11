@@ -33,7 +33,7 @@ impl<T: Eq + Hash + Clone> BoundedSet<T> {
 
     /// The most entries it can hold.
     pub fn capacity(&self) -> usize {
-        2 * self.gen_cap
+        self.gen_cap.saturating_mul(2)
     }
 
     pub fn len(&self) -> usize {
@@ -130,6 +130,25 @@ mod tests {
             s.insert(i);
             assert!(s.contains(&i) && s.len() <= 2);
         }
+    }
+
+    /// A hit in `warm` while `hot` is full: the generations rotate, the
+    /// hit survives in the new `hot`, and the budget holds.
+    #[test]
+    fn a_hit_while_hot_is_full_survives_the_rotation() {
+        let mut s = BoundedSet::new(4);
+        for i in 0..4u32 {
+            s.insert(i); // warm {0, 1}, hot {2, 3}
+        }
+        assert!(s.check(&0)); // promotion rotates: warm {2, 3}, hot {0}
+        assert!(s.contains(&0) && s.len() <= 4);
+        assert!(s.contains(&2) && s.contains(&3) && !s.contains(&1));
+    }
+
+    #[test]
+    fn the_largest_budget_doesnt_overflow() {
+        let s = BoundedSet::<u32>::new(usize::MAX);
+        assert_eq!(s.capacity(), usize::MAX);
     }
 
     #[test]

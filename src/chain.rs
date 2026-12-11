@@ -267,6 +267,8 @@ pub struct Chain {
     /// Header hashes whose PoW was already verified (e.g. in parallel
     /// during header sync), so block submission doesn't evaluate it twice.
     pow_verified: BoundedSet<Hash512>,
+    /// Block PoW evaluations run at submission (cache hits don't count).
+    pow_evaluated: u64,
     /// Headers examined by the header pre-checks (for tests: sync must
     /// check each header once, not re-check buffered runs).
     headers_prechecked: std::sync::atomic::AtomicU64,
@@ -322,6 +324,7 @@ impl Chain {
             claim_stats: ClaimVerificationStats::default(),
             last_error: None,
             pow_verified: BoundedSet::new(CacheCaps::DEFAULT.pow),
+            pow_evaluated: 0,
             headers_prechecked: std::sync::atomic::AtomicU64::new(0),
         };
         let genesis = genesis_block(&chain.params);
@@ -606,9 +609,16 @@ impl Chain {
         )
     }
 
-    /// Signature verifications run so far (cache hits don't count).
+    /// Signature verifications run so far, passed or failed (cache hits
+    /// don't count).
     pub fn signatures_verified(&self) -> u64 {
         self.sigs_verified
+    }
+
+    /// Block PoW evaluations run at submission so far (a header already
+    /// checked during sync is a cache hit, consumed by its block).
+    pub fn pow_evaluated(&self) -> u64 {
+        self.pow_evaluated
     }
 
     pub fn claim_verification_stats(&self) -> ClaimVerificationStats {
@@ -816,8 +826,11 @@ impl Chain {
         let height = parent.height + 1;
         let parent_work = parent.chain_work;
         self.check_header_context(&block.header, now)?;
-        if !self.pow_verified.remove(&hash) && !pow::meets_target(&block.header, &self.params.pow) {
-            return Err(ChainError::BadProofOfWork);
+        if !self.pow_verified.remove(&hash) {
+            self.pow_evaluated += 1;
+            if !pow::meets_target(&block.header, &self.params.pow) {
+                return Err(ChainError::BadProofOfWork);
+            }
         }
         self.check_block_body(&block)?;
 
@@ -1170,7 +1183,7 @@ impl Chain {
             return Err(ChainError::CoinbaseOverpays { allowed, claimed });
         }
         self.add_outputs(coinbase, coinbase.txid(), height, undo);
-        self.sigs_verified += verify_signatures(jobs, &mut self.sig_cache)?;
+        verify_signatures(jobs, &mut self.sig_cache, &mut self.sigs_verified)?;
         verify_claims(claim_jobs, &mut self.claim_cache, &mut self.claim_stats)
     }
 
@@ -1213,7 +1226,7 @@ impl Chain {
             |op| self.utxos.get(op).cloned(),
             |n| self.nullifiers.contains(n),
         )?;
-        self.sigs_verified += verify_signatures(checks.sigs, &mut self.sig_cache)?;
+        verify_signatures(checks.sigs, &mut self.sig_cache, &mut self.sigs_verified)?;
         verify_claims(
             checks.claim.into_iter().collect(),
             &mut self.claim_cache,
@@ -1448,11 +1461,13 @@ fn verify_claims(
 }
 
 /// Verify signature jobs in parallel across available cores.
-/// Returns how many were verified (cache hits aren't).
+/// Every verification run is added to `count`, whether it passed or not
+/// (cache hits aren't verifications).
 fn verify_signatures(
     jobs: Vec<SigJob>,
     cache: &mut BoundedSet<Hash512>,
-) -> Result<u64, ChainError> {
+    count: &mut u64,
+) -> Result<(), ChainError> {
     let keyed: Vec<(Hash512, SigJob)> = jobs
         .into_iter()
         .map(|j| {
@@ -1465,8 +1480,9 @@ fn verify_signatures(
         .filter(|(k, _)| !cache.check(k))
         .collect();
     if keyed.is_empty() {
-        return Ok(0);
+        return Ok(());
     }
+    let verified = std::sync::atomic::AtomicU64::new(0);
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
@@ -1475,9 +1491,13 @@ fn verify_signatures(
         let handles: Vec<_> = keyed
             .chunks(chunk)
             .map(|c| {
+                let verified = &verified;
                 s.spawn(move || {
                     c.iter()
-                        .find(|(_, j)| !j.pk.verify(j.msg.as_bytes(), j.sig))
+                        .find(|(_, j)| {
+                            verified.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            !j.pk.verify(j.msg.as_bytes(), j.sig)
+                        })
                         .map(|(_, j)| ChainError::BadSignature {
                             tx: j.tx,
                             input: j.input,
@@ -1487,14 +1507,14 @@ fn verify_signatures(
             .collect();
         handles.into_iter().filter_map(|h| h.join().unwrap()).next()
     });
+    *count += verified.into_inner();
     if let Some(e) = failure {
         return Err(e);
     }
-    let n = keyed.len() as u64;
     for (k, _) in keyed {
         cache.insert(k);
     }
-    Ok(n)
+    Ok(())
 }
 
 /// The genesis block. Its single zero-value output pays to an address

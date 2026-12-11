@@ -201,12 +201,21 @@ longer drops everything at 100,000 entries. An evicted entry is only
 verified again, so the budgets bound memory, never correctness
 (`NodeConfig::cache_caps`; a budget of 0 disables a cache). A block the
 local miner just found is marked PoW-checked, so it isn't evaluated twice.
+A PoW-checked header is consumed by its block (removed on use), so the
+set holds headers still waiting for their blocks, and abandoned ones age
+out. `Chain::signatures_verified()` counts every signature verification
+run, passed or failed (a refused block counts the work done on its whole
+batch), and `Chain::pow_evaluated()` every block PoW evaluation at
+submission; cache hits count in neither.
 *Tests:* `tests/caches.rs` (a mempool signature a hit in its block; with a
 budget of 2, payments through the mempool, a block, a reorg out and a
 reorg back verifying evicted signatures again, ending on the same tip and
 UTXO digest as the default budget; a disabled cache verifying 9 times for
-3 payments, with the same outcome; every cache within its budget
-throughout); `tests/claims.rs` (a claim proof a hit in its block, and
+3 payments, with the same outcome; branch headers PoW-checked ahead of
+their blocks, consumed by them, and with a budget of 2 two of four
+evicted and evaluated again; every cache within its budget throughout; a
+forged signature counting as one verification, and a block of a valid
+then a forged payment as two); `tests/claims.rs` (a claim proof a hit in its block, and
 verified again with the claim cache disabled, the block and UTXO set the
 same); `src/bounded.rs` unit tests.
 
