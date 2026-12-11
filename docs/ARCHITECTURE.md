@@ -496,7 +496,10 @@ are clients of it.
   whole number such as `2` is refused as ambiguous, with both spellings in
   the error, for `send`'s amount and every `--fee`: neither `send ADDR 2`
   (2 base units, or 2 BQP?) nor `--fee 2000` can be misread 10^8 times
-  over. JSON-RPC parameters stay base-unit integers.
+  over. Every command also refuses an argument it doesn't take (before
+  anything is sent), so a unit typed apart from its number
+  (`send ADDR 1.0 base`, `--fee 1.0 base`) is an error, not ignored.
+  JSON-RPC parameters stay base-unit integers.
 * **Secrets never on the command line.** Arguments are kept by shell
   history and shown in the process list, so the CLI reads a restored seed
   (`wallet restore`), a claim's Bitcoin key and a hashlock preimage

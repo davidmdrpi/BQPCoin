@@ -533,6 +533,23 @@ fn the_client_refuses_amounts_without_a_unit() {
     );
     let (ok, err) = client(&d, &["send", &to, "2.0", "--fee", "2000"]);
     assert!(!ok && err.contains("2000base"), "{err}");
+    // A unit typed apart from its number is an extra argument, refused,
+    // not ignored: `1.0 base` must not send or pay 1 BQP.
+    for args in [
+        &["send", &to, "1.0", "base"][..],
+        &["send", &to, "2000base", "--fee", "1.0", "base"][..],
+        &["send", &to, "1.0", "--fee", "1000base", "extra"][..],
+    ] {
+        let (ok, err) = client(&d, args);
+        assert!(
+            !ok && err.contains("unexpected argument"),
+            "{args:?}: {err}"
+        );
+    }
+    let (ok, err) = client(&d, &["wallet", "balance", "now"]);
+    assert!(!ok && err.contains("unexpected argument \"now\""), "{err}");
+    let (ok, err) = client(&d, &["descriptor", "sweep", "x:0", &to, "1000base"]);
+    assert!(!ok && err.contains("unexpected argument"), "{err}");
     assert_eq!(pool(&d, &rpc).len(), 0, "nothing sent");
     child.kill().unwrap();
     child.wait().unwrap();

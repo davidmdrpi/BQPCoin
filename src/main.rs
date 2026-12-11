@@ -617,6 +617,48 @@ mod client {
         a
     }
 
+    /// Every positional argument must be one the command takes: an extra
+    /// one is an error, never ignored (`send ADDR 1.0 base` must not send
+    /// 1 BQP, nor `--fee 1.0 base` pay 1 BQP). `min` and `max` bound the
+    /// command's positionals (its subcommand included; `max` `None` for no
+    /// limit). Checked before anything is sent.
+    fn arity(a: &Args, min: usize, max: Option<usize>, usage: &str) {
+        let n = a.positional.len();
+        if let Some(m) = max
+            && n > m
+        {
+            die(format!(
+                "unexpected argument {:?} (a unit goes with its number, like 1.0bqp or 2000base); usage: {usage}",
+                a.positional[m]
+            ));
+        }
+        if n < min {
+            die(format!("missing arguments; usage: {usage}"));
+        }
+    }
+
+    /// The positional counts of a subcommand of `wallet`, `descriptor` or
+    /// `partial` (its own name included), with its usage.
+    fn sub_arity(command: &str, a: &Args) {
+        let Some(sub) = a.positional.first() else {
+            return;
+        };
+        let (min, max, usage): (usize, Option<usize>, &str) = match (command, sub.as_str()) {
+            ("wallet", "unlock") => (1, Some(2), "wallet unlock [SECONDS]"),
+            ("wallet", "restore") | ("descriptor", "preimage") => return, // own message
+            ("wallet", _) => (1, Some(1), "wallet COMMAND (no further arguments)"),
+            ("descriptor", "import") => (2, Some(2), "descriptor import DESCRIPTOR"),
+            ("descriptor", "sweep") => (3, Some(3), "descriptor sweep OUTPOINT ADDRESS [--fee N]"),
+            ("descriptor", _) => (1, Some(1), "descriptor COMMAND (no further arguments)"),
+            ("partial", "create") => (3, Some(3), "partial create INPUTS OUTPUTS"),
+            ("partial", "release") => (3, Some(3), "partial release P INPUT"),
+            ("partial", "combine") => (2, None, "partial combine P P..."),
+            ("partial", _) => (2, Some(2), "partial COMMAND P"),
+            _ => return,
+        };
+        arity(a, min, max, usage);
+    }
+
     fn connect(a: &Args) -> Conn {
         let params = match a.flags.get("--network") {
             None => Params::regtest(),
@@ -786,6 +828,7 @@ mod client {
             }
             "wallet" => {
                 let a = parse(args, &["--scheme", "--seed-file", "--keys"], &[]);
+                sub_arity("wallet", &a);
                 let c = connect(&a);
                 let scheme = a.flags.get("--scheme").cloned();
                 let v = match pos(&a, 0, "a wallet command").as_str() {
@@ -837,6 +880,7 @@ mod client {
             }
             "send" => {
                 let a = parse(args, &["--fee"], &[]);
+                arity(&a, 2, Some(2), "send ADDRESS AMOUNT [--fee N]");
                 let fee = a.flags.get("--fee").map(|f| amount(f));
                 print(&connect(&a).call(
                     "send",
@@ -845,6 +889,7 @@ mod client {
             }
             "descriptor" => {
                 let a = parse(args, &["--fee", "--preimage-file"], &[]);
+                sub_arity("descriptor", &a);
                 let c = connect(&a);
                 let fee = a.flags.get("--fee").map(|f| amount(f));
                 let v = match pos(&a, 0, "a descriptor command").as_str() {
@@ -874,6 +919,7 @@ mod client {
             }
             "partial" => {
                 let a = parse(args, &[], &["--no-broadcast"]);
+                sub_arity("partial", &a);
                 let c = connect(&a);
                 let p = |i| partial_arg(&pos(&a, i, "P"));
                 let v = match pos(&a, 0, "a partial command").as_str() {
@@ -925,6 +971,12 @@ mod client {
                 "--outpoint",
             ],
             &["--dry-run"],
+        );
+        arity(
+            &a,
+            0,
+            Some(0),
+            "claim --snapshot FILE --to ADDRESS [--fee N] ...",
         );
         let need = |f: &str| {
             a.flags

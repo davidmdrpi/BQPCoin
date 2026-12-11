@@ -2088,13 +2088,14 @@ fn a_reading_peer_is_served_beyond_its_send_budget() {
     assert_eq!(a.peers().len(), 1);
 }
 
-/// A public network's peer rules, and `--local-peers` relaxing them: c
-/// knows only b, which is connected to a, all on 127.0.0.1. Under the
-/// testnet's rules c refuses a's gossiped loopback address (and would
-/// allow one peer per network group anyway); with local peers allowed it
-/// discovers and dials a.
+/// A public network's peer rules, and `--local-peers` relaxing them. A
+/// peer gossips a's loopback address straight to c (a raw `Addr`, so no
+/// relay can drop it first). Under the testnet's rules c refuses it,
+/// neither keeping nor dialling it; with local peers allowed it keeps it
+/// and dials a.
 #[test]
 fn local_peers_relax_a_public_networks_peer_rules() {
+    use bqpcoin::net::addrman::PeerAddr;
     // The testnet's rules, with fast identities and handshake work so the
     // test needn't pay for 192s signing (the peer rules are the node's).
     let mut params = Params::testnet();
@@ -2114,27 +2115,31 @@ fn local_peers_relax_a_public_networks_peer_rules() {
     for local in [false, true] {
         let tag = |t: &str| format!("lp-{t}-{local}");
         let a = start(&tag("a"), local);
-        let b = start(&tag("b"), local);
-        a.connect(b.local_addr().unwrap(), Some(b.node_id()))
-            .unwrap();
         let c = start(&tag("c"), local);
-        c.connect(b.local_addr().unwrap(), Some(b.node_id()))
+        let a_addr = a.local_addr().unwrap();
+        let (mut s, mut est) = raw_client_with(&c, &tag("gossip"), Some(false), &params);
+        let gossip = Message::Addr(vec![PeerAddr {
+            addr: a_addr,
+            node_id: Some(a.node_id()),
+            last_seen: now_secs(),
+        }]);
+        est.send.write_record(&mut s, &gossip.encode()).unwrap();
+        // The Pong to this Ping comes after c has processed the Addr.
+        est.send
+            .write_record(&mut s, &Message::Ping(1).encode())
             .unwrap();
+        while Message::decode(&est.recv.read_record(&mut s).unwrap()).unwrap() != Message::Pong(1) {
+        }
         if local {
-            assert!(
-                eventually(|| has_peer(&c, a.node_id())),
-                "discovered and dialled a"
-            );
+            assert!(c.known_address(&a_addr).is_some(), "kept");
+            assert!(eventually(|| has_peer(&c, a.node_id())), "and dialled");
         } else {
-            std::thread::sleep(Duration::from_secs(3));
             assert!(
-                !has_peer(&c, a.node_id()),
-                "no loopback peers on a public network"
+                c.known_address(&a_addr).is_none(),
+                "a loopback address refused"
             );
-            assert!(
-                c.known_address(&a.local_addr().unwrap()).is_none(),
-                "not even kept"
-            );
+            std::thread::sleep(Duration::from_secs(2));
+            assert!(!has_peer(&c, a.node_id()), "and never dialled");
         }
     }
 }
