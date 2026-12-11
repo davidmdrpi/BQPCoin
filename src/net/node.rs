@@ -596,7 +596,18 @@ impl State {
     /// transactions that can now enter do. Returns those, to announce.
     fn on_new_tip(&mut self) -> Vec<Hash512> {
         let back = self.chain.take_reorged_out();
-        self.mempool.sync_with_chain(&self.chain);
+        let removed = self.mempool.sync_with_chain(&self.chain);
+        // A pending payment whose parent a reorganisation took off the
+        // chain lost its input, but only until the parent confirms again:
+        // it waits in the deferred set, retried at each tip, rather than
+        // being dropped.
+        let back_ids: HashSet<Hash512> = back.iter().map(|t| t.txid()).collect();
+        let h = self.chain.height();
+        for tx in removed {
+            if tx.inputs.iter().any(|i| back_ids.contains(&i.prev.txid)) {
+                self.deferred.defer(tx, h);
+            }
+        }
         // A reorganisation's losing branch: its transactions go back in
         // the pool (or, if refused only for where the chain is, wait in
         // the deferred set), so a payment it alone confirmed isn't lost.

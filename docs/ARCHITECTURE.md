@@ -399,7 +399,10 @@ are clients of it.
   node could receive the cookie. Before any command, the client asks the
   node for its network (`getinfo`) and refuses one other than the
   network it was given (`--network`, regtest by default), so a mainnet
-  data directory used without `--network main` reaches no wallet. Each
+  data directory used without `--network main` reaches no wallet. It also
+  compares the chain ID, which commits to the genesis: after a reset (a
+  new genesis under the same name), an old node's wallet can't be asked
+  to sign on the old chain. Each
   request is authenticated with HTTP Basic
   against a random cookie the node writes owner-only to
   `<datadir>/rpc.cookie` at start and removes at shutdown, compared in
@@ -474,7 +477,7 @@ are clients of it.
   a second payment before the first confirms uses other coins instead of
   signing a conflict (which, for a stateful wallet, would spend a
   one-time leaf for nothing).
-* **Methods.** Node: `getinfo`, `getblockcount`, `stop` (a clean shutdown), `sendrawtransaction`, `getrawmempool`,
+* **Methods.** Node: `getinfo`, `getblockcount`, `gettxoutsetinfo`, `stop` (a clean shutdown), `sendrawtransaction`, `getrawmempool`,
   `generatetoaddress` (regtest only). Wallet: `createwallet` (returns the
   seed once, to back up), `restorewallet` (seed, passphrase, scheme,
   `keys`), `walletpassphrase`, `walletlock`, `getwalletinfo`,
@@ -1366,7 +1369,14 @@ A node with a data directory keeps its pool in `<datadir>/mempool.dat`:
   refused only for where the chain is, and those that enter are announced.
   So a payment confirmed only on the losing side of a partition is mined
   again on the winning side, not lost. Those the new branch confirmed, or
-  conflicts with, are refused.
+  conflicts with, are refused. The losing branch is read a block at a time
+  and collected within a byte budget (`DEFAULT_REORG_RECOVERY_BYTES`, 32
+  MiB, two full blocks; `Chain::set_reorg_recovery_bytes`), oldest block
+  first so parents come before their children, so a deep reorg can't hold
+  an unbounded amount in memory before the mempool's own budget applies. A
+  pending payment whose parent the reorganisation took off the chain loses
+  its input only until the parent confirms again: it waits in the deferred
+  set instead of being dropped, and enters once the parent is mined.
 * **Deferred transactions.** A peer still catching up gets the
   announcement before the blocks that fund those transactions; a peer a
   block behind gets a payment from a coinbase not yet mature for it; a
@@ -1512,8 +1522,12 @@ mining sides, payment 2 confirmed on the lighter one; rejoining, every
 node converging on the heavier side's tip and UTXO digest, payment 2
 returned to the pool, relayed and mined again, and the payee's balance
 holding both payments. It reports each node's peak memory and
-verification-cache sizes (`getinfo` now reports `utxo_digest` and
-`verification_caches`). CI runs it. On hosted testnet nodes, the runbook is
+verification-cache sizes. Peak memory is sampled before every stop and at
+the end, so the peak across restarts counts initial sync (where creating
+a wallet, with its 64 MiB password hash, dominates). `getinfo` reports
+`verification_caches`; the UTXO digest is a separate, explicit diagnostic,
+`gettxoutsetinfo` (it sorts and hashes the whole set), returned with the
+tip it belongs to. CI runs it. On hosted testnet nodes, the runbook is
 the same sequence, mining with `--mine-to`.
 
 ## 6. Migrating BTC value: claim proofs **[in progress]**

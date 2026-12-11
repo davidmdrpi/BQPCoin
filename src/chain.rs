@@ -173,6 +173,10 @@ pub(crate) struct SigJob<'a> {
     input: usize,
 }
 
+/// How many bytes of a reorganisation's losing-branch transactions a
+/// [`Chain`] holds for the mempool to take back (two full blocks).
+pub const DEFAULT_REORG_RECOVERY_BYTES: usize = 32 * 1024 * 1024;
+
 /// Entry budgets of a [`Chain`]'s verification caches. An evicted entry is
 /// only verified again, so these bound memory, never correctness.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -269,8 +273,11 @@ pub struct Chain {
     pow_verified: BoundedSet<Hash512>,
     /// Block PoW evaluations run at submission (cache hits don't count).
     pow_evaluated: u64,
-    /// Transactions of reorganised-out blocks, until taken.
+    /// Transactions of reorganised-out blocks, until taken, and their
+    /// encoded size, within `reorg_recovery_bytes`.
     reorged_out: Vec<Transaction>,
+    reorged_out_bytes: usize,
+    reorg_recovery_bytes: usize,
     /// Headers examined by the header pre-checks (for tests: sync must
     /// check each header once, not re-check buffered runs).
     headers_prechecked: std::sync::atomic::AtomicU64,
@@ -328,6 +335,8 @@ impl Chain {
             pow_verified: BoundedSet::new(CacheCaps::DEFAULT.pow),
             pow_evaluated: 0,
             reorged_out: vec![],
+            reorged_out_bytes: 0,
+            reorg_recovery_bytes: DEFAULT_REORG_RECOVERY_BYTES,
             headers_prechecked: std::sync::atomic::AtomicU64::new(0),
         };
         let genesis = genesis_block(&chain.params);
@@ -1086,11 +1095,19 @@ impl Chain {
         }
         // The disconnected blocks' transactions, oldest block first, for
         // the mempool to take back (those the new branch confirmed or
-        // conflicts with are refused there).
-        for old in disconnected.iter().rev() {
-            if let Ok(b) = self.body(old) {
-                self.reorged_out
-                    .extend(b.txs.into_iter().filter(|t| !t.is_coinbase()));
+        // conflicts with are refused there). Within a byte budget: a deep
+        // reorg's losing branch is read a block at a time and stops being
+        // collected once the budget is spent (oldest first, so parents
+        // come before the children that spend them).
+        'blocks: for old in disconnected.iter().rev() {
+            let Ok(b) = self.body(old) else { continue };
+            for t in b.txs.into_iter().filter(|t| !t.is_coinbase()) {
+                let size = t.to_bytes().len();
+                if self.reorged_out_bytes + size > self.reorg_recovery_bytes {
+                    break 'blocks;
+                }
+                self.reorged_out_bytes += size;
+                self.reorged_out.push(t);
             }
         }
         Ok(())
@@ -1101,7 +1118,14 @@ impl Chain {
     /// mempool, so a payment confirmed only on the losing branch isn't
     /// lost.
     pub fn take_reorged_out(&mut self) -> Vec<Transaction> {
+        self.reorged_out_bytes = 0;
         std::mem::take(&mut self.reorged_out)
+    }
+
+    /// Bytes of a losing branch's transactions held for the mempool, at
+    /// most (default [`DEFAULT_REORG_RECOVERY_BYTES`]).
+    pub fn set_reorg_recovery_bytes(&mut self, bytes: usize) {
+        self.reorg_recovery_bytes = bytes;
     }
 
     // ------------------------------------------------------------------

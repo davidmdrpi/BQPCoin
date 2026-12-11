@@ -14,7 +14,7 @@ set -euo pipefail
 BIN=${BQPCOIN:-target/release/bqpcoin}
 WORK=$(mktemp -d)
 export BQPCOIN_PASSPHRASE=rehearsal-only-not-secret
-declare -A PID PORT ID
+declare -A PID PORT ID PEAK
 PORT=([S]=19500 [A]=19502 [B]=19504 [C]=19506 [D]=19508)
 
 cleanup() {
@@ -29,6 +29,17 @@ fail() { echo "FAILED: $*" >&2; exit 1; }
 dir() { echo "$WORK/$1"; }
 cli() { local n=$1; shift; "$BIN" "$@" --datadir "$(dir "$n")"; }
 info() { cli "$1" rpc getinfo | python3 -c "import json,sys; print(json.load(sys.stdin)[sys.argv[1]])" "$2"; }
+# The UTXO digest with the tip it belongs to (one call).
+txout() { cli "$1" rpc gettxoutsetinfo | python3 -c "import json,sys; d=json.load(sys.stdin); print(d['tip'], d['utxo_digest'])"; }
+
+# A node's peak memory (kB) so far, kept across its restarts: sampled
+# before every stop and at the end, so initial sync counts too.
+sample_peak() {
+    local kb
+    kb=$(awk '/VmHWM/ {print $2}' "/proc/${PID[$1]}/status" 2>/dev/null || echo 0)
+    [ "${kb:-0}" -gt "${PEAK[$1]:-0}" ] && PEAK[$1]=$kb
+    return 0
+}
 
 # Start node N with extra arguments.
 start() {
@@ -45,6 +56,7 @@ start() {
 }
 
 stop() {
+    sample_peak "$1"
     cli "$1" rpc stop >/dev/null
     wait "${PID[$1]}" || fail "$1 did not stop cleanly"
     unset "PID[$1]"
@@ -86,11 +98,12 @@ wait_peers() {
     fail "$n has $got peers, expected at least $at_least"
 }
 
-same_everywhere() {
-    local key=$1; shift
-    local first; first=$(info "$1" "$key")
+# The same tip and UTXO digest on every listed node (each pair from one
+# call, so the digest matches its tip).
+same_txout() {
+    local first; first=$(txout "$1")
     for n in "$@"; do
-        [ "$(info "$n" "$key")" = "$first" ] || fail "$n's $key differs"
+        [ "$(txout "$n")" = "$first" ] || fail "$n's tip or UTXO digest differs"
     done
     echo "$first"
 }
@@ -148,24 +161,23 @@ say "rejoin: A connects to both sides"
 stop A
 start A --max-outbound 0 --connect "$(pin B)" --connect "$(pin C)"
 wait_all height 15 A B C D
-TIP=$(same_everywhere tip A B C D)
-same_everywhere utxo_digest A B C D >/dev/null
-echo "converged on $TIP"
+TIP=$(same_txout A B C D)
+echo "converged on ${TIP%% *}"
 # Payment 2 was confirmed only on the losing side: the reorg returns it to
 # the pool, it is relayed, and mined again.
 for _ in $(seq 150); do [ "$(info D mempool)" = 1 ] && break; sleep 0.2; done
 [ "$(info D mempool)" = 1 ] || fail "payment 2 didn't come back"
 mine D 1
 wait_all height 16 A B C D
-same_everywhere tip A B C D >/dev/null
-same_everywhere utxo_digest A B C D >/dev/null
+same_txout A B C D >/dev/null
 wait_balance C 500000000
 echo "C's balance: 500000000 (both payments confirmed, none lost)"
 
 say "report"
 echo "late joiner sync: ${SYNC}s for 10 blocks"
 for n in A B C D; do
-    hwm=$(awk '/VmHWM/ {print $2, $3}' "/proc/${PID[$n]}/status" 2>/dev/null || echo "n/a")
+    sample_peak "$n"
+    hwm="${PEAK[$n]} kB (across restarts)"
     caches=$(cli "$n" rpc getinfo | python3 -c "import json,sys; print(json.load(sys.stdin)['verification_caches'])")
     echo "$n: peak memory $hwm, verification caches $caches"
 done

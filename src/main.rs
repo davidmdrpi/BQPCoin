@@ -665,6 +665,17 @@ mod client {
                 info["network"], params.network
             ));
         }
+        // The same name isn't enough: after a reset (a new genesis under
+        // the same name) an old node's wallet would sign on the old chain.
+        // The chain ID commits to the genesis.
+        let want = params.chain_id().to_hex();
+        if info["chain_id"].as_str() != Some(want.as_str()) {
+            die(format!(
+                "the node at {addr} runs {} with another genesis (chain ID {}, expected {}): \
+                 it predates or postdates a reset of that network",
+                params.network, info["chain_id"], want
+            ));
+        }
         conn
     }
 

@@ -288,7 +288,10 @@ impl Mempool {
     /// whose nullifiers (a claimed entry, a one-time leaf) is now recorded
     /// on chain, or that the next block could no longer include (a policy
     /// timelock a reorg took back out of reach).
-    pub fn sync_with_chain(&mut self, chain: &Chain) {
+    /// Returns the transactions removed, for a caller that can tell which
+    /// might become valid again (a child of a parent a reorganisation took
+    /// off the chain).
+    pub fn sync_with_chain(&mut self, chain: &Chain) -> Vec<Transaction> {
         let stale: HashSet<Hash512> = self
             .txs
             .iter()
@@ -299,9 +302,14 @@ impl Mempool {
             })
             .map(|(h, _)| *h)
             .collect();
+        let mut removed = vec![];
         for h in stale {
+            if let Some(e) = self.txs.get(&h) {
+                removed.push(e.tx.clone());
+            }
             self.remove(&h);
         }
+        removed
     }
 
     /// Save the pool to `path` for a chain with ID `chain_id`: a magic and

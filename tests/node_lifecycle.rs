@@ -485,3 +485,33 @@ fn the_client_talks_to_a_testnet_node_only_as_testnet() {
     child.wait().unwrap();
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// The client checks the chain ID, not just the network's name: a node of
+/// a same-name network with another genesis (before or after a reset) is
+/// refused before any command, so an old node's wallet can't be asked to
+/// sign on the old chain.
+#[test]
+fn the_client_refuses_a_node_of_a_reset_network() {
+    use bqpcoin::net::node::{Node, NodeConfig};
+    let mut reset = Params::regtest();
+    reset.genesis_time += 86_400; // same name, new genesis
+    let d = dir("reset");
+    let id = KeyPair::from_seed(reset.p2p_identity_scheme, b"reset");
+    let mut c = NodeConfig::new(reset, id);
+    c.listen = Some("127.0.0.1:0".parse().unwrap());
+    c.set_max_outbound(0);
+    let node = std::sync::Arc::new(Node::start(c).unwrap());
+    let server = rpc::RpcServer::start(
+        node,
+        &d,
+        "127.0.0.1:0".parse().unwrap(),
+        bqpcoin::wallet_file::KdfParams::INSECURE_FOR_TESTS,
+    )
+    .unwrap();
+    let (ok, err) = client(&d, &["rpc", "getblockcount"]);
+    assert!(!ok && err.contains("with another genesis"), "{err}");
+    let (ok, err) = client(&d, &["wallet", "info"]);
+    assert!(!ok && err.contains("with another genesis"), "{err}");
+    drop(server);
+    let _ = std::fs::remove_dir_all(&d);
+}
