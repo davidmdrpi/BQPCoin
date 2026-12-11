@@ -13,6 +13,7 @@
 //! reloads the last committed state.
 
 use crate::block::{Block, BlockHeader, Target, merkle_root, work_for_target};
+use crate::bounded::BoundedSet;
 use crate::crypto::{Address, PublicKey};
 use crate::hash::{Hash512, tagged_hash};
 use crate::params::{Params, ParamsError};
@@ -172,6 +173,34 @@ pub(crate) struct SigJob<'a> {
     input: usize,
 }
 
+/// Entry budgets of a [`Chain`]'s verification caches. An evicted entry is
+/// only verified again, so these bound memory, never correctness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheCaps {
+    /// Verified signature digests: ~65k fit several full blocks' inputs,
+    /// mempool to block, and a reorg.
+    pub signatures: usize,
+    /// Verified claim proofs (a full block holds a few dozen).
+    pub claims: usize,
+    /// Headers whose PoW was verified during sync, ahead of their blocks:
+    /// more than the pending headers plus the download window.
+    pub pow: usize,
+}
+
+impl CacheCaps {
+    pub const DEFAULT: CacheCaps = CacheCaps {
+        signatures: 65_536,
+        claims: 4_096,
+        pow: 32_768,
+    };
+}
+
+impl Default for CacheCaps {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 /// Claim-proof verification work done by a [`Chain`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ClaimVerificationStats {
@@ -225,16 +254,21 @@ pub struct Chain {
     /// Set on the first storage failure.
     failed: Option<String>,
     /// Verified (pk, msg, sig) digests, so reorgs and mempool->block
-    /// promotion don't repeat expensive SLH-DSA verifications.
-    sig_cache: HashSet<Hash512>,
+    /// promotion don't repeat expensive SLH-DSA verifications. Bounded
+    /// ([`CacheCaps`]): an evicted entry is simply verified again.
+    sig_cache: BoundedSet<Hash512>,
+    /// Signature verifications run (cache hits don't count).
+    sigs_verified: u64,
     /// Verified claim proofs (by context and proof), likewise.
-    claim_cache: HashSet<Hash512>,
+    claim_cache: BoundedSet<Hash512>,
     claim_stats: ClaimVerificationStats,
     /// Error from the most recent failed connection during fork choice.
     last_error: Option<ChainError>,
     /// Header hashes whose PoW was already verified (e.g. in parallel
     /// during header sync), so block submission doesn't evaluate it twice.
-    pow_verified: HashSet<Hash512>,
+    pow_verified: BoundedSet<Hash512>,
+    /// Block PoW evaluations run at submission (cache hits don't count).
+    pow_evaluated: u64,
     /// Headers examined by the header pre-checks (for tests: sync must
     /// check each header once, not re-check buffered runs).
     headers_prechecked: std::sync::atomic::AtomicU64,
@@ -284,11 +318,13 @@ impl Chain {
             active_dirty_from: None,
             pending_meta: vec![],
             failed: None,
-            sig_cache: HashSet::new(),
-            claim_cache: HashSet::new(),
+            sig_cache: BoundedSet::new(CacheCaps::DEFAULT.signatures),
+            sigs_verified: 0,
+            claim_cache: BoundedSet::new(CacheCaps::DEFAULT.claims),
             claim_stats: ClaimVerificationStats::default(),
             last_error: None,
-            pow_verified: HashSet::new(),
+            pow_verified: BoundedSet::new(CacheCaps::DEFAULT.pow),
+            pow_evaluated: 0,
             headers_prechecked: std::sync::atomic::AtomicU64::new(0),
         };
         let genesis = genesis_block(&chain.params);
@@ -557,6 +593,34 @@ impl Chain {
     }
 
     /// Claim-proof verification work done so far (for monitoring and tests).
+    /// Replace the verification caches with empty ones of these budgets.
+    pub fn set_cache_caps(&mut self, caps: CacheCaps) {
+        self.sig_cache = BoundedSet::new(caps.signatures);
+        self.claim_cache = BoundedSet::new(caps.claims);
+        self.pow_verified = BoundedSet::new(caps.pow);
+    }
+
+    /// Entries held by the (signature, claim, PoW) caches.
+    pub fn cache_sizes(&self) -> (usize, usize, usize) {
+        (
+            self.sig_cache.len(),
+            self.claim_cache.len(),
+            self.pow_verified.len(),
+        )
+    }
+
+    /// Signature verifications run so far, passed or failed (cache hits
+    /// don't count).
+    pub fn signatures_verified(&self) -> u64 {
+        self.sigs_verified
+    }
+
+    /// Block PoW evaluations run at submission so far (a header already
+    /// checked during sync is a cache hit, consumed by its block).
+    pub fn pow_evaluated(&self) -> u64 {
+        self.pow_evaluated
+    }
+
     pub fn claim_verification_stats(&self) -> ClaimVerificationStats {
         self.claim_stats
     }
@@ -730,10 +794,9 @@ impl Chain {
 
     /// Record headers whose PoW the caller has verified.
     pub fn mark_pow_verified(&mut self, hashes: impl IntoIterator<Item = Hash512>) {
-        if self.pow_verified.len() > 100_000 {
-            self.pow_verified.clear();
+        for h in hashes {
+            self.pow_verified.insert(h);
         }
-        self.pow_verified.extend(hashes);
     }
 
     // ------------------------------------------------------------------
@@ -763,8 +826,11 @@ impl Chain {
         let height = parent.height + 1;
         let parent_work = parent.chain_work;
         self.check_header_context(&block.header, now)?;
-        if !self.pow_verified.remove(&hash) && !pow::meets_target(&block.header, &self.params.pow) {
-            return Err(ChainError::BadProofOfWork);
+        if !self.pow_verified.remove(&hash) {
+            self.pow_evaluated += 1;
+            if !pow::meets_target(&block.header, &self.params.pow) {
+                return Err(ChainError::BadProofOfWork);
+            }
         }
         self.check_block_body(&block)?;
 
@@ -1117,7 +1183,7 @@ impl Chain {
             return Err(ChainError::CoinbaseOverpays { allowed, claimed });
         }
         self.add_outputs(coinbase, coinbase.txid(), height, undo);
-        verify_signatures(jobs, &mut self.sig_cache)?;
+        verify_signatures(jobs, &mut self.sig_cache, &mut self.sigs_verified)?;
         verify_claims(claim_jobs, &mut self.claim_cache, &mut self.claim_stats)
     }
 
@@ -1160,7 +1226,7 @@ impl Chain {
             |op| self.utxos.get(op).cloned(),
             |n| self.nullifiers.contains(n),
         )?;
-        verify_signatures(checks.sigs, &mut self.sig_cache)?;
+        verify_signatures(checks.sigs, &mut self.sig_cache, &mut self.sigs_verified)?;
         verify_claims(
             checks.claim.into_iter().collect(),
             &mut self.claim_cache,
@@ -1342,7 +1408,7 @@ pub(crate) fn check_tx_inputs<'a>(
 /// cached by context and proof.
 fn verify_claims(
     jobs: Vec<ClaimJob>,
-    cache: &mut HashSet<Hash512>,
+    cache: &mut BoundedSet<Hash512>,
     stats: &mut ClaimVerificationStats,
 ) -> Result<(), ChainError> {
     let keyed: Vec<(Hash512, ClaimJob)> = jobs
@@ -1351,7 +1417,7 @@ fn verify_claims(
             let k = tagged_hash("BQPCOIN/claimcache/v1", &[j.context.as_bytes(), j.bytes]);
             (k, j)
         })
-        .filter(|(k, _)| !cache.contains(k))
+        .filter(|(k, _)| !cache.check(k))
         .collect();
     if keyed.is_empty() {
         return Ok(());
@@ -1388,12 +1454,20 @@ fn verify_claims(
     if let Some(e) = failure {
         return Err(e);
     }
-    cache.extend(keyed.into_iter().map(|(k, _)| k));
+    for (k, _) in keyed {
+        cache.insert(k);
+    }
     Ok(())
 }
 
 /// Verify signature jobs in parallel across available cores.
-fn verify_signatures(jobs: Vec<SigJob>, cache: &mut HashSet<Hash512>) -> Result<(), ChainError> {
+/// Every verification run is added to `count`, whether it passed or not
+/// (cache hits aren't verifications).
+fn verify_signatures(
+    jobs: Vec<SigJob>,
+    cache: &mut BoundedSet<Hash512>,
+    count: &mut u64,
+) -> Result<(), ChainError> {
     let keyed: Vec<(Hash512, SigJob)> = jobs
         .into_iter()
         .map(|j| {
@@ -1403,11 +1477,12 @@ fn verify_signatures(jobs: Vec<SigJob>, cache: &mut HashSet<Hash512>) -> Result<
             );
             (k, j)
         })
-        .filter(|(k, _)| !cache.contains(k))
+        .filter(|(k, _)| !cache.check(k))
         .collect();
     if keyed.is_empty() {
         return Ok(());
     }
+    let verified = std::sync::atomic::AtomicU64::new(0);
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
@@ -1416,9 +1491,13 @@ fn verify_signatures(jobs: Vec<SigJob>, cache: &mut HashSet<Hash512>) -> Result<
         let handles: Vec<_> = keyed
             .chunks(chunk)
             .map(|c| {
+                let verified = &verified;
                 s.spawn(move || {
                     c.iter()
-                        .find(|(_, j)| !j.pk.verify(j.msg.as_bytes(), j.sig))
+                        .find(|(_, j)| {
+                            verified.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            !j.pk.verify(j.msg.as_bytes(), j.sig)
+                        })
                         .map(|(_, j)| ChainError::BadSignature {
                             tx: j.tx,
                             input: j.input,
@@ -1428,10 +1507,13 @@ fn verify_signatures(jobs: Vec<SigJob>, cache: &mut HashSet<Hash512>) -> Result<
             .collect();
         handles.into_iter().filter_map(|h| h.join().unwrap()).next()
     });
+    *count += verified.into_inner();
     if let Some(e) = failure {
         return Err(e);
     }
-    cache.extend(keyed.into_iter().map(|(k, _)| k));
+    for (k, _) in keyed {
+        cache.insert(k);
+    }
     Ok(())
 }
 

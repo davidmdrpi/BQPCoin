@@ -10,6 +10,7 @@
 //! See `docs/THREAT_MODEL.md` for the full rationale.
 
 pub mod block;
+pub mod bounded;
 pub mod chain;
 pub mod claim_tool;
 pub mod claims;
@@ -36,7 +37,7 @@ pub mod wallet;
 pub mod wallet_file;
 
 pub use block::{Block, BlockHeader};
-pub use chain::{Accepted, Chain, ChainError};
+pub use chain::{Accepted, CacheCaps, Chain, ChainError};
 pub use crypto::{Address, KeyPair, PublicKey, SigScheme};
 pub use hash::Hash512;
 pub use mempool::Mempool;

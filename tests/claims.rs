@@ -793,3 +793,39 @@ fn proof_sizes_against_the_consensus_limit() {
         ));
     }
 }
+
+/// The claim cache is only an optimisation: a proof verified in the mempool
+/// isn't verified again in its block, and with the cache disabled (or the
+/// entry evicted) it is verified again with the same outcome.
+#[test]
+fn an_uncached_claim_is_verified_again_with_the_same_outcome() {
+    let run = |caps: CacheCaps| {
+        let mut chain = Chain::new(params());
+        chain.set_cache_caps(caps);
+        let mut pool = Mempool::new();
+        let tx = claims()[0].clone();
+        pool.add(tx.clone(), &mut chain).unwrap();
+        let in_pool = chain.claim_verification_stats().proofs_verified;
+        let b = mine_pool(&mut chain, &pool);
+        assert!(chain.is_claimed(&nullifier(&tx)));
+        assert!(chain.cache_sizes().1 <= caps.claims);
+        (
+            b.hash(),
+            chain.utxo_digest(),
+            in_pool,
+            chain.claim_verification_stats().proofs_verified,
+        )
+    };
+    let cached = run(CacheCaps::DEFAULT);
+    let uncached = run(CacheCaps {
+        claims: 0,
+        ..CacheCaps::DEFAULT
+    });
+    assert_eq!((cached.2, cached.3), (1, 1), "a hit in its block");
+    assert_eq!((uncached.2, uncached.3), (1, 2), "verified again");
+    assert_eq!(
+        (cached.0, cached.1),
+        (uncached.0, uncached.1),
+        "same block, same UTXO set"
+    );
+}
