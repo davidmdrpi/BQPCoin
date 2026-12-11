@@ -287,55 +287,78 @@ fn pow_bench(evals: u32) {
 }
 
 /// The quantum resource model (`pow_quantum`) for mainnet's PoW, and the
-/// trade-off as the PoW shrinks or grows.
+/// trade-off as the PoW shrinks or grows. Everything is read from the
+/// configured parameters: the PoW size, the target spacing (the window)
+/// and the launch target (the marked fraction).
 fn pow_quantum() {
-    use bqpcoin::pow::PowParams;
     use bqpcoin::pow_quantum::*;
-    let block = 600.0;
+    let params = Params::mainnet();
+    let main = params.pow;
+    let window = params.target_spacing_secs as f64;
     let eval = bqpcoin::params::MAINNET_POW_EVAL_MS as f64 / 1000.0;
-    let main = Params::mainnet().pow;
+    let p = marked_fraction(params.genesis_target);
+    let trials = classical_evaluations_per_core(eval, window);
     println!(
-        "mainnet PoW: M = R = 2^17, {} sequential Keccak-f per evaluation, {eval} s on one core",
+        "mainnet PoW: M = {}, R = {}, {} sequential Keccak-f per evaluation, {eval} s on one core",
+        main.memory_blocks,
+        main.rounds,
         keccak_calls_per_evaluation(&main)
     );
     println!(
-        "one core: {:.0} evaluations per {block} s block\n",
-        classical_evaluations_per_core(eval, block)
+        "launch target: 1 nonce in {:.0}; window: one {window} s block interval",
+        1.0 / p
     );
+    println!(
+        "one core: {trials:.0} evaluations in the window, P(at least one block) = {:.4}\n",
+        classical_success(trials, p)
+    );
+    println!("Fixed window, one measurement (not a block race):");
     for a in [
         QuantumAssumptions::PROJECTED,
         QuantumAssumptions::OPTIMISTIC,
     ] {
-        let e = estimate(&main, &a, block);
+        let e = estimate(&main, &a, window);
         println!("{}:", a.name);
         println!(
-            "  oracle T-depth {:.2e}, T-count {:.2e}",
-            e.oracle_t_depth, e.oracle_t_count
+            "  one Grover iteration {:.1} s (T-depth {:.2e}, Keccak-dominated); {} complete in {window} s",
+            e.iteration_seconds, e.oracle_t_depth, e.iterations_in_window
         );
         println!(
-            "  one Grover iteration {:.1} s; {} per block; ~{:.0} evaluations' worth",
-            e.iteration_seconds, e.iterations_per_block, e.equivalent_evaluations
+            "  P(block) = {:.4} after all of them, {:.4} at the best stopping point",
+            grover_success(e.iterations_in_window, p),
+            grover_best_success(e.iterations_in_window, p)
         );
         println!(
-            "  {:.2e} logical qubits, {:.2e} physical\n",
-            e.logical_qubits, e.physical_qubits
+            "  in a block race (exponential arrivals, mean {window} s): P(one iteration uninterrupted) = {:.2e}",
+            uninterrupted(e.iteration_seconds, window)
+        );
+        println!(
+            "  gate supply and width: T-count {:.2e} per oracle; {:.2e} logical qubits, {:.2e} physical\n",
+            e.oracle_t_count, e.logical_qubits, e.physical_qubits
         );
     }
+    let base = (main.memory_blocks.max(1) as f64).log2().round() as u32;
+    println!("M = R = 2^k, optimistic hardware, same window and target, one measurement:");
     println!(
-        "M = R = 2^k: one optimistic quantum machine against one core, and a node's verification time"
+        "   k   verify (s)   iterations   P(quantum)   P(quantum, best stop)   P(one core)   logical qubits"
     );
-    println!("   k   verify (s)   quantum / core   logical qubits");
-    for k in 10..=20u32 {
-        let p = PowParams {
-            memory_blocks: 1 << k,
-            rounds: 1 << k,
-        };
-        let verify = eval * (2u64 << k) as f64 / (2u64 << 17) as f64;
-        let e = estimate(&p, &QuantumAssumptions::OPTIMISTIC, block);
-        let share = e.equivalent_evaluations / classical_evaluations_per_core(verify, block);
+    for r in sweep(
+        &main,
+        eval,
+        window,
+        p,
+        &QuantumAssumptions::OPTIMISTIC,
+        base.saturating_sub(4)..=base + 3,
+    ) {
         println!(
-            "  {k:>2}   {verify:>10.4}   {share:>14.4}   {:>14.2e}",
-            e.logical_qubits
+            "  {:>2}   {:>10.4}   {:>10}   {:>10.4}   {:>21.4}   {:>11.4}   {:>14.2e}",
+            r.log2,
+            r.verify_seconds,
+            r.iterations,
+            r.quantum_success,
+            r.quantum_best_success,
+            r.classical_success,
+            r.logical_qubits
         );
     }
 }

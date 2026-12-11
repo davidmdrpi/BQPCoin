@@ -127,7 +127,14 @@ impl QuantumAssumptions {
     };
 }
 
-/// What one quantum miner, under some assumptions, does per block.
+/// What one quantum miner, under some assumptions, does in a fixed
+/// window (by default one target block interval).
+///
+/// **Timing** comes from the oracle's T-depth, dominated by the Keccak-f
+/// permutations; the scratchpad accesses add little depth (`log M` per
+/// access). The access network shows up instead in the **T-count** (gate
+/// supply) and the **width** (qubits), which this model reports but does
+/// not feed back into timing.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct QuantumEstimate {
     /// Sequential Keccak-f permutations per evaluation.
@@ -138,18 +145,20 @@ pub struct QuantumEstimate {
     pub oracle_t_count: f64,
     /// Seconds for one Grover iteration.
     pub iteration_seconds: f64,
-    /// Grover iterations that fit in one block interval.
-    pub iterations_per_block: f64,
-    /// Candidates' worth of success probability per block, (2I + 1)².
+    /// Complete Grover iterations that fit in the window.
+    pub iterations_in_window: f64,
+    /// (2I + 1)²: the candidates' worth of probability Grover gathers. Only
+    /// a low-success approximation, meaningful while far below 1/p; use
+    /// [`grover_success`] for a probability.
     pub equivalent_evaluations: f64,
     /// Logical qubits of the oracle's state.
     pub logical_qubits: f64,
     pub physical_qubits: f64,
 }
 
-/// Estimate one quantum miner for PoW parameters `p` and a block interval
-/// of `block_seconds`.
-pub fn estimate(p: &PowParams, a: &QuantumAssumptions, block_seconds: f64) -> QuantumEstimate {
+/// Estimate one quantum miner for PoW parameters `p` over a window of
+/// `window_seconds`.
+pub fn estimate(p: &PowParams, a: &QuantumAssumptions, window_seconds: f64) -> QuantumEstimate {
     let m = p.memory_blocks as f64;
     let r = p.rounds as f64;
     let accesses = m + r;
@@ -160,8 +169,8 @@ pub fn estimate(p: &PowParams, a: &QuantumAssumptions, block_seconds: f64) -> Qu
     let oracle_t_depth = 2.0 * (k * a.keccak_t_depth + accesses * a.access_depth_per_level * log_m);
     let oracle_t_count = 2.0 * (k * a.keccak_t_count + accesses * m * 512.0 * a.t_per_cswap);
     let iteration_seconds = oracle_t_depth * a.t_layer_seconds;
-    let iterations_per_block = (block_seconds / iteration_seconds).floor();
-    let equivalent_evaluations = (2.0 * iterations_per_block + 1.0).powi(2);
+    let iterations_in_window = (window_seconds / iteration_seconds).floor();
+    let equivalent_evaluations = (2.0 * iterations_in_window + 1.0).powi(2);
     // Scratchpad, kept overwritten blocks, and a working state.
     let logical_qubits = (m + r) * 512.0 + 4.0 * 1600.0;
     QuantumEstimate {
@@ -169,17 +178,113 @@ pub fn estimate(p: &PowParams, a: &QuantumAssumptions, block_seconds: f64) -> Qu
         oracle_t_depth,
         oracle_t_count,
         iteration_seconds,
-        iterations_per_block,
+        iterations_in_window,
         equivalent_evaluations,
         logical_qubits,
         physical_qubits: logical_qubits * a.physical_per_logical,
     }
 }
 
-/// Classical evaluations one core runs per block, from a measured
+/// Classical evaluations one core runs in a window, from a measured
 /// evaluation time.
-pub fn classical_evaluations_per_core(eval_seconds: f64, block_seconds: f64) -> f64 {
-    block_seconds / eval_seconds
+pub fn classical_evaluations_per_core(eval_seconds: f64, window_seconds: f64) -> f64 {
+    window_seconds / eval_seconds
+}
+
+/// The fraction of nonces meeting `target` (the leading 128 bits of the
+/// PoW hash must be ≤ it): (target + 1) / 2^128.
+pub fn marked_fraction(target: u128) -> f64 {
+    (target as f64 + 1.0) / 2f64.powi(128)
+}
+
+/// Probability that one measurement after `iterations` Grover iterations
+/// finds a marked nonce, with marked fraction `p`:
+/// sin²((2I + 1)·asin √p) (Boyer, Brassard, Høyer and Tapp,
+/// arXiv:quant-ph/9605034). It overshoots past the optimum, so it is not
+/// clamped from the low-success approximation.
+pub fn grover_success(iterations: f64, p: f64) -> f64 {
+    ((2.0 * iterations + 1.0) * p.sqrt().asin()).sin().powi(2)
+}
+
+/// The best one-measurement probability a miner gets by stopping at any
+/// iteration count up to `max_iterations` (so overshoot never hurts it).
+pub fn grover_best_success(max_iterations: f64, p: f64) -> f64 {
+    let theta = p.sqrt().asin();
+    // The optimum is the I closest to π/(4θ) − 1/2.
+    let optimum = (std::f64::consts::FRAC_PI_4 / theta - 0.5).max(0.0);
+    let candidates = [optimum.floor(), optimum.ceil(), max_iterations];
+    candidates
+        .iter()
+        .filter(|i| **i <= max_iterations)
+        .map(|i| grover_success(*i, p))
+        .fold(grover_success(0.0, p), f64::max)
+}
+
+/// Probability that `trials` classical evaluations find at least one
+/// marked nonce: 1 − (1 − p)^trials.
+pub fn classical_success(trials: f64, p: f64) -> f64 {
+    -(trials * (-p).ln_1p()).exp_m1()
+}
+
+/// Probability that no competing block arrives for `seconds`, if arrivals
+/// are exponential with mean `mean_interval` (a block race, unlike the
+/// fixed window the other figures assume).
+pub fn uninterrupted(seconds: f64, mean_interval: f64) -> f64 {
+    (-seconds / mean_interval).exp()
+}
+
+/// One row of a sweep over M = R = 2^k: one quantum machine and one core,
+/// each over the same fixed window, one measurement for the quantum
+/// machine.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SweepRow {
+    pub log2: u32,
+    /// A node's verification time per header, scaled from `base`'s
+    /// measured evaluation time by M + R.
+    pub verify_seconds: f64,
+    pub iterations: f64,
+    /// One measurement after all the iterations that fit.
+    pub quantum_success: f64,
+    /// One measurement at the best stopping point.
+    pub quantum_best_success: f64,
+    pub classical_success: f64,
+    pub logical_qubits: f64,
+}
+
+/// Sweep M = R = 2^k for each `k`, scaling `base`'s measured evaluation
+/// time `base_eval_seconds` by M + R, over `window_seconds`, with marked
+/// fraction `p`.
+pub fn sweep(
+    base: &PowParams,
+    base_eval_seconds: f64,
+    window_seconds: f64,
+    p: f64,
+    a: &QuantumAssumptions,
+    ks: impl IntoIterator<Item = u32>,
+) -> Vec<SweepRow> {
+    let base_steps = base.memory_blocks as f64 + base.rounds as f64;
+    ks.into_iter()
+        .map(|k| {
+            let pp = PowParams {
+                memory_blocks: 1 << k,
+                rounds: 1 << k,
+            };
+            let verify_seconds = base_eval_seconds * (2.0 * (1u64 << k) as f64) / base_steps;
+            let e = estimate(&pp, a, window_seconds);
+            SweepRow {
+                log2: k,
+                verify_seconds,
+                iterations: e.iterations_in_window,
+                quantum_success: grover_success(e.iterations_in_window, p),
+                quantum_best_success: grover_best_success(e.iterations_in_window, p),
+                classical_success: classical_success(
+                    classical_evaluations_per_core(verify_seconds, window_seconds),
+                    p,
+                ),
+                logical_qubits: e.logical_qubits,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -217,40 +322,158 @@ mod tests {
     }
 
     #[test]
-    fn mainnet_leaves_a_quantum_miner_behind_one_core() {
-        let classical = classical_evaluations_per_core(0.176, 600.0);
+    fn mainnet_leaves_a_quantum_miner_behind_one_core_in_a_fixed_window() {
+        // One 600 s window at launch difficulty: a core's chance of a block
+        // against one quantum machine's, measuring once.
+        let p = 1.0 / 4096.0;
+        let classical = classical_success(classical_evaluations_per_core(0.176, 600.0), p);
         for a in [
             QuantumAssumptions::PROJECTED,
             QuantumAssumptions::OPTIMISTIC,
         ] {
             let e = estimate(&MAINNET, &a, 600.0);
-            assert!(
-                e.equivalent_evaluations < classical,
-                "{}: {} ≥ {classical}",
-                a.name,
-                e.equivalent_evaluations
-            );
+            let q = grover_best_success(e.iterations_in_window, p);
+            assert!(q < classical, "{}: {q} ≥ {classical}", a.name);
         }
         let e = estimate(&MAINNET, &QuantumAssumptions::PROJECTED, 600.0);
-        // Projected hardware can't finish one Grover iteration per block.
-        assert_eq!(e.iterations_per_block, 0.0);
+        // Projected hardware completes no iteration in 600 s: one
+        // measurement is then no better than one guess.
+        assert_eq!(e.iterations_in_window, 0.0);
+        assert!((grover_success(0.0, p) - p).abs() < 1e-12);
         assert!(e.logical_qubits > 1e8);
     }
 
+    /// Launch difficulty: 1 in 4,096 nonces.
+    const P: f64 = 1.0 / 4096.0;
+
     #[test]
-    fn a_shorter_evaluation_helps_the_quantum_miner_relatively() {
-        // Classical throughput scales as 1/(M+R), Grover's as 1/(M+R)², so
-        // the quantum share grows as the PoW shrinks.
-        let a = QuantumAssumptions::OPTIMISTIC;
-        let share = |log: u32| {
-            let p = PowParams {
-                memory_blocks: 1 << log,
-                rounds: 1 << log,
-            };
-            let e = estimate(&p, &a, 600.0);
-            let eval = 0.176 * (2u64 << log) as f64 / (2u64 << 17) as f64;
-            e.equivalent_evaluations / classical_evaluations_per_core(eval, 600.0)
+    fn the_launch_target_marks_one_nonce_in_4096() {
+        let p = marked_fraction(crate::params::Params::mainnet().genesis_target);
+        assert!((p * 4096.0 - 1.0).abs() < 1e-9, "{p}");
+    }
+
+    /// Probabilities for one fixed 600 s window and one measurement, at the
+    /// review's reference points: at k = 17 the quantum machine is well
+    /// behind a core; at k = 15 it is ahead, where the (2I + 1)² ratio
+    /// (0.81) would suggest the opposite.
+    #[test]
+    fn success_probabilities_in_a_fixed_window() {
+        let rows = sweep(
+            &MAINNET,
+            0.176,
+            600.0,
+            P,
+            &QuantumAssumptions::OPTIMISTIC,
+            [15, 17],
+        );
+        let close = |a: f64, b: f64| (a - b).abs() < 5e-4;
+        let (r15, r17) = (rows[0], rows[1]);
+        assert_eq!((r15.iterations, r17.iterations), (52.0, 12.0));
+        assert!(
+            close(r15.quantum_success, 0.9951),
+            "{}",
+            r15.quantum_success
+        );
+        assert!(
+            close(r15.classical_success, 0.9642),
+            "{}",
+            r15.classical_success
+        );
+        assert!(
+            close(r17.quantum_success, 0.1450),
+            "{}",
+            r17.quantum_success
+        );
+        assert!(
+            close(r17.classical_success, 0.5650),
+            "{}",
+            r17.classical_success
+        );
+        // Stopping at the best iteration only helps, and undoes overshoot.
+        assert!(r15.quantum_best_success >= r15.quantum_success);
+        assert!(r15.quantum_best_success > 0.9999);
+        assert_eq!(r17.quantum_best_success, r17.quantum_success);
+    }
+
+    #[test]
+    fn grover_overshoots_rather_than_saturating() {
+        // Past the optimum the probability falls: a clamp at 1 would hide it.
+        let opt = (std::f64::consts::FRAC_PI_4 / P.sqrt().asin() - 0.5).round();
+        assert!(grover_success(opt, P) > 0.999);
+        assert!(grover_success(2.0 * opt, P) < 0.01);
+        assert!(grover_best_success(2.0 * opt, P) > 0.999);
+    }
+
+    /// The baseline row reproduces the measured evaluation time, from the
+    /// base parameters (not a hard-coded size).
+    #[test]
+    fn the_sweep_baseline_is_the_measured_evaluation() {
+        let rows = sweep(
+            &MAINNET,
+            0.176,
+            600.0,
+            P,
+            &QuantumAssumptions::OPTIMISTIC,
+            [17],
+        );
+        assert!((rows[0].verify_seconds - 0.176).abs() < 1e-12);
+        let half = PowParams {
+            memory_blocks: 1 << 16,
+            rounds: 1 << 16,
         };
-        assert!(share(13) > share(15) && share(15) > share(17));
+        let rows = sweep(
+            &half,
+            0.088,
+            600.0,
+            P,
+            &QuantumAssumptions::OPTIMISTIC,
+            [16, 17],
+        );
+        assert!((rows[0].verify_seconds - 0.088).abs() < 1e-12);
+        assert!((rows[1].verify_seconds - 0.176).abs() < 1e-12);
+    }
+
+    /// Timing comes from the Keccak-f depth: without any access depth the
+    /// iteration shortens by under 2% (46.19 s to 45.30 s at k = 17), which
+    /// happens to fit one more iteration in 600 s (13 rather than 12). The
+    /// access network costs gates and qubits instead: the T-count is
+    /// unchanged.
+    #[test]
+    fn timing_is_driven_by_keccak_depth_not_memory_access() {
+        let with = estimate(&MAINNET, &QuantumAssumptions::OPTIMISTIC, 600.0);
+        let without = estimate(
+            &MAINNET,
+            &QuantumAssumptions {
+                access_depth_per_level: 0.0,
+                ..QuantumAssumptions::OPTIMISTIC
+            },
+            600.0,
+        );
+        assert!(
+            (with.iteration_seconds - 46.19).abs() < 0.01,
+            "{}",
+            with.iteration_seconds
+        );
+        assert!(
+            (without.iteration_seconds - 45.30).abs() < 0.01,
+            "{}",
+            without.iteration_seconds
+        );
+        assert!(1.0 - without.oracle_t_depth / with.oracle_t_depth < 0.02);
+        assert_eq!(
+            (with.iterations_in_window, without.iterations_in_window),
+            (12.0, 13.0)
+        );
+        assert_eq!(with.oracle_t_count, without.oracle_t_count);
+    }
+
+    /// Projected hardware: one iteration takes 4,708 s, and with competing
+    /// blocks arriving exponentially every 600 s on average, an
+    /// uninterrupted run that long happens about 0.039% of the time.
+    #[test]
+    fn a_block_race_rarely_leaves_time_for_one_projected_iteration() {
+        let e = estimate(&MAINNET, &QuantumAssumptions::PROJECTED, 600.0);
+        let q = uninterrupted(e.iteration_seconds, 600.0);
+        assert!((q - 3.9e-4).abs() < 0.2e-4, "{q}");
     }
 }

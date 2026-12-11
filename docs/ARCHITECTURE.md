@@ -766,46 +766,70 @@ undoes them:
 1 µs surface-code cycle and 10 µs reaction time, so 10 µs per layer of
 dependent T gates; about 1,500 physical qubits per logical. *Optimistic:*
 100× faster T layers (100 ns), a minimal swap tree, about 600 physical
-per logical. Grover gets (2I + 1)² candidates' worth of probability from I
-iterations; one core runs 600 / 0.176 ≈ 3,409 evaluations per block.
+per logical.
 
-| Mainnet (M = R = 2^17) | Projected | Optimistic |
+**What drives what.** Timing comes from the oracle's T-depth, which the
+Keccak-f permutations dominate: removing all memory-access depth shortens
+an optimistic iteration by under 2% (46.19 s to 45.30 s). The access
+network instead sets the T-count (gate supply) and the width (qubits),
+which the model reports but does not feed back into timing.
+
+**How it is compared.** One quantum machine and one CPU core over the same
+**fixed window** (one 600 s target interval), at launch difficulty
+(1 nonce in 4,096), the quantum machine **measuring once**: its chance of
+a block is sin²((2I + 1)·asin √p) after I iterations (Boyer, Brassard,
+Høyer and Tapp, arXiv:quant-ph/9605034; it overshoots past the optimum, so
+the model also reports the best stopping point), and the core's is
+1 − (1 − p)^n after n evaluations. The (2I + 1)² "candidates' worth" is
+only a low-success approximation of the former, and is not used to
+compare.
+
+| Mainnet (M = R = 2^17), 600 s window | Projected | Optimistic |
 |---|---|---|
 | Oracle T-depth (compute + uncompute) | 4.7×10^8 | 4.6×10^8 |
 | Oracle T-count | 1.4×10^14 | 1.4×10^14 |
 | One Grover iteration | 4,708 s | 46 s |
-| Iterations per 600 s block | 0 | 12 |
-| Evaluations' worth per block | ~1 | ~625 |
-| Against one CPU core | can't finish one iteration | **0.18 of a core** |
+| Complete iterations in 600 s | **0** | 12 |
+| P(block), one measurement | 0.0002 (one guess) | 0.145 |
+| P(block), one CPU core (3,409 evaluations) | 0.565 | 0.565 |
 | Logical / physical qubits | 1.3×10^8 / 2.0×10^11 | 1.3×10^8 / 8.0×10^10 |
 
-The model is generous to the quantum miner: it ignores magic-state
-supply (1.4×10^14 T gates per 46 s iteration is ~3×10^12 T gates per
-second), Grover's loss of a whole run when a block arrives mid-search,
-and the √P scaling of P machines.
+A fixed window is not a block race. Real intervals vary: if competing
+blocks arrive exponentially with mean 600 s, a projected machine gets an
+uninterrupted 4,708 s for even one iteration about 0.039% of the time,
+before any check of success. A share of mined blocks needs a model of
+competing arrivals, when the miner measures, and restarts (Nerem and
+Gaur, *Blockchain: Research and Applications*, 2023,
+doi:10.1016/j.bcra.2023.100141, discuss why the measurement interval can
+differ from the mean block interval); that model is future work. The
+estimates are also generous to the quantum miner: they ignore
+magic-state supply (1.4×10^14 T gates per 46 s iteration) and the √P
+scaling of P machines.
 
-**Re-tuning.** Classical throughput scales as 1/(M + R), Grover's as
-1/(M + R)², so shrinking the PoW favours the quantum miner. With
-M = R = 2^k, one *optimistic* quantum machine against one core:
+**Other sizes.** M = R = 2^k, optimistic hardware, the same window,
+target and single measurement (`bqpcoin pow-quantum` prints the sweep,
+from the configured parameters):
 
-| k | Verify (s) | Quantum machine / core | Logical qubits |
-|---|---|---|---|
-| 14 | 0.022 | 1.60 | 1.7×10^7 |
-| 15 | 0.044 | 0.81 | 3.4×10^7 |
-| 16 | 0.088 | 0.41 | 6.7×10^7 |
-| **17** (mainnet) | **0.176** | **0.18** | 1.3×10^8 |
-| 18 | 0.352 | 0.10 | 2.7×10^8 |
+| k | Verify (s) | Iterations | P(quantum) | P(quantum, best stop) | P(one core) |
+|---|---|---|---|---|---|
+| 15 | 0.044 | 52 | 0.995 | 1.000 | 0.964 |
+| 16 | 0.088 | 26 | 0.543 | 0.543 | 0.811 |
+| **17** (mainnet) | **0.176** | 12 | **0.145** | 0.145 | **0.565** |
+| 18 | 0.352 | 6 | 0.041 | 0.041 | 0.341 |
 
-**Decision: keep M = R = 2^17.** Under the optimistic assumptions an
-eight-figure-qubit machine mines about a fifth of one core, and under
-projected hardware it can't complete a single Grover iteration per block.
-2^16 would halve verification (88 ms per header) and still leave such a
-machine at 0.41 of a core; 2^15 is the floor, where it reaches about one
-core. Going higher buys little against Grover and doubles every node's
-sync cost. The margin rests on the published Keccak-f costs and on
-fault-tolerant QRAM costing gates in proportion to its size; a cheap
-passive QRAM, which Jaques and Rattew judge unlikely, would change it. The
-argument is still a cost argument, not a proof of zero advantage.
+Below 2^16 both probabilities approach 1 in a single window, so the
+window no longer separates them; it says nothing about rates there.
+
+**Decision: keep M = R = 2^17, provisionally.** In one fixed window at
+launch difficulty, an optimistic machine of 1.3×10^8 logical qubits has
+about a quarter of one core's chance of a block, and projected hardware
+completes no iteration at all. Going higher buys little and doubles every
+node's sync cost. This sets no floor below which the PoW becomes unsafe:
+that needs the block-race model above. The margin rests on the published
+Keccak-f costs, and the width and gate supply on fault-tolerant QRAM
+costing gates in proportion to its size; a cheap passive QRAM, which
+Jaques and Rattew judge unlikely, would change the latter. It remains a
+cost argument, not a proof of zero advantage.
 
 ### "AI fairness"
 
@@ -2310,9 +2334,11 @@ path. That is a policy outcome for the snapshot **[decision]**.
 4. **Constant-time FO transforms** for the KEMs with decryption failures (§5).
 5. **Concrete quantum resource estimates** for reversible Keccak and QRAM
    (§4): estimated from published figures (`bqpcoin pow-quantum`), and
-   M = R = 2^17 kept. Still open: tighter reversible-Keccak circuits than
-   the 2016 estimate, and fault-tolerant swap-network costs from a full
-   layout rather than a gate-count floor.
+   M = R = 2^17 kept provisionally. Still open: a block-race model
+   (competing arrivals, measurement timing, restarts) to turn fixed-window
+   probabilities into a share of blocks; tighter reversible-Keccak
+   circuits than the 2016 estimate; and fault-tolerant swap-network costs
+   from a full layout rather than a gate-count floor.
 6. **PoW verification cost vs. memory-hardness:** a light-verification mode
    would allow GiB-scale scratchpads (§4).
 7. **Further eclipse resistance** (§5b): mainnet seed entries (at launch), Tor and I2P

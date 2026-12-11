@@ -328,6 +328,8 @@ Details and status are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
    Estimated (`bqpcoin pow-quantum`, ARCHITECTURE §4): from published
    reversible Keccak-f costs and the cost of addressing a quantum
    scratchpad, a Grover miner for mainnet's PoW needs about 1.3×10^8
-   logical qubits and, even under optimistic hardware, mines about 0.18 of
-   one CPU core (under projected hardware it can't finish one iteration
-   per block). M = R = 2^17 is kept; 2^15 is the floor.
+   logical qubits. In one fixed 600 s window at launch difficulty, measuring
+   once, optimistic hardware finds a block with probability 0.145 against
+   one CPU core's 0.565, and projected hardware completes zero iterations
+   in 600 s. M = R = 2^17 is kept provisionally; a block-race model is
+   still to come.
