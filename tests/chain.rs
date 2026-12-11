@@ -688,3 +688,42 @@ fn delayed_launch_first_retarget_goes_the_right_way() {
     }
     assert_eq!(steady.next_target(), g);
 }
+
+/// A reorganisation's losing branch is collected for the mempool within a
+/// byte budget, oldest block first: with room for one payment, only the
+/// older block's comes back.
+#[test]
+fn a_losing_branch_is_recovered_within_a_byte_budget() {
+    let run = |budget: Option<usize>| {
+        let mut chain = Chain::new(Params::regtest());
+        if let Some(b) = budget {
+            chain.set_reorg_recovery_bytes(b);
+        }
+        let (a, b) = (wallet(1), wallet(2));
+        extend(&mut chain, vec![], a.primary_address());
+        extend(&mut chain, vec![], b.primary_address());
+        for _ in 0..2 {
+            extend(&mut chain, vec![], wallet(9).primary_address());
+        }
+        let fork = chain.tip();
+        let pa = a.pay(&chain, wallet(8).primary_address(), COIN, 0).unwrap();
+        let pb = b.pay(&chain, wallet(8).primary_address(), COIN, 0).unwrap();
+        extend(&mut chain, vec![pa.clone()], wallet(9).primary_address());
+        extend(&mut chain, vec![pb.clone()], wallet(9).primary_address());
+        assert!(chain.take_reorged_out().is_empty());
+        // Three empty blocks from the fork point take both off.
+        let mut prev = fork;
+        for _ in 0..3 {
+            let blk = block_on(&chain, prev, vec![], wallet(7).primary_address(), 1);
+            prev = blk.hash();
+            let _ = chain.submit_block(blk, None).unwrap();
+        }
+        assert_eq!(chain.tip(), prev);
+        (pa, pb, chain.take_reorged_out())
+    };
+    let (pa, pb, all) = run(None);
+    assert_eq!(all, vec![pa.clone(), pb], "oldest first");
+    let (pa2, _, one) = run(Some(pa.to_bytes().len()));
+    assert_eq!(pa2, pa);
+    assert_eq!(one, vec![pa], "only what fits");
+}

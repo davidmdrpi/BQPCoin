@@ -17,3 +17,6 @@ jobs:
       # The README's two-node quick start, end to end from empty data
       # directories (uses the release binary the step above built).
       - run: cargo build --release && scripts/quickstart.sh
+      # Five nodes: seed sync, a late joiner, losing the seed, a partition
+      # and rejoining, converging with no confirmed balance lost.
+      - run: scripts/rehearsal.sh

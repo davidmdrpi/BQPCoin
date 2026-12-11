@@ -637,3 +637,28 @@ fn rpc_shutdown_ends_an_unfinished_generatetoaddress() {
     );
     assert_eq!(n.tip().0, 0);
 }
+
+/// The UTXO digest is a separate, explicit diagnostic (it hashes the whole
+/// set), returned with the tip it belongs to; getinfo doesn't compute it.
+#[test]
+fn the_utxo_digest_comes_with_its_tip_and_not_from_getinfo() {
+    let n = node("txoutset");
+    let d = dir("txoutset");
+    let rpc = Rpc::start(&n, &d);
+    mine(
+        &n,
+        &KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"x")
+            .address()
+            .encode(),
+        2,
+    );
+    let info = rpc.ok("getinfo", json!([]));
+    assert!(info.get("utxo_digest").is_none());
+    let set = rpc.ok("gettxoutsetinfo", json!([]));
+    let (height, tip) = n.tip();
+    assert_eq!(set["height"], json!(height));
+    assert_eq!(set["tip"], json!(tip.to_hex()));
+    let (digest, count) = n.with_state(|s| (s.chain.utxo_digest(), s.chain.utxo_count()));
+    assert_eq!(set["utxo_digest"], json!(digest.to_hex()));
+    assert_eq!(set["utxos"], json!(count));
+}

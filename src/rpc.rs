@@ -617,6 +617,10 @@ pub const METHODS: &[(&str, &str)] = &[
     ("help", ""),
     ("getinfo", ""),
     ("getblockcount", ""),
+    (
+        "gettxoutsetinfo",
+        "(the UTXO set's digest, with its tip; costly)",
+    ),
     ("stop", ""),
     ("sendrawtransaction", "hex"),
     ("getrawmempool", ""),
@@ -667,17 +671,29 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
             Ok(json!("stopping"))
         }
         "getblockcount" => Ok(json!(node.tip().0)),
+        // A diagnostic, not part of getinfo: it sorts and hashes the whole
+        // UTXO set. The digest is taken with the tip it belongs to.
+        "gettxoutsetinfo" => Ok(node.with_state(|s| {
+            json!({
+                "height": s.chain.height(),
+                "tip": s.chain.tip().to_hex(),
+                "utxos": s.chain.utxo_count(),
+                "utxo_digest": s.chain.utxo_digest().to_hex(),
+            })
+        })),
         "getinfo" => {
             let (height, tip) = node.tip();
-            let (chain_id, network, snapshot, mempool, mempool_bytes) = node.with_state(|s| {
-                (
-                    *s.chain.chain_id(),
-                    s.chain.params().network,
-                    s.chain.params().snapshot_root,
-                    s.mempool.len(),
-                    s.mempool.bytes(),
-                )
-            });
+            let (chain_id, network, snapshot, mempool, mempool_bytes, caches) =
+                node.with_state(|s| {
+                    (
+                        *s.chain.chain_id(),
+                        s.chain.params().network,
+                        s.chain.params().snapshot_root,
+                        s.mempool.len(),
+                        s.mempool.bytes(),
+                        s.chain.cache_sizes(),
+                    )
+                });
             let w = wallet();
             Ok(json!({
                 "network": network,
@@ -688,6 +704,11 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
                 "peers": node.peers().len(),
                 "mempool": mempool,
                 "mempool_bytes": mempool_bytes,
+                "verification_caches": {
+                    "signatures": caches.0,
+                    "claims": caches.1,
+                    "pow": caches.2,
+                },
                 "node_id": node.node_id().to_string(),
                 "wallet": w.loaded.as_ref().map(|(_, w)| json!({"locked": w.is_locked()})),
             }))

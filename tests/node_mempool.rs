@@ -303,3 +303,116 @@ fn a_receiver_far_behind_gets_the_payment_after_catching_up() {
     drop(a);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A block on `prev` (in the node's chain) with only a coinbase.
+fn empty_block_on(n: &Node, prev: Hash512, tag: u64) -> Block {
+    n.with_state(|s| {
+        let chain = &s.chain;
+        let height = chain.height_of(&prev).unwrap() + 1;
+        let reward = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"rival").address();
+        let cb = Transaction::coinbase(
+            height,
+            vec![TxOut {
+                value: chain.params().subsidy(height),
+                address: reward,
+            }],
+        );
+        let mut b = Block {
+            header: BlockHeader {
+                version: 1,
+                prev,
+                merkle_root: bqpcoin::block::merkle_root(&[cb.wtxid()]),
+                // After its parent (mined at the clock), never too old.
+                time: chain.block(&prev).unwrap().header.time + 1 + tag,
+                target: chain.expected_target(&prev),
+                nonce: 0,
+            },
+            txs: vec![cb],
+        };
+        miner::mine(&mut b, &chain.params().pow, 1 << 20).unwrap();
+        b
+    })
+}
+
+/// A payment confirmed only on a branch that a reorganisation abandons
+/// goes back into the pool (and is announced), so it is mined again on the
+/// winning branch rather than lost.
+#[test]
+fn a_reorg_returns_the_losing_branchs_payments_to_the_pool() {
+    let n = node("reorg-back", None);
+    let w = Wallet::from_seed([11; 64], SigScheme::SlhDsaShake128f);
+    let payee = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"payee").address();
+    for _ in 0..3 {
+        n.mine_block(w.primary_address()).unwrap();
+    }
+    let fork = n.tip().1;
+    let tx = n
+        .with_state(|s| w.pay(&s.chain, payee, COIN, 1_000))
+        .unwrap();
+    let txid = n.submit_tx(tx).unwrap();
+    n.mine_block(w.primary_address()).unwrap();
+    assert!(n.with_state(|s| s.mempool.is_empty()), "confirmed");
+    // A heavier branch without it, from the fork point.
+    let r1 = empty_block_on(&n, fork, 1);
+    n.submit_block(r1.clone()).unwrap();
+    let r2 = empty_block_on(&n, r1.hash(), 1);
+    n.submit_block(r2.clone()).unwrap();
+    assert_eq!(n.tip().1, r2.hash(), "reorganised");
+    assert!(
+        n.with_state(|s| s.mempool.contains(&txid)),
+        "back in the pool"
+    );
+    // Mined again on the winning branch.
+    let h = n.mine_block(w.primary_address()).unwrap();
+    let block = n.with_state(|s| s.chain.block(&h)).unwrap();
+    assert!(block.txs.iter().any(|t| t.txid() == txid));
+}
+
+/// A pending payment whose confirmed parent a reorganisation takes off
+/// the chain: the parent goes back to the pool, the child waits (deferred,
+/// not dropped), enters once the parent confirms again, and is mined.
+#[test]
+fn a_reorg_keeps_a_pending_child_until_its_parent_confirms_again() {
+    let n = node("reorg-child", None);
+    let w = Wallet::from_seed([12; 64], SigScheme::SlhDsaShake128f);
+    let w2 = Wallet::from_seed([13; 64], SigScheme::SlhDsaShake128f);
+    let payee = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"payee").address();
+    for _ in 0..3 {
+        n.mine_block(w.primary_address()).unwrap();
+    }
+    let fork = n.tip().1;
+    // The parent pays w2, and is confirmed.
+    let parent = n
+        .with_state(|s| w.pay(&s.chain, w2.primary_address(), 10 * COIN, 1_000))
+        .unwrap();
+    let parent_id = n.submit_tx(parent).unwrap();
+    n.mine_block(w.primary_address()).unwrap();
+    // The child spends the parent's output, and is still pending.
+    let child = n
+        .with_state(|s| w2.pay(&s.chain, payee, COIN, 1_000))
+        .unwrap();
+    let child_id = n.submit_tx(child).unwrap();
+    // A heavier branch from before the parent.
+    let r1 = empty_block_on(&n, fork, 2);
+    n.submit_block(r1.clone()).unwrap();
+    let r2 = empty_block_on(&n, r1.hash(), 2);
+    n.submit_block(r2.clone()).unwrap();
+    assert_eq!(n.tip().1, r2.hash(), "reorganised");
+    assert!(
+        n.with_state(|s| s.mempool.contains(&parent_id)),
+        "parent back"
+    );
+    assert!(
+        n.with_state(|s| !s.mempool.contains(&child_id) && s.deferred.contains(&child_id)),
+        "child waiting, not dropped"
+    );
+    // The parent confirms again: the child enters, and is mined next.
+    n.mine_block(w.primary_address()).unwrap();
+    assert!(
+        n.with_state(|s| s.mempool.contains(&child_id)),
+        "child entered"
+    );
+    let h = n.mine_block(w.primary_address()).unwrap();
+    let block = n.with_state(|s| s.chain.block(&h)).unwrap();
+    assert!(block.txs.iter().any(|t| t.txid() == child_id));
+}

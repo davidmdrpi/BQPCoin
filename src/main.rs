@@ -15,9 +15,9 @@ USAGE:
     bqpcoin keygen [--scheme 128f|128s|192s|256s|hybrid]
     bqpcoin params
     bqpcoin pow-bench [--evals N]
-    bqpcoin node   [--network regtest|main] [--listen HOST:PORT]
+    bqpcoin node   [--network regtest|test|main] [--listen HOST:PORT]
                    [--connect [NODEID@]HOST:PORT]... [--seed [NODEID@]HOST:PORT]...
-                   [--no-default-seeds]
+                   [--no-default-seeds] [--local-peers]
                    [--max-outbound N] [--datadir DIR] [--identity-seed TEXT]
                    [--mine-to ADDRESS [--mine-every SECS]] [--verbose]
                    [--rpc HOST:PORT] [--snapshot FILE]
@@ -36,7 +36,7 @@ USAGE:
                    [--outpoint TXID:VOUT[,...]] [--dry-run]
     bqpcoin rpc    METHOD [ARG...]          (any method; `rpc help` lists them;
                                              `-` reads an argument from stdin)
-      common:      [--datadir DIR] [--rpc HOST:PORT] [--network regtest|main]
+      common:      [--datadir DIR] [--rpc HOST:PORT] [--network regtest|test|main]
 
     AMOUNT is in base units (1 coin = 100000000), or coins with a decimal
     point (1.5). P is a partial transaction: hex, @FILE, or - for stdin.
@@ -70,7 +70,15 @@ USAGE:
     used (identity-pinned; none on regtest, none on main until launch);
     any --seed replaces them, and --no-default-seeds turns them off. For a
     private network, pass --no-default-seeds and --connect, with
-    --max-outbound 0 to dial nothing else."
+    --max-outbound 0 to dial nothing else.
+
+    Networks: regtest (local, trivial PoW), test (the public testnet:
+    mainnet's rules under its own name, genesis and port 19333; BTC claims
+    disabled) and main. Signatures are bound to the network and its
+    genesis, so nothing signed on one is valid on another, or after a
+    testnet reset. --local-peers lets several nodes of a public network run
+    on one machine (loopback addresses allowed, no one-peer-per-network-
+    group rule)."
     );
     std::process::exit(2)
 }
@@ -124,7 +132,7 @@ fn keygen(scheme: SigScheme) {
 }
 
 fn params() {
-    for p in [Params::mainnet(), Params::regtest()] {
+    for p in [Params::mainnet(), Params::testnet(), Params::regtest()] {
         println!("{}", p.network);
         println!("  chain id:          {}", &p.chain_id().to_hex()[..32]);
         println!(
@@ -332,17 +340,13 @@ fn run_node(args: &[String]) {
     let mut rpc_listen: Option<String> = None;
     let mut snapshot: Option<std::path::PathBuf> = None;
     let mut default_seeds = true;
+    let mut local_peers = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = || it.next().cloned().unwrap_or_else(|| usage());
         match a.as_str() {
-            "--network" => {
-                params = match val().as_str() {
-                    "regtest" => Params::regtest(),
-                    "main" => Params::mainnet(),
-                    _ => usage(),
-                }
-            }
+            "--network" => params = Params::by_name(&val()).unwrap_or_else(|| usage()),
+            "--local-peers" => local_peers = true,
             "--listen" => listen = Some(val()),
             "--connect" => connects.push(val()),
             "--seed" => seeds.push(val()),
@@ -393,6 +397,13 @@ fn run_node(args: &[String]) {
     let requested_port = cfg.listen.map(|a| a.port()).unwrap_or(0);
     cfg.verbose = verbose;
     cfg.data_dir = datadir.clone();
+    // Several nodes of a public network on one machine (a rehearsal):
+    // accept loopback and private addresses, and drop the one-outbound-
+    // per-network-group rule, which would otherwise allow one loopback peer.
+    if local_peers {
+        cfg.accept_private_addrs = true;
+        cfg.outbound_netgroup_diversity = false;
+    }
     let peer_spec = |c: &str| -> (Option<Address>, SocketAddr) {
         match c.split_once('@') {
             Some((id, hp)) => (
@@ -606,10 +617,9 @@ mod client {
     }
 
     fn connect(a: &Args) -> Conn {
-        let params = match a.flags.get("--network").map(String::as_str) {
-            None | Some("regtest") => Params::regtest(),
-            Some("main") => Params::mainnet(),
-            Some(n) => die(format!("unknown network {n}")),
+        let params = match a.flags.get("--network") {
+            None => Params::regtest(),
+            Some(n) => Params::by_name(n).unwrap_or_else(|| die(format!("unknown network {n}"))),
         };
         let datadir: PathBuf = a
             .flags
@@ -653,6 +663,17 @@ mod client {
             die(format!(
                 "the node at {addr} is on {}, not {}: pass --network to match",
                 info["network"], params.network
+            ));
+        }
+        // The same name isn't enough: after a reset (a new genesis under
+        // the same name) an old node's wallet would sign on the old chain.
+        // The chain ID commits to the genesis.
+        let want = params.chain_id().to_hex();
+        if info["chain_id"].as_str() != Some(want.as_str()) {
+            die(format!(
+                "the node at {addr} runs {} with another genesis (chain ID {}, expected {}): \
+                 it predates or postdates a reset of that network",
+                params.network, info["chain_id"], want
             ));
         }
         conn
