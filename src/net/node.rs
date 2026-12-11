@@ -595,8 +595,25 @@ impl State {
     /// After a new tip: the pool follows the chain, and deferred
     /// transactions that can now enter do. Returns those, to announce.
     fn on_new_tip(&mut self) -> Vec<Hash512> {
+        let back = self.chain.take_reorged_out();
         self.mempool.sync_with_chain(&self.chain);
-        self.deferred.retry(&mut self.chain, &mut self.mempool)
+        // A reorganisation's losing branch: its transactions go back in
+        // the pool (or, if refused only for where the chain is, wait in
+        // the deferred set), so a payment it alone confirmed isn't lost.
+        // Those that enter are announced, like deferred ones.
+        let mut entered = vec![];
+        for tx in back {
+            match self.mempool.add(tx.clone(), &mut self.chain) {
+                Ok(id) => entered.push(id),
+                Err(e) if crate::mempool::Deferred::is_height_dependent(&e) => {
+                    let h = self.chain.height();
+                    self.deferred.defer(tx, h);
+                }
+                Err(_) => {}
+            }
+        }
+        entered.extend(self.deferred.retry(&mut self.chain, &mut self.mempool));
+        entered
     }
 }
 

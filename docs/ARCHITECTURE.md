@@ -181,7 +181,10 @@ key**, and a signature says which it uses.
   in two independent implementations' tables, and agree with RFC 9858.
 
 Other protections already built: the address commits to the scheme; the
-sighash commits to the chain ID, the spent value and the address; signing is
+sighash commits to the chain ID, the spent value and the address; the chain
+ID commits to the network's name **and its genesis block** (time, target and
+message; `BQPCOIN/chain-id/v2`, rules version 7), so a network reset with a
+new genesis is a new signing domain even under the same name; signing is
 deterministic; witnesses are segregated, so txids are non-malleable; and a
 signature cache with parallel verification speeds up validation.
 
@@ -1357,6 +1360,13 @@ A node with a data directory keeps its pool in `<datadir>/mempool.dat`:
   catch-up, at the next block) and answers one peer's at most every
   5 minutes (a repeat is ignored, not punished), and only on full-relay
   links.
+* **A reorganisation's losing branch.** The transactions of blocks a
+  reorganisation takes off the active chain (`Chain::take_reorged_out`,
+  oldest block first) go back into the pool, or into the deferred set if
+  refused only for where the chain is, and those that enter are announced.
+  So a payment confirmed only on the losing side of a partition is mined
+  again on the winning side, not lost. Those the new branch confirmed, or
+  conflicts with, are refused.
 * **Deferred transactions.** A peer still catching up gets the
   announcement before the blocks that fund those transactions; a peer a
   block behind gets a payment from a coinbase not yet mature for it; a
@@ -1463,6 +1473,48 @@ interval still mining a block);
 `tests/rpc.rs` (an RPC shutdown ending an unfinished `generatetoaddress`
 promptly, the call answered "shutting down"); `tests/node_lifecycle.rs`
 (a `--mine-to` node mining, answering its RPC and stopping cleanly).
+
+## 5c. The testnet **[built]**
+
+`Params::testnet()` (`--network test`): the public test network. It runs
+**mainnet's rules**: the same spendable schemes (192s, the LMS hybrid,
+256s; no 128-bit-category keys), the full 8 MiB SeqMem-SHAKE PoW at
+mainnet's launch difficulty (about 12 core-minutes per block), 192s P2P
+identities, 18-bit handshake work, 100-block coinbase maturity, and no
+snapshot (BTC claims disabled, as on mainnet). Under its own identity:
+* name `bqpcoin-testnet-1`, genesis 2026-12-01, P2P port 19333 (RPC
+  19334), so its chain ID, network ID and ports differ from mainnet's and
+  regtest's;
+* for a small, changing set of miners, it retargets every 144 blocks
+  (about a day) and its PoW floor sits 2^8 below launch difficulty;
+* a public network's peer rules: no loopback or private peers, one
+  outbound peer per network group. `--local-peers` relaxes both, to run
+  several nodes on one machine;
+* default seeds: none until hosted testnet nodes exist.
+
+**Reset.** Bump the generation in the name (`bqpcoin-testnet-2`) and set a
+new `genesis_time`. The chain ID commits to both, so after a reset nothing
+signed before it verifies (a payment can't spend the same output again),
+and the old mempool file and partial transactions are refused as another
+chain's. *Tests:* `tests/testnet.rs` (mainnet's rules under its own name,
+IDs and ports, and a public network's peer rules; a payment signed before a
+reset, with the same name and a new genesis, refused as a bad signature
+after it while a fresh one is valid; a renamed generation a new domain; a
+testnet signature verifying on no other network); `tests/node_lifecycle.rs`
+(the client reaching a testnet node only with `--network test`).
+
+**Rehearsal.** `scripts/rehearsal.sh` runs five nodes from empty data
+directories, on regtest so CI can (the testnet's real PoW takes minutes
+per block): a seed and three nodes bootstrapping from it; a late joiner
+syncing (time reported); payment 1 relayed and mined by another node; the
+seed stopped, the rest still relaying and mining; a partition into two
+mining sides, payment 2 confirmed on the lighter one; rejoining, every
+node converging on the heavier side's tip and UTXO digest, payment 2
+returned to the pool, relayed and mined again, and the payee's balance
+holding both payments. It reports each node's peak memory and
+verification-cache sizes (`getinfo` now reports `utxo_digest` and
+`verification_caches`). CI runs it. On hosted testnet nodes, the runbook is
+the same sequence, mining with `--mine-to`.
 
 ## 6. Migrating BTC value: claim proofs **[in progress]**
 

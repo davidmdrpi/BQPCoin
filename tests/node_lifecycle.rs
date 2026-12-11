@@ -458,3 +458,30 @@ fn a_mining_node_answers_and_stops_cleanly() {
     assert!(wait_exit(&mut child).success());
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A testnet node: the client reaches it with `--network test` only.
+#[test]
+fn the_client_talks_to_a_testnet_node_only_as_testnet() {
+    let d = dir("testnet");
+    let (mut child, rpc) = spawn_with(&d, &["--network", "test", "--no-default-seeds"]);
+    let info = call(&d, &rpc, "getinfo", json!([]));
+    assert_eq!(info["network"], "bqpcoin-testnet-1");
+    assert_eq!(info["chain_id"], Params::testnet().chain_id().to_hex());
+    let (ok, err) = client(&d, &["rpc", "getblockcount", "--network", "test"]);
+    assert!(ok, "{err}");
+    for other in [
+        &[][..],
+        &["--network", "main"][..],
+        &["--network", "regtest"][..],
+    ] {
+        let args: Vec<&str> = ["wallet", "info"].iter().chain(other).copied().collect();
+        let (ok, err) = client(&d, &args);
+        assert!(
+            !ok && err.contains("is on \"bqpcoin-testnet-1\""),
+            "{other:?}: {err}"
+        );
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}

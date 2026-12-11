@@ -15,7 +15,7 @@ use crate::tx::{Amount, COIN};
 ///     replacing v3's, which no network ever activated.
 /// v5: the LMS/SLH-DSA hybrid scheme, and the used one-time leaf set.
 /// v6: spending policies (multisig, timelocks, hashlocks in a MAST).
-pub const CONSENSUS_RULES_VERSION: u32 = 6;
+pub const CONSENSUS_RULES_VERSION: u32 = 7;
 
 /// The default ceiling on a claim's proof. The default-profile claim
 /// proofs measure about 0.66-0.85 MB, so this leaves room without letting
@@ -172,6 +172,35 @@ impl Params {
         }
     }
 
+    /// The public test network: mainnet's rules (the same spendable
+    /// schemes, the full memory-hard PoW, P2P identities, handshake work
+    /// and coinbase maturity), under its own name, genesis and port, so
+    /// nothing signed on it is valid on mainnet or after a reset.
+    ///
+    /// Differences from mainnet, all for a small, changing set of miners:
+    /// retargets every 144 blocks (about a day) rather than 2,016, and the
+    /// PoW floor sits 2^8 below the launch difficulty rather than 2^4.
+    ///
+    /// **Reset:** bump the generation in the name (`bqpcoin-testnet-2`) and
+    /// set a new `genesis_time`. The chain ID commits to both, so the
+    /// signing domain changes either way.
+    pub fn testnet() -> Self {
+        let main = Params::mainnet();
+        Params {
+            network: "bqpcoin-testnet-1",
+            retarget_interval: 144,
+            pow_limit: u128::MAX >> (MAINNET_LAUNCH_EVALS_PER_BLOCK_LOG2 - 8),
+            genesis_target: u128::MAX >> MAINNET_LAUNCH_EVALS_PER_BLOCK_LOG2,
+            genesis_time: 1_796_083_200, // 2026-12-01T00:00:00Z
+            default_port: 19333,
+            // No snapshot: BTC claims stay disabled.
+            snapshot_root: None,
+            // Empty until hosted testnet nodes exist.
+            default_seeds: &[],
+            ..main
+        }
+    }
+
     /// Local regression-test parameters: trivial PoW, fast maturity, and
     /// the fast 128f scheme allowed so tests run quickly.
     pub fn regtest() -> Self {
@@ -204,10 +233,30 @@ impl Params {
         }
     }
 
-    /// Bound into every signature so signatures cannot be replayed across
-    /// networks or forks with different parameters.
+    /// Bound into every signature (and the mempool file, wallets' partial
+    /// transactions and the P2P handshake), so a signature can't be
+    /// replayed on another chain. It commits to the network's name **and
+    /// its genesis block** (time, target and message): a network reset
+    /// with a new genesis gets a new signing domain even under the same
+    /// name, so a payment signed before the reset can't spend the same
+    /// output after it.
     pub fn chain_id(&self) -> Hash512 {
-        tagged_hash("BQPCOIN/chain-id/v1", &[self.network.as_bytes()])
+        let genesis = crate::chain::genesis_block(self).hash();
+        tagged_hash(
+            "BQPCOIN/chain-id/v2",
+            &[self.network.as_bytes(), genesis.as_bytes()],
+        )
+    }
+
+    /// The parameters of a network by its CLI name: `main`, `test` (or
+    /// `testnet`) or `regtest`.
+    pub fn by_name(name: &str) -> Option<Params> {
+        match name {
+            "main" | "mainnet" => Some(Params::mainnet()),
+            "test" | "testnet" => Some(Params::testnet()),
+            "regtest" => Some(Params::regtest()),
+            _ => None,
+        }
     }
 
     /// What peers must share to talk: the chain and every consensus rule

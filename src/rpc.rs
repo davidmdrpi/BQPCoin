@@ -669,15 +669,18 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
         "getblockcount" => Ok(json!(node.tip().0)),
         "getinfo" => {
             let (height, tip) = node.tip();
-            let (chain_id, network, snapshot, mempool, mempool_bytes) = node.with_state(|s| {
-                (
-                    *s.chain.chain_id(),
-                    s.chain.params().network,
-                    s.chain.params().snapshot_root,
-                    s.mempool.len(),
-                    s.mempool.bytes(),
-                )
-            });
+            let (chain_id, network, snapshot, mempool, mempool_bytes, utxo_digest, caches) = node
+                .with_state(|s| {
+                    (
+                        *s.chain.chain_id(),
+                        s.chain.params().network,
+                        s.chain.params().snapshot_root,
+                        s.mempool.len(),
+                        s.mempool.bytes(),
+                        s.chain.utxo_digest(),
+                        s.chain.cache_sizes(),
+                    )
+                });
             let w = wallet();
             Ok(json!({
                 "network": network,
@@ -688,6 +691,12 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
                 "peers": node.peers().len(),
                 "mempool": mempool,
                 "mempool_bytes": mempool_bytes,
+                "utxo_digest": utxo_digest.to_hex(),
+                "verification_caches": {
+                    "signatures": caches.0,
+                    "claims": caches.1,
+                    "pow": caches.2,
+                },
                 "node_id": node.node_id().to_string(),
                 "wallet": w.loaded.as_ref().map(|(_, w)| json!({"locked": w.is_locked()})),
             }))

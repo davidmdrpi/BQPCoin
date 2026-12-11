@@ -303,3 +303,67 @@ fn a_receiver_far_behind_gets_the_payment_after_catching_up() {
     drop(a);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A block on `prev` (in the node's chain) with only a coinbase.
+fn empty_block_on(n: &Node, prev: Hash512, tag: u64) -> Block {
+    n.with_state(|s| {
+        let chain = &s.chain;
+        let height = chain.height_of(&prev).unwrap() + 1;
+        let reward = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"rival").address();
+        let cb = Transaction::coinbase(
+            height,
+            vec![TxOut {
+                value: chain.params().subsidy(height),
+                address: reward,
+            }],
+        );
+        let mut b = Block {
+            header: BlockHeader {
+                version: 1,
+                prev,
+                merkle_root: bqpcoin::block::merkle_root(&[cb.wtxid()]),
+                // After its parent (mined at the clock), never too old.
+                time: chain.block(&prev).unwrap().header.time + 1 + tag,
+                target: chain.expected_target(&prev),
+                nonce: 0,
+            },
+            txs: vec![cb],
+        };
+        miner::mine(&mut b, &chain.params().pow, 1 << 20).unwrap();
+        b
+    })
+}
+
+/// A payment confirmed only on a branch that a reorganisation abandons
+/// goes back into the pool (and is announced), so it is mined again on the
+/// winning branch rather than lost.
+#[test]
+fn a_reorg_returns_the_losing_branchs_payments_to_the_pool() {
+    let n = node("reorg-back", None);
+    let w = Wallet::from_seed([11; 64], SigScheme::SlhDsaShake128f);
+    let payee = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"payee").address();
+    for _ in 0..3 {
+        n.mine_block(w.primary_address()).unwrap();
+    }
+    let fork = n.tip().1;
+    let tx = n
+        .with_state(|s| w.pay(&s.chain, payee, COIN, 1_000))
+        .unwrap();
+    let txid = n.submit_tx(tx).unwrap();
+    n.mine_block(w.primary_address()).unwrap();
+    assert!(n.with_state(|s| s.mempool.is_empty()), "confirmed");
+    // A heavier branch without it, from the fork point.
+    let r1 = empty_block_on(&n, fork, 1);
+    n.submit_block(r1.clone()).unwrap();
+    let r2 = empty_block_on(&n, r1.hash(), 1);
+    n.submit_block(r2.clone()).unwrap();
+    assert_eq!(n.tip().1, r2.hash(), "reorganised");
+    assert!(
+        n.with_state(|s| s.mempool.contains(&txid)),
+        "back in the pool"
+    );
+    // Mined again on the winning branch.
+    let h = n.mine_block(w.primary_address()).unwrap();
+    let block = n.with_state(|s| s.chain.block(&h)).unwrap();
+    assert!(block.txs.iter().any(|t| t.txid() == txid));
+}

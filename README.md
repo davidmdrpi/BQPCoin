@@ -206,7 +206,7 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `src/tx.rs` | Transactions, txid/wtxid, sighash |
 | `src/block.rs` | Headers, target/work, Merkle roots and proofs |
 | `src/pow.rs` | SeqMem-SHAKE sequential-memory proof-of-work |
-| `src/params.rs` | Mainnet / regtest consensus parameters, subsidy, retarget |
+| `src/params.rs` | Mainnet / testnet / regtest consensus parameters, subsidy, retarget |
 | `src/chain.rs` | Block index, full validation, UTXO set, reorgs, atomic commits |
 | `src/store.rs` | Storage: `MemStore`, and `DiskStore` (redb, ACID) for bodies, index, UTXOs and undo |
 | `src/mempool.rs` | Fee-rate-ordered transaction pool |
@@ -243,6 +243,7 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `tests/mempool.rs` | The mempool file and budget: round trip in order, transactions invalid since saving skipped, bad files refused whole, eviction by fee rate |
 | `tests/node_mempool.rs` | A restarted node reloading its pool and announcing it to a reconnecting peer; a damaged file ignored; peers that are behind, far behind or short of maturity still getting payments; more announced than remembered recovered with `GetPool` |
 | `tests/caches.rs` | Bounded verification caches: a mempool signature a hit in its block; tiny and disabled budgets verifying again with the same tips, reorgs and UTXO set |
+| `tests/testnet.rs` | The testnet: mainnet's rules under its own name, IDs and ports; a payment signed before a reset refused after it; no cross-network signatures |
 | `tests/node_mining.rs` | Mining stopped by shutdown or a stop request during an unfinished search, and moved onto a new tip that arrives mid-search |
 | `tests/node_lifecycle.rs` | The binary: `stop` and SIGTERM saving the pool for the next start; a node with its output closed keeps running; the seed choice (defaults, `--seed`, `--no-default-seeds`) reported |
 | `tests/rpc.rs` | The RPC: the cookie, errors, loopback only (server and client), unauthenticated bodies never read, the wallet's lock cycle (renewal needs the passphrase) and restart, payments in a row, the mainnet default scheme, restoring later addresses, rescanning after sync, a restored wallet's next address inside the next restore's gap, retrying a failed stateful creation, three nodes co-signing |
@@ -269,7 +270,10 @@ crash-safe persistent storage, and an encrypted, authenticated P2P network
 with header-first sync and peer discovery, and a wallet with an
 encrypted wallet file, a JSON-RPC interface and command-line clients.
 The seed plumbing exists (identity-pinned default seeds, used only as a
-fallback), but mainnet's list is empty until launch nodes exist.
+fallback), but mainnet's list is empty until launch nodes exist. A public
+testnet (`--network test`) runs mainnet's rules under its own name, genesis
+and signing domain, with BTC claims disabled on both; a multi-node
+rehearsal (`scripts/rehearsal.sh`) runs in CI.
 
 The P2P KEM crates (`frodo-kem-rs`, and `hqc-kem`, a release candidate)
 are pure Rust and unaudited. Their Fujisaki–Okamoto re-encryption checks use
