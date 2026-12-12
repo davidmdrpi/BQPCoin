@@ -4,7 +4,9 @@
 //! (select coins, check inputs, copy what signing needs), then sign, which
 //! is slow with hash-based keys, with the chain free, so blocks and mining
 //! go on meanwhile. Mempool admission revalidates the result. A test hook
-//! (`RpcServer::set_signing_hook`) pauses each method between the two.
+//! (`RpcServer::set_signing_hook`) pauses each method inside the wallet's
+//! signer, right before its first signature (after any one-time leaf is
+//! reserved).
 
 use bqpcoin::hash::from_hex;
 use bqpcoin::net::node::{Node, NodeConfig};
@@ -73,9 +75,19 @@ fn other(tag: &[u8]) -> Address {
 /// pay someone else (regtest maturity 2: at tip 3, only block 1's coinbase
 /// is spendable in block 4).
 fn funded(tag: &str) -> (Arc<Node>, Rpc, Address) {
+    funded_with(tag, None).0
+}
+
+/// [`funded`] with a scheme (`None`: the default), and the data directory.
+fn funded_with(tag: &str, scheme: Option<&str>) -> ((Arc<Node>, Rpc, Address), PathBuf) {
     let n = node(tag);
-    let r = Rpc::start(&n, &dir(tag));
-    let a = r.ok("createwallet", json!(["pass"]))["address"]
+    let d = dir(tag);
+    let r = Rpc::start(&n, &d);
+    let args = match scheme {
+        Some(s) => json!(["pass", s]),
+        None => json!(["pass"]),
+    };
+    let a = r.ok("createwallet", args)["address"]
         .as_str()
         .unwrap()
         .to_string();
@@ -84,7 +96,7 @@ fn funded(tag: &str) -> (Arc<Node>, Rpc, Address) {
     n.mine_block(a).unwrap();
     n.mine_block(other(b"miner")).unwrap();
     n.mine_block(other(b"miner")).unwrap();
-    (n, r, a)
+    ((n, r, a), d)
 }
 
 /// A hook that reports each pause on the returned receiver, then waits for
@@ -174,6 +186,67 @@ fn a_payment_whose_input_was_spent_while_signing_is_refused() {
             .unwrap()
             .is_empty()
     );
+}
+
+/// A hybrid wallet with signing state: `send` reserves one-time leaf 0
+/// and pauses right before signing with it; meanwhile the coin is spent
+/// elsewhere and confirmed. The payment is refused on submission, and
+/// leaf 0 stays consumed: the next payment signs with leaf 1.
+#[test]
+fn a_hybrid_payment_refused_after_signing_keeps_its_leaf_consumed() {
+    let ((n, r, _), d) = funded_with("hybrid-spent", Some("hybrid"));
+    let seed: [u8; 64] = from_hex(r.ok("dumpseed", json!([])).as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    // The same keys without signing state: it signs with the fallback.
+    let twin = Wallet::from_seed(seed, SigScheme::LmsShake192Hybrid);
+    let key = twin.primary_key_id();
+    let state =
+        bqpcoin::signing_state::SigningState::open(&d.join(rpc::SIGNING_STATE_FILE)).unwrap();
+    assert_eq!(state.next_leaf(&key).unwrap(), 0);
+    let (paused, release) = pausing(&r);
+    let r = Arc::new(r);
+    let rr = r.clone();
+    let to = other(b"payee").to_string();
+    let send = std::thread::spawn(move || rr.call("send", json!([to, COIN, 2_000])));
+    paused.recv_timeout(Duration::from_secs(60)).unwrap();
+    assert_eq!(state.next_leaf(&key).unwrap(), 1, "leaf 0 reserved first");
+    assert!(
+        lock_wait(&n, Duration::from_secs(5)).is_some(),
+        "chain free"
+    );
+    let conflict = n
+        .with_state(|s| twin.pay(&s.chain, other(b"elsewhere"), 2 * COIN, 2_000))
+        .unwrap();
+    n.submit_tx(conflict).unwrap();
+    n.mine_block(other(b"miner")).unwrap();
+    release.send(()).unwrap();
+    let e = send.join().unwrap().expect_err("refused");
+    assert_eq!(e.code, codes::REJECTED, "{e:?}");
+    assert_eq!(state.next_leaf(&key).unwrap(), 1, "leaf 0 stays consumed");
+    // The change from the confirmed conflict went to the twin's own
+    // address, the same wallet's: the next payment signs with leaf 1.
+    for _ in 0..2 {
+        n.mine_block(other(b"miner")).unwrap();
+    }
+    r.server.set_signing_hook(None);
+    let txid = r.ok("send", json!([other(b"payee").to_string(), COIN, 2_000]));
+    let tx = n
+        .with_state(|s| {
+            s.mempool
+                .get(&Hash512::from_hex(txid.as_str().unwrap()).unwrap())
+                .cloned()
+        })
+        .expect("in the pool");
+    let sig = tx.inputs[0].witness.key().unwrap().1;
+    assert_eq!(
+        sig.len(),
+        SigScheme::LmsShake192Hybrid
+            .one_time_signature_len()
+            .unwrap()
+    );
+    assert_eq!(state.next_leaf(&key).unwrap(), 2, "it used leaf 1");
 }
 
 /// `sweeppolicy` and `partialsign` also sign with the chain free.

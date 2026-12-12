@@ -480,10 +480,18 @@ are clients of it.
 * **Signing without the chain.** `send`, `sweeppolicy` and
   `partialsign` hold the node's chain lock only to draft: select the
   coins (or check a partial's inputs against the chain), lay the
-  transaction out and copy what signing needs (`ChainSnapshot`: the
-  chain ID, the block template budget, and which one-time leaves the
-  chain records for each stateful key the signing may use; a key it
-  didn't read signs with its fallback). The signatures, slow with
+  transaction out and copy what signing needs (`ChainSnapshot`, bound to
+  the wallet that took it: the chain ID, the block template budget, and,
+  for each stateful key the signing may use, which of the leaves it could
+  take next the chain records). Without signing state no leaf is read and
+  stateful keys sign with their fallback; with it, a key reads from its
+  next leaf until it has as many unrecorded leaves as it could use,
+  usually one lookup per signature (48 µs per hybrid key, against 0.46 ms
+  for its whole tree). A leaf outside what was read, as when another
+  instance reserved meanwhile, is never signed with: it stays consumed
+  and the signature falls back. The drafts are crate-private and carry
+  the partial transaction they checked, so the transaction signed is the
+  one checked, by the wallet that checked it. The signatures, slow with
   hash-based keys, are then made with the chain free, so blocks arrive
   and the miner works meanwhile; the wallet stays held throughout, so
   payments are still made one at a time. Admission checks the result

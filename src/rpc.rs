@@ -239,13 +239,12 @@ struct Ctx {
     /// would otherwise wait for their timeout).
     streams: Mutex<std::collections::HashMap<u64, TcpStream>>,
     next_stream: std::sync::atomic::AtomicU64,
-    /// Tests only: called after a signing method has released the chain
-    /// and before it signs ([`RpcServer::set_signing_hook`]).
+    /// Tests only: run by each signing method right before its first
+    /// signature ([`RpcServer::set_signing_hook`]).
     signing_hook: Mutex<Option<SigningHook>>,
 }
 
-/// See [`RpcServer::set_signing_hook`].
-pub type SigningHook = Arc<dyn Fn() + Send + Sync>;
+pub use crate::wallet::SigningHook;
 
 /// A running JSON-RPC server; stops when shut down or dropped.
 pub struct RpcServer {
@@ -258,8 +257,9 @@ pub struct RpcServer {
 
 impl RpcServer {
     /// For tests: run `hook` in each signing method (`send`, `sweeppolicy`,
-    /// `partialsign`) between releasing the chain and signing, so a test
-    /// can pause signing and show the chain is free meanwhile.
+    /// `partialsign`) inside the wallet's signer, right before its first
+    /// signature (after any one-time leaf is reserved), so a test can pause
+    /// signing there and show the chain is free meanwhile.
     #[doc(hidden)]
     pub fn set_signing_hook(&self, hook: Option<SigningHook>) {
         *self.ctx.signing_hook.lock().unwrap() = hook;
@@ -988,10 +988,10 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
             // and mining go on meanwhile, and admission revalidates.
             let w = wallet();
             let wallet = w.get()?;
-            let draft = node.with_state(|s| {
+            let mut draft = node.with_state(|s| {
                 wallet.draft_payment(&s.chain, &|op| s.mempool.spends(op), to, amount, fee)
             })?;
-            before_signing(ctx);
+            draft.set_hook(signing_hook(ctx));
             let tx = wallet.sign_payment(draft)?;
             submit(node, tx)
         }
@@ -1080,9 +1080,9 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
                     "a pending transaction already spends it",
                 ));
             }
-            let (ptx, snap) = node.with_state(|s| wallet.draft_sweep(&s.chain, op, to, fee))?;
-            before_signing(ctx);
-            let tx = wallet.finish_sweep(&snap, ptx)?;
+            let mut draft = node.with_state(|s| wallet.draft_sweep(&s.chain, op, to, fee))?;
+            draft.set_hook(signing_hook(ctx));
+            let tx = wallet.finish_sweep(draft)?;
             submit(node, tx)
         }
         "partialcreate" => {
@@ -1111,12 +1111,12 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
             Ok(json!(to_hex(&ptx.to_bytes())))
         }
         "partialsign" => {
-            let mut ptx = partial(p.str(0, "partial")?)?;
+            let ptx = partial(p.str(0, "partial")?)?;
             let w = wallet();
             let wallet = w.get()?;
-            let snap = node.with_state(|s| wallet.prepare_partial(&s.chain, &ptx))?;
-            before_signing(ctx);
-            let added = wallet.sign_partial_with(&snap, &mut ptx)?;
+            let mut draft = node.with_state(|s| wallet.prepare_partial(&s.chain, ptx))?;
+            draft.set_hook(signing_hook(ctx));
+            let (ptx, added) = wallet.sign_partial_draft(draft)?;
             Ok(
                 json!({"hex": to_hex(&ptx.to_bytes()), "added": added, "complete": ptx.is_complete()}),
             )
@@ -1223,11 +1223,8 @@ fn discover(node: &Node, wallet: &mut Wallet, keys: u32) -> Result<u32, RpcError
 }
 
 /// The tests' signing hook, if one is set.
-fn before_signing(ctx: &Ctx) {
-    let hook = ctx.signing_hook.lock().unwrap().clone();
-    if let Some(h) = hook {
-        h();
-    }
+fn signing_hook(ctx: &Ctx) -> Option<SigningHook> {
+    ctx.signing_hook.lock().unwrap().clone()
 }
 
 fn submit(node: &Node, tx: Transaction) -> Result<Value, RpcError> {
