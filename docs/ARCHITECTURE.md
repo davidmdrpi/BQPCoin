@@ -1436,31 +1436,37 @@ back when serving peers or disconnecting blocks during a reorg.
 
 **At scale.** Measured by `tests/scale.rs` (ignored; release build, one
 million UTXOs from ten 100,000-output coinbases, each to its own address,
-on this development container; "peak" is the most allocated at once on
-top of what was live before):
+on this development container). Memory comes from a counting allocator
+that passes every call, `realloc` included, straight to the system
+allocator; "peak" is the most allocated at once on top of what was live
+before. Times are from a run with the counting switched off
+(`BQPCOIN_SCALE_NO_COUNT`).
 
 | | 100,000 UTXOs | 1,000,000 UTXOs |
 |---|---:|---:|
 | Database on disk | 48 MiB | 514 MiB |
-| Live heap with the chain loaded | 19 MiB | 306 MiB |
-| Restart (`Chain::open`) | 70 ms, peak +42 MiB | 1.06 s, peak +531 MiB |
-| `utxo_digest` | 91 ms, peak +1.5 MiB | 0.82 s, peak +15 MiB |
-| `funded_addresses` | 13 ms, peak +8 MiB | 0.39 s, peak +130 MiB |
-| One new block on top | 11 ms | 9 ms |
+| Held by the open chain (right after `Chain::open`) | 42 MiB | 531 MiB |
+| Left once the store is closed (UTXO set, index) | 19 MiB | 306 MiB |
+| Restart (`Chain::open`) | 59 ms, peak +42 MiB | 0.91–0.97 s, peak +531 MiB |
+| `utxo_digest` | 56 ms, peak +1.5 MiB | 0.72 s, peak +15 MiB |
+| `utxo_digest`, encoding the set first (before) | 70 ms, peak +17.5 MiB | 1.04 s, peak +271 MiB |
+| `funded_addresses` | 12 ms, peak +8 MiB | 0.28 s, peak +130 MiB |
+| One new block on top | 5 ms | 7 ms |
 
 * **The UTXO digest streams the set.** It sorts references to the
   entries (16 bytes each) and feeds their 145-byte encodings into the
   sponge in runs of 32 from a stack buffer (`hash::TaggedHasher`), never
-  building the whole encoding. Encoding first, as it used to, takes
-  1.17 s and peaks at +399 MiB at a million UTXOs. The digest is
-  unchanged: a test pins it to the buffered version
-  (`Chain::utxo_digest_reference`).
+  building the whole encoding. The digest is unchanged: tests pin it to
+  the buffered version (`Chain::utxo_digest_reference`), on coinbases,
+  on a payment's outputs, after a restart and after a reorg's undo.
 * **Restart loads the set once.** The store reads the UTXO table into a
   map sized from its row count and hands it to the chain by move. Before,
   it read the rows into a growing list and the chain copied that into a
-  map, peaking at +683 MiB at a million.
+  map: at a million UTXOs that peaked at +683 MiB to end up holding the
+  same 531 MiB. Inserting while reading is a little slower, 0.91–0.97 s
+  against 0.77–0.82 s, a cost paid once per restart.
 * **The digest is a diagnostic.** `gettxoutsetinfo` holds the chain lock
-  while it computes the digest, about 0.8 s at a million UTXOs, so blocks
+  while it computes the digest, about 0.7 s at a million UTXOs, so blocks
   wait that long. Hashing a copy instead would mean copying about 300 MiB
   first. It is never called on a node's own schedule, only on request.
 
@@ -2542,8 +2548,9 @@ path. That is a policy outcome for the snapshot **[decision]**.
 7. **Further eclipse resistance** (§5b): mainnet seed entries (at launch), Tor and I2P
    addresses, and protecting outbound slots against stale-tip peers.
 8. **Storage scaling.** The UTXO set and block index are held fully in
-   memory and loaded at start-up (§5a): about 306 MiB and one second for a
-   million UTXOs (§5a, "At scale"). Well beyond that, the UTXO set should
+   memory and loaded at start-up (§5a): at a million UTXOs the open chain
+   holds about 531 MiB, 306 MiB of it the UTXO set and index, and restarts
+   in about a second (§5a, "At scale"). Well beyond that, the UTXO set should
    move to an on-disk table with an in-memory cache. Block pruning is also
    not yet supported.
 9. **Independent review of the KEM crates,** including constant-time
