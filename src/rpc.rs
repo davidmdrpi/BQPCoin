@@ -326,7 +326,11 @@ impl RpcServer {
             .unwrap_or_else(|e| e.into_inner())
             .values()
         {
-            let _ = s.shutdown(std::net::Shutdown::Both);
+            // The read half only: a connection waiting for its request
+            // sees the end and closes, while one whose request is being
+            // answered (a generatetoaddress ending with "shutting down",
+            // say) can still write that answer.
+            let _ = s.shutdown(std::net::Shutdown::Read);
         }
         let deadline = Instant::now() + Duration::from_secs(10);
         while self.ctx.connections.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
