@@ -815,10 +815,16 @@ from the configured parameters):
 | 15 | 0.044 | 52 | 0.995 | 1.000 | 0.964 |
 | 16 | 0.088 | 26 | 0.543 | 0.543 | 0.811 |
 | **17** (mainnet) | **0.176** | 12 | **0.145** | 0.145 | **0.565** |
-| 18 | 0.352 | 6 | 0.041 | 0.041 | 0.341 |
+| 18 | 0.352 | 6 | 0.041 | 0.041 | 0.340 |
 
-Below 2^16 both probabilities approach 1 in a single window, so the
-window no longer separates them; it says nothing about rates there.
+Below 2^16 the **best-stop** quantum probability and the classical one
+both approach 1 in a single window, so the window no longer separates
+them; it says nothing about rates there. The two quantum columns differ
+because Grover overshoots: using every iteration that fits can land past
+a peak. At k = 14, all 104 iterations give 0.015, while stopping at 50
+gives 0.99995. The best stop compares every reachable peak (a later one
+can fall closer to an integer than the first), and the core counts only
+evaluations it completes in the window (1,704 at k = 18, not 1,704.5).
 
 **Decision: keep M = R = 2^17, provisionally.** In one fixed window at
 launch difficulty, an optimistic machine of 1.3×10^8 logical qubits has

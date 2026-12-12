@@ -185,10 +185,11 @@ pub fn estimate(p: &PowParams, a: &QuantumAssumptions, window_seconds: f64) -> Q
     }
 }
 
-/// Classical evaluations one core runs in a window, from a measured
-/// evaluation time.
+/// Classical evaluations one core completes in a window, from a measured
+/// evaluation time (whole evaluations only, like the quantum side's
+/// iterations).
 pub fn classical_evaluations_per_core(eval_seconds: f64, window_seconds: f64) -> f64 {
-    window_seconds / eval_seconds
+    (window_seconds / eval_seconds).floor()
 }
 
 /// The fraction of nonces meeting `target` (the leading 128 bits of the
@@ -208,22 +209,36 @@ pub fn grover_success(iterations: f64, p: f64) -> f64 {
 
 /// The best one-measurement probability a miner gets by stopping at any
 /// iteration count up to `max_iterations` (so overshoot never hurts it).
+///
+/// The probability peaks wherever (2I + 1)·θ is near π/2 + jπ, and a later
+/// peak can fall closer to an integer than the first, so every reachable
+/// peak's neighbouring integers are compared, with both endpoints.
 pub fn grover_best_success(max_iterations: f64, p: f64) -> f64 {
     let theta = p.sqrt().asin();
-    // The optimum is the I closest to π/(4θ) − 1/2.
-    let optimum = (std::f64::consts::FRAC_PI_4 / theta - 0.5).max(0.0);
-    let candidates = [optimum.floor(), optimum.ceil(), max_iterations];
-    candidates
-        .iter()
-        .filter(|i| **i <= max_iterations)
-        .map(|i| grover_success(*i, p))
-        .fold(grover_success(0.0, p), f64::max)
+    let max = max_iterations.floor().max(0.0);
+    let mut best = grover_success(0.0, p).max(grover_success(max, p));
+    let mut j = 0.0;
+    loop {
+        // The continuous peak: (2I + 1)θ = π/2 + jπ.
+        let peak = (std::f64::consts::FRAC_PI_2 + j * std::f64::consts::PI) / (2.0 * theta) - 0.5;
+        if peak.floor() > max {
+            break;
+        }
+        for i in [peak.floor(), peak.ceil()] {
+            if (0.0..=max).contains(&i) {
+                best = best.max(grover_success(i, p));
+            }
+        }
+        j += 1.0;
+    }
+    best
 }
 
 /// Probability that `trials` classical evaluations find at least one
-/// marked nonce: 1 − (1 − p)^trials.
+/// marked nonce: 1 − (1 − p)^trials. Only completed evaluations count, so
+/// a fractional count is floored.
 pub fn classical_success(trials: f64, p: f64) -> f64 {
-    -(trials * (-p).ln_1p()).exp_m1()
+    -(trials.floor().max(0.0) * (-p).ln_1p()).exp_m1()
 }
 
 /// Probability that no competing block arrives for `seconds`, if arrivals
@@ -393,6 +408,53 @@ mod tests {
         assert!(r15.quantum_best_success >= r15.quantum_success);
         assert!(r15.quantum_best_success > 0.9999);
         assert_eq!(r17.quantum_best_success, r17.quantum_success);
+    }
+
+    /// Exhaustive reference: the best over every integer count.
+    fn exhaustive_best(max: u32, p: f64) -> f64 {
+        (0..=max)
+            .map(|i| grover_success(i as f64, p))
+            .fold(0.0, f64::max)
+    }
+
+    /// A later peak can beat the first: at the testnet's PoW floor
+    /// (p = 1/16) with 12 iterations, I = 9 (0.99218) beats I = 3 (0.96132);
+    /// at launch difficulty with 416, I = 251 beats I = 50.
+    #[test]
+    fn the_best_stop_considers_every_reachable_peak() {
+        let b = grover_best_success(12.0, 1.0 / 16.0);
+        assert!((b - 0.99218186).abs() < 1e-7, "{b}");
+        assert_eq!(b, exhaustive_best(12, 1.0 / 16.0));
+        assert!(grover_success(251.0, P) > grover_success(50.0, P));
+        for (max, p) in [
+            (416, P),
+            (12, 1.0 / 16.0),
+            (3, 1.0 / 16.0),
+            (0, P),
+            (1000, 1.0 / 64.0),
+        ] {
+            assert_eq!(
+                grover_best_success(max as f64, p),
+                exhaustive_best(max, p),
+                "{max} {p}"
+            );
+        }
+    }
+
+    /// Only completed evaluations count: at M = R = 2^18, 600 / 0.352 =
+    /// 1,704.5, so 1,704 (0.340364); a window shorter than one evaluation
+    /// gives nothing.
+    #[test]
+    fn classical_trials_are_whole_evaluations() {
+        let n = classical_evaluations_per_core(0.352, 600.0);
+        assert_eq!(n, 1704.0);
+        assert!((classical_success(n, P) - 0.340364).abs() < 1e-6);
+        assert_eq!(classical_evaluations_per_core(0.176, 0.1), 0.0);
+        assert_eq!(
+            classical_success(classical_evaluations_per_core(0.176, 0.1), P),
+            0.0
+        );
+        assert_eq!(classical_success(0.9, P), 0.0);
     }
 
     #[test]
