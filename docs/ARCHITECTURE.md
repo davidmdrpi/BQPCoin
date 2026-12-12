@@ -726,35 +726,116 @@ SHAKE256 calls per evaluation, measured at **~176 ms on one x86 core**
      Doing that in superposition needs a QRAM over the full M × 512-bit
      scratchpad, used S times per oracle call.
 
-### Grover cost model (illustrative)
+### Grover cost model **[estimated]**
 
-Let *d_H* be the logical depth of one reversible SHAKE256 call, *q* the depth
-of one QRAM access, *t* the logical cycle time, and *T* = 600 s the block
-interval. One oracle call, including uncomputation, has depth roughly
+`src/pow_quantum.rs` models a quantum miner from published resource
+estimates, and `bqpcoin pow-quantum` prints it. Every input is an explicit
+assumption with its source, so the estimate can be re-run as figures
+improve.
 
-    D ≈ 2 · S · (d_H + q)
+**The oracle.** One evaluation runs all `M + R` calls reversibly, then
+undoes them:
+* **Two Keccak-f per call.** A fill or mix call absorbs a tag prefix
+  (about 20 bytes) and two 64-byte blocks, 148 bytes, more than
+  SHAKE256's 136-byte rate. So an evaluation is **524,291 sequential
+  permutations** on mainnet (counted exactly by
+  `keccak_calls_per_evaluation`), twice what one permutation per call
+  would suggest.
+* **Keccak-f cost:** T-depth 432 and T-count 5.07×10^5 per permutation,
+  derived from Amy, Di Matteo, Gheorghiu, Mosca, Parent and Schanck,
+  *Estimating the cost of generic quantum pre-image attacks on SHA-2 and
+  SHA-3* (SAC 2016, arXiv:1603.09383): their SHA3-256 Grover circuit's
+  totals (T-depth 2.31×10^41, T-count 2.71×10^44) over ⌊π/4·2^128⌋
+  iterations of one permutation and its inverse. 432 is 24 rounds × 18.
+* **Memory is quantum data.** Addresses depend on the state, and the mix
+  phase writes back, so the scratchpad depends on the superposed nonce. A
+  read-only lookup table (QROM, 4L − 4 T gates over L classical words;
+  Babbush et al., arXiv:1805.03662) does not apply: each access is a
+  controlled-swap network over all M blocks of 512 qubits, gates
+  proportional to M · 512 per access, depth proportional to log M. This
+  is the "active QRAM" Jaques and Rattew (*QRAM: a survey and critique*,
+  Quantum 9, 1922, 2025) argue gives no advantage over classical hardware
+  of the same size. A controlled swap is counted as 4 T, an optimistic
+  floor.
+* **Width.** The scratchpad (M · 512) plus every block the mix phase
+  overwrites, kept for reversibility (R · 512): **1.34×10^8 logical
+  qubits** on mainnet.
 
-so the number of Grover iterations that fit in a block interval is
-*I = T / (D·t)*. After *I* iterations, Grover has searched about (2I+1)²
-candidates' worth of probability.
+**Hardware.** *Projected:* Gidney and Ekerå's assumptions (*How to factor
+2048 bit RSA integers in 8 hours using 20 million noisy qubits*, 2019): a
+1 µs surface-code cycle and 10 µs reaction time, so 10 µs per layer of
+dependent T gates; about 1,500 physical qubits per logical. *Optimistic:*
+100× faster T layers (100 ns), a minimal swap tree, about 600 physical
+per logical.
 
-| Assumption | d_H + q | t | D·t | I per block | ≈ classical-equivalent evaluations | One CPU core per block |
-|---|---|---|---|---|---|---|
-| Conservative hardware | 120 | 1 µs | 63 s | ~9 | ~400 | ~3,400 |
-| Optimistic hardware | 50 | 100 ns | 2.6 s | ~230 | ~210,000 | ~3,400 |
+**What drives what.** Timing comes from the oracle's T-depth, which the
+Keccak-f permutations dominate: removing all memory-access depth shortens
+an optimistic iteration by under 2% (46.19 s to 45.30 s). The access
+network instead sets the T-count (gate supply) and the width (qubits),
+which the model reports but does not feed back into timing.
 
-Under conservative assumptions, one fault-tolerant quantum machine mines
-less than one CPU core. Under optimistic assumptions it equals about 60
-cores, still at enormous cost per machine. Two more effects work against the
-quantum miner:
+**How it is compared.** One quantum machine and one CPU core over the same
+**fixed window** (one 600 s target interval), at launch difficulty
+(1 nonce in 4,096), the quantum machine **measuring once**: its chance of
+a block is sin²((2I + 1)·asin √p) after I iterations (Boyer, Brassard,
+Høyer and Tapp, arXiv:quant-ph/9605034; it overshoots past the optimum, so
+the model also reports the best stopping point), and the core's is
+1 − (1 − p)^n after n evaluations. The (2I + 1)² "candidates' worth" is
+only a low-success approximation of the former, and is not used to
+compare.
 
-* **Grover isn't memoryless.** A new block arriving mid-run wastes the whole
-  run, while classical mining loses nothing.
-* **P quantum machines give only √P.**
+| Mainnet (M = R = 2^17), 600 s window | Projected | Optimistic |
+|---|---|---|
+| Oracle T-depth (compute + uncompute) | 4.7×10^8 | 4.6×10^8 |
+| Oracle T-count | 1.4×10^14 | 1.4×10^14 |
+| One Grover iteration | 4,708 s | 46 s |
+| Complete iterations in 600 s | **0** | 12 |
+| P(block), one measurement | 0.0002 (one guess) | 0.145 |
+| P(block), one CPU core (3,409 evaluations) | 0.565 | 0.565 |
+| Logical / physical qubits | 1.3×10^8 / 2.0×10^11 | 1.3×10^8 / 8.0×10^10 |
 
-**This is a cost argument, not a proof of zero advantage.** M and R should
-be re-tuned once there are credible resource estimates for reversible
-Keccak and QRAM. **[open]**
+A fixed window is not a block race. Real intervals vary: if competing
+blocks arrive exponentially with mean 600 s, a projected machine gets an
+uninterrupted 4,708 s for even one iteration about 0.039% of the time,
+before any check of success. A share of mined blocks needs a model of
+competing arrivals, when the miner measures, and restarts (Nerem and
+Gaur, *Blockchain: Research and Applications*, 2023,
+doi:10.1016/j.bcra.2023.100141, discuss why the measurement interval can
+differ from the mean block interval); that model is future work. The
+estimates are also generous to the quantum miner: they ignore
+magic-state supply (1.4×10^14 T gates per 46 s iteration) and the √P
+scaling of P machines.
+
+**Other sizes.** M = R = 2^k, optimistic hardware, the same window,
+target and single measurement (`bqpcoin pow-quantum` prints the sweep,
+from the configured parameters):
+
+| k | Verify (s) | Iterations | P(quantum) | P(quantum, best stop) | P(one core) |
+|---|---|---|---|---|---|
+| 15 | 0.044 | 52 | 0.995 | 1.000 | 0.964 |
+| 16 | 0.088 | 26 | 0.543 | 0.543 | 0.811 |
+| **17** (mainnet) | **0.176** | 12 | **0.145** | 0.145 | **0.565** |
+| 18 | 0.352 | 6 | 0.041 | 0.041 | 0.340 |
+
+Below 2^16 the **best-stop** quantum probability and the classical one
+both approach 1 in a single window, so the window no longer separates
+them; it says nothing about rates there. The two quantum columns differ
+because Grover overshoots: using every iteration that fits can land past
+a peak. At k = 14, all 104 iterations give 0.015, while stopping at 50
+gives 0.99995. The best stop compares every reachable peak (a later one
+can fall closer to an integer than the first), and the core counts only
+evaluations it completes in the window (1,704 at k = 18, not 1,704.5).
+
+**Decision: keep M = R = 2^17, provisionally.** In one fixed window at
+launch difficulty, an optimistic machine of 1.3×10^8 logical qubits has
+about a quarter of one core's chance of a block, and projected hardware
+completes no iteration at all. Going higher buys little and doubles every
+node's sync cost. This sets no floor below which the PoW becomes unsafe:
+that needs the block-race model above. The margin rests on the published
+Keccak-f costs, and the width and gate supply on fault-tolerant QRAM
+costing gates in proportion to its size; a cheap passive QRAM, which
+Jaques and Rattew judge unlikely, would change the latter. It remains a
+cost argument, not a proof of zero advantage.
 
 ### "AI fairness"
 
@@ -2257,8 +2338,13 @@ path. That is a policy outcome for the snapshot **[decision]**.
    viable as a block-wide uni-STARK over SLH-DSA (hundreds of GB of
    prover memory to break even). Throughput via signature size instead.
 4. **Constant-time FO transforms** for the KEMs with decryption failures (§5).
-5. **Concrete quantum resource estimates** for reversible Keccak and QRAM,
-   to set M and R from data rather than illustration (§4).
+5. **Concrete quantum resource estimates** for reversible Keccak and QRAM
+   (§4): estimated from published figures (`bqpcoin pow-quantum`), and
+   M = R = 2^17 kept provisionally. Still open: a block-race model
+   (competing arrivals, measurement timing, restarts) to turn fixed-window
+   probabilities into a share of blocks; tighter reversible-Keccak
+   circuits than the 2016 estimate; and fault-tolerant swap-network costs
+   from a full layout rather than a gate-count floor.
 6. **PoW verification cost vs. memory-hardness:** a light-verification mode
    would allow GiB-scale scratchpads (§4).
 7. **Further eclipse resistance** (§5b): mainnet seed entries (at launch), Tor and I2P

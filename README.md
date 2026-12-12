@@ -97,6 +97,10 @@ cargo run --release -- keygen
 cargo run --release -- pow-bench
 ```
 
+```bash
+cargo run --release -- pow-quantum
+```
+
 Run a small local network: two nodes, a payment between their wallets,
 and a restart. [`scripts/quickstart.sh`](scripts/quickstart.sh) runs
 exactly these steps from empty data directories, and CI runs it. Build
@@ -321,3 +325,11 @@ Details and status are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
    keys, absolute and relative timelocks and hashlocks; no script
    interpreter. Covers multisig, vaults, escrow and HTLC swaps.
 4. Re-tuning PoW parameters from concrete quantum resource estimates.
+   Estimated (`bqpcoin pow-quantum`, ARCHITECTURE §4): from published
+   reversible Keccak-f costs and the cost of addressing a quantum
+   scratchpad, a Grover miner for mainnet's PoW needs about 1.3×10^8
+   logical qubits. In one fixed 600 s window at launch difficulty, measuring
+   once, optimistic hardware finds a block with probability 0.145 against
+   one CPU core's 0.565, and projected hardware completes zero iterations
+   in 600 s. M = R = 2^17 is kept provisionally; a block-race model is
+   still to come.

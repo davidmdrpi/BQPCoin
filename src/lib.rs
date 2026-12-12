@@ -27,6 +27,7 @@ pub mod params;
 pub mod partial;
 pub mod policy;
 pub mod pow;
+pub mod pow_quantum;
 pub mod rpc;
 pub mod sigagg;
 pub mod signing_state;

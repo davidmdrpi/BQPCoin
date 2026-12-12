@@ -15,6 +15,7 @@ USAGE:
     bqpcoin keygen [--scheme 128f|128s|192s|256s|hybrid]
     bqpcoin params
     bqpcoin pow-bench [--evals N]
+    bqpcoin pow-quantum   (a Grover mining cost model for the PoW)
     bqpcoin node   [--network regtest|test|main] [--listen HOST:PORT]
                    [--connect [NODEID@]HOST:PORT]... [--seed [NODEID@]HOST:PORT]...
                    [--no-default-seeds] [--local-peers]
@@ -119,6 +120,7 @@ fn main() {
         Some("keygen") => keygen(scheme),
         Some("params") => params(),
         Some("pow-bench") => pow_bench(blocks.max(1)),
+        Some("pow-quantum") => pow_quantum(),
         _ => usage(),
     }
 }
@@ -282,6 +284,83 @@ fn pow_bench(evals: u32) {
         p.sequential_hashes(),
         per
     );
+}
+
+/// The quantum resource model (`pow_quantum`) for mainnet's PoW, and the
+/// trade-off as the PoW shrinks or grows. Everything is read from the
+/// configured parameters: the PoW size, the target spacing (the window)
+/// and the launch target (the marked fraction).
+fn pow_quantum() {
+    use bqpcoin::pow_quantum::*;
+    let params = Params::mainnet();
+    let main = params.pow;
+    let window = params.target_spacing_secs as f64;
+    let eval = bqpcoin::params::MAINNET_POW_EVAL_MS as f64 / 1000.0;
+    let p = marked_fraction(params.genesis_target);
+    let trials = classical_evaluations_per_core(eval, window);
+    println!(
+        "mainnet PoW: M = {}, R = {}, {} sequential Keccak-f per evaluation, {eval} s on one core",
+        main.memory_blocks,
+        main.rounds,
+        keccak_calls_per_evaluation(&main)
+    );
+    println!(
+        "launch target: 1 nonce in {:.0}; window: one {window} s block interval",
+        1.0 / p
+    );
+    println!(
+        "one core: {trials:.0} evaluations in the window, P(at least one block) = {:.4}\n",
+        classical_success(trials, p)
+    );
+    println!("Fixed window, one measurement (not a block race):");
+    for a in [
+        QuantumAssumptions::PROJECTED,
+        QuantumAssumptions::OPTIMISTIC,
+    ] {
+        let e = estimate(&main, &a, window);
+        println!("{}:", a.name);
+        println!(
+            "  one Grover iteration {:.1} s (T-depth {:.2e}, Keccak-dominated); {} complete in {window} s",
+            e.iteration_seconds, e.oracle_t_depth, e.iterations_in_window
+        );
+        println!(
+            "  P(block) = {:.4} after all of them, {:.4} at the best stopping point",
+            grover_success(e.iterations_in_window, p),
+            grover_best_success(e.iterations_in_window, p)
+        );
+        println!(
+            "  in a block race (exponential arrivals, mean {window} s): P(one iteration uninterrupted) = {:.2e}",
+            uninterrupted(e.iteration_seconds, window)
+        );
+        println!(
+            "  gate supply and width: T-count {:.2e} per oracle; {:.2e} logical qubits, {:.2e} physical\n",
+            e.oracle_t_count, e.logical_qubits, e.physical_qubits
+        );
+    }
+    let base = (main.memory_blocks.max(1) as f64).log2().round() as u32;
+    println!("M = R = 2^k, optimistic hardware, same window and target, one measurement:");
+    println!(
+        "   k   verify (s)   iterations   P(quantum)   P(quantum, best stop)   P(one core)   logical qubits"
+    );
+    for r in sweep(
+        &main,
+        eval,
+        window,
+        p,
+        &QuantumAssumptions::OPTIMISTIC,
+        base.saturating_sub(4)..=base + 3,
+    ) {
+        println!(
+            "  {:>2}   {:>10.4}   {:>10}   {:>10.4}   {:>21.4}   {:>11.4}   {:>14.2e}",
+            r.log2,
+            r.verify_seconds,
+            r.iterations,
+            r.quantum_success,
+            r.quantum_best_success,
+            r.classical_success,
+            r.logical_qubits
+        );
+    }
 }
 
 /// Write a line to standard output, ignoring a closed one: a node run in
