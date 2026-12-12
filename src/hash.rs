@@ -65,6 +65,34 @@ pub fn tagged_hash(tag: &str, parts: &[&[u8]]) -> Hash512 {
     Hash512(out)
 }
 
+/// [`tagged_hash`] fed incrementally: the same digest as `tagged_hash(tag,
+/// parts)` for parts given to [`Self::update`] in order, without
+/// concatenating them first, so a large state (the UTXO set) streams into
+/// the sponge with no buffer of its own.
+pub struct TaggedHasher(Shake256);
+
+impl TaggedHasher {
+    pub fn new(tag: &str) -> Self {
+        let mut h = Shake256::default();
+        let tag = tag.as_bytes();
+        assert!(tag.len() < 256, "domain tag too long");
+        h.update(&[tag.len() as u8]);
+        h.update(tag);
+        TaggedHasher(h)
+    }
+
+    pub fn update(&mut self, part: &[u8]) -> &mut Self {
+        self.0.update(part);
+        self
+    }
+
+    pub fn finalize(self) -> Hash512 {
+        let mut out = [0u8; HASH_LEN];
+        self.0.finalize_xof().read(&mut out);
+        Hash512(out)
+    }
+}
+
 /// Domain-separated SHAKE256 with arbitrary output length.
 pub fn tagged_xof(tag: &str, parts: &[&[u8]], out: &mut [u8]) {
     let mut h = Shake256::default();
@@ -100,6 +128,27 @@ pub fn from_hex(s: &str) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+
+    /// The streaming hasher is `tagged_hash` however its input is split.
+    #[test]
+    fn tagged_hasher_matches_tagged_hash() {
+        let data: Vec<u8> = (0..1000u32).map(|i| (i * 7) as u8).collect();
+        let whole = tagged_hash("BQPCOIN/test/v1", &[&data]);
+        for split in [0, 1, 135, 136, 137, 999, 1000] {
+            let mut h = TaggedHasher::new("BQPCOIN/test/v1");
+            h.update(&data[..split]).update(&data[split..]);
+            assert_eq!(h.finalize(), whole, "split at {split}");
+        }
+        let mut h = TaggedHasher::new("BQPCOIN/test/v1");
+        for b in &data {
+            h.update(std::slice::from_ref(b));
+        }
+        assert_eq!(h.finalize(), whole, "byte by byte");
+        assert_eq!(
+            TaggedHasher::new("BQPCOIN/empty/v1").finalize(),
+            tagged_hash("BQPCOIN/empty/v1", &[])
+        );
+    }
     use super::*;
 
     #[test]

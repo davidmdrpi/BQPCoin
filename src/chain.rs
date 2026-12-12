@@ -283,6 +283,11 @@ pub struct Chain {
     headers_prechecked: std::sync::atomic::AtomicU64,
 }
 
+/// One UTXO's encoding in the digest: outpoint (64-byte txid, 4-byte
+/// index), value (8), address (64), height (4), coinbase flag (1), the
+/// integers little-endian.
+const UTXO_DIGEST_ENTRY: usize = 64 + 4 + 8 + 64 + 4 + 1;
+
 impl Chain {
     /// An in-memory chain (nothing persists).
     ///
@@ -345,7 +350,7 @@ impl Chain {
             Some(snap) => {
                 chain.entries = snap.entries.into_iter().collect();
                 chain.active = snap.active;
-                chain.utxos = snap.utxos.into_iter().collect();
+                chain.utxos = snap.utxos;
                 chain.nullifiers = snap.nullifiers.into_iter().collect();
                 if snap.consensus != chain.params.consensus_digest() {
                     return Err(StoreError(
@@ -643,7 +648,44 @@ impl Chain {
     /// Order-independent digest of the full UTXO set: SHAKE256 over the
     /// entries sorted by outpoint. Lets two nodes, or one node before and
     /// after a restart, check that they agree on the ledger.
+    ///
+    /// The entries are sorted by reference (16 bytes each) and their 145
+    /// encoded bytes each stream into the sponge through a stack buffer: no
+    /// copy of the set's encoding (145 bytes per entry, about 138 MiB at a
+    /// million) is ever built. The digest is the same as
+    /// [`Self::utxo_digest_reference`]'s, which builds it.
     pub fn utxo_digest(&self) -> Hash512 {
+        let mut v: Vec<(&OutPoint, &UtxoEntry)> = self.utxos.iter().collect();
+        v.sort_unstable_by_key(|(op, _)| **op);
+        let mut h = crate::hash::TaggedHasher::new("BQPCOIN/utxo-digest/v1");
+        // A few entries at a time (4,640 bytes on the stack), so the sponge
+        // is fed in long runs rather than one call per entry.
+        const BATCH: usize = 32;
+        let mut buf = [0u8; UTXO_DIGEST_ENTRY * BATCH];
+        let mut used = 0;
+        for (op, u) in v {
+            let e = &mut buf[used..used + UTXO_DIGEST_ENTRY];
+            e[..64].copy_from_slice(op.txid.as_bytes());
+            e[64..68].copy_from_slice(&op.index.to_le_bytes());
+            e[68..76].copy_from_slice(&u.output.value.to_le_bytes());
+            e[76..140].copy_from_slice(u.output.address.0.as_bytes());
+            e[140..144].copy_from_slice(&u.height.to_le_bytes());
+            e[144] = u.coinbase as u8;
+            used += UTXO_DIGEST_ENTRY;
+            if used == buf.len() {
+                h.update(&buf);
+                used = 0;
+            }
+        }
+        h.update(&buf[..used]);
+        h.finalize()
+    }
+
+    /// [`Self::utxo_digest`] as it was first written: the whole set encoded
+    /// into one buffer, then hashed. For tests and measurements only,
+    /// pinning the streaming version to the same digest.
+    #[doc(hidden)]
+    pub fn utxo_digest_reference(&self) -> Hash512 {
         let mut v: Vec<_> = self.utxos.iter().collect();
         v.sort_by_key(|(op, _)| **op);
         let mut w = crate::encoding::Writer::new();
