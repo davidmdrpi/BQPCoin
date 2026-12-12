@@ -16,11 +16,11 @@ USAGE:
     bqpcoin params
     bqpcoin pow-bench [--evals N]
     bqpcoin pow-quantum   (a Grover mining cost model for the PoW)
-    bqpcoin node   [--network regtest|test|main] [--listen HOST:PORT]
+    bqpcoin node   [--network regtest|test|test-rehearsal|main] [--listen HOST:PORT]
                    [--connect [NODEID@]HOST:PORT]... [--seed [NODEID@]HOST:PORT]...
                    [--no-default-seeds] [--local-peers]
                    [--max-outbound N] [--datadir DIR] [--identity-seed TEXT]
-                   [--mine-to ADDRESS [--mine-every SECS]] [--verbose]
+                   [--mine-to ADDRESS [--mine-every SECS] [--mine-paused]] [--verbose]
                    [--rpc HOST:PORT] [--snapshot FILE]
 
     Wallet and co-signing (talk to a running node over its RPC; give the
@@ -437,6 +437,7 @@ fn run_node(args: &[String]) {
     let mut datadir: Option<std::path::PathBuf> = None;
     let mut mine_to: Option<Address> = None;
     let mut mine_every = 10u64;
+    let mut mine_paused = false;
     let mut verbose = false;
     let mut rpc_listen: Option<String> = None;
     let mut snapshot: Option<std::path::PathBuf> = None;
@@ -463,6 +464,7 @@ fn run_node(args: &[String]) {
             "--datadir" => datadir = Some(val().into()),
             "--mine-to" => mine_to = Some(Address::decode(&val()).unwrap_or_else(|| usage())),
             "--mine-every" => mine_every = val().parse().unwrap_or_else(|_| usage()),
+            "--mine-paused" => mine_paused = true,
             "--verbose" => verbose = true,
             "--rpc" => rpc_listen = Some(val()),
             "--snapshot" => snapshot = Some(val().into()),
@@ -589,28 +591,15 @@ fn run_node(args: &[String]) {
         }
     }
 
-    // --mine-to mines on its own thread, so the control loop below keeps
-    // answering a stop request during a search. The search itself checks
-    // for shutdown, and for a new tip, before every PoW evaluation.
-    let miner_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let mut miner = None;
+    // --mine-to mines on the node's own miner thread, so the control loop
+    // below keeps answering a stop request during a search. The search
+    // checks for shutdown, a new tip and a control change (`setmining`,
+    // `--mine-paused`) before every PoW evaluation.
+    if mine_paused && mine_to.is_none() {
+        arg_error("node: --mine-paused needs --mine-to".to_string());
+    }
     if let Some(to) = mine_to {
-        let node = node.clone();
-        let stop = miner_stop.clone();
-        miner = Some(std::thread::spawn(move || {
-            let stopped = || stop.load(std::sync::atomic::Ordering::SeqCst);
-            while !stopped() {
-                let t = Instant::now();
-                while !stopped() && t.elapsed() < Duration::from_secs(mine_every) {
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                match node.mine_block_until(to, &stopped) {
-                    Ok(_) => {}
-                    Err(bqpcoin::chain::ChainError::ShuttingDown) => break,
-                    Err(e) => warn!("mining failed: {e}"),
-                }
-            }
-        }));
+        node.start_miner(to, Duration::from_secs(mine_every), mine_paused);
     }
 
     let mut last_status = Instant::now() - Duration::from_secs(3600);
@@ -624,13 +613,10 @@ fn run_node(args: &[String]) {
             || rpc.as_ref().is_some_and(|r| r.stop_requested())
         {
             say!("stopping");
-            // The miner gives up within one PoW evaluation (or 100 ms of
-            // its wait between blocks); it is joined before the node stops,
-            // so nothing of it outlives the database.
-            miner_stop.store(true, std::sync::atomic::Ordering::SeqCst);
-            if let Some(m) = miner.take() {
-                let _ = m.join();
-            }
+            // The miner gives up within one PoW evaluation (or 20 ms of its
+            // wait between blocks); it is joined before the node stops, so
+            // nothing of it outlives the database.
+            node.stop_miner();
             if let Some(mut r) = rpc.take() {
                 r.shutdown();
             }

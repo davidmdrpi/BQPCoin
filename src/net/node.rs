@@ -655,6 +655,11 @@ struct Shared {
     tip_epoch: AtomicU64,
     /// The local miner's scratchpad, reused across blocks and templates.
     miner_scratch: Mutex<Option<crate::pow::Scratchpad>>,
+    /// The node's own miner ([`Node::start_miner`]): see [`MinerControl`].
+    miner_control: Mutex<MinerControl>,
+    /// Tests only: run by the node's own miner after a winning evaluation,
+    /// before it takes the control lock to submit.
+    miner_submit_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Per payout address: PoW evaluations run, and where that search last
     /// stopped (the header, with its next untried nonce). For diagnostics
     /// only: each search resumes from its own local copy. Bounded to the
@@ -745,7 +750,205 @@ fn load_anchors(path: &Path) -> Vec<PeerAddr> {
         .collect()
 }
 
+/// The node's own miner's controls (`setmining`, `--mine-paused`), under
+/// one lock. The miner holds it too, for its last check before submitting a
+/// block, the submission and counting the block against its budget: so once
+/// a change returns, the miner never submits or counts a block found before
+/// it. A paused miner's acknowledged height stays fixed.
+#[derive(Default)]
+struct MinerControl {
+    /// A miner was started ([`Node::start_miner`]).
+    attached: bool,
+    /// Set once, when the miner is stopped for good.
+    stopping: bool,
+    paused: bool,
+    /// Blocks left before the miner pauses itself; `None`: no limit.
+    left: Option<u64>,
+    /// Bumped by every change. A search runs under one run and gives up,
+    /// submitting nothing, as soon as it changes.
+    run: u64,
+}
+
 impl Shared {
+    /// [`Node::mine_block_until`]; `own` is the run of the node's own
+    /// miner ([`Node::start_miner`]), which submits only under the control
+    /// lock and while that run is current.
+    fn mine(
+        &self,
+        reward_to: Address,
+        stop: &dyn Fn() -> bool,
+        own: Option<u64>,
+    ) -> Result<Hash512, ChainError> {
+        let sh = self;
+        let mut scratch = sh.miner_scratch.lock().unwrap().take().unwrap_or_default();
+        let stopped = || stop() || sh.shutdown.load(Ordering::SeqCst);
+        // Where this search last stopped, kept local to it: another miner on
+        // the node (another payout) can't take it or overwrite it.
+        let mut resume: Option<BlockHeader> = None;
+        let res = loop {
+            if stopped() {
+                break Err(ChainError::ShuttingDown);
+            }
+            let epoch = sh.tip_epoch.load(Ordering::SeqCst);
+            let mut block = {
+                let st = sh.lock();
+                crate::miner::build_template(&st.chain, &st.mempool, reward_to, now_secs())
+            };
+            // Same header as where the last search stopped (same parent,
+            // transactions and timestamp): carry on from its next nonce.
+            if let Some(r) = resume.take()
+                && same_but_nonce(&r, &block.header)
+            {
+                block.header.nonce = r.nonce;
+            }
+            let built = Instant::now();
+            let refresh = sh.config.template_refresh;
+            let mut tried = 0u64;
+            let found =
+                crate::miner::mine_until(&mut block, &sh.config.params.pow, &mut scratch, || {
+                    // A refresh comes only after at least one nonce, so even
+                    // a zero interval makes progress.
+                    let give_up = stopped()
+                        || sh.tip_epoch.load(Ordering::SeqCst) != epoch
+                        || (tried > 0 && built.elapsed() >= refresh);
+                    if !give_up {
+                        tried += 1;
+                    }
+                    give_up
+                });
+            sh.miner_progress.lock().unwrap().record(
+                reward_to,
+                tried,
+                found.is_none().then(|| block.header.clone()),
+            );
+            if found.is_none() {
+                resume = Some(block.header.clone());
+                continue;
+            }
+            // A stop request or a new tip may have come during the winning
+            // evaluation: check again, and submit only onto the parent it
+            // was mined on, under the lock submission takes.
+            if stopped() {
+                break Err(ChainError::ShuttingDown);
+            }
+            let parent = block.header.prev;
+            let submitted = match own {
+                None => sh.submit_block_on(block, Some(parent), true),
+                Some(run) => {
+                    let hook = sh.miner_submit_hook.lock().unwrap().clone();
+                    if let Some(h) = hook {
+                        h();
+                    }
+                    // The node's own miner: the last check, the submission
+                    // and the budget count, all under the control lock, so
+                    // a pause or a new budget that has returned is never
+                    // overtaken by a block found before it.
+                    let mut c = sh.miner_control.lock().unwrap();
+                    if c.stopping || c.paused || c.run != run {
+                        break Err(ChainError::ShuttingDown);
+                    }
+                    let r = sh.submit_block_on(block, Some(parent), true);
+                    if let Ok(Some(_)) = r
+                        && let Some(n) = c.left.as_mut()
+                    {
+                        *n = n.saturating_sub(1);
+                        if *n == 0 {
+                            c.paused = true;
+                            c.run += 1;
+                        }
+                    }
+                    r
+                }
+            };
+            match submitted {
+                Ok(Some(h)) => break Ok(h),
+                Ok(None) => continue, // the tip moved: mine on the new one
+                Err(e) => break Err(e),
+            }
+        };
+        *sh.miner_scratch.lock().unwrap() = Some(scratch);
+        res
+    }
+
+    /// The node's own miner's loop ([`Node::start_miner`]). It ends only when
+    /// the miner is stopped or the node shuts down: a search given up for a
+    /// pause, a new budget or a resume simply starts over under the current
+    /// run.
+    fn run_miner(&self, reward_to: Address, every: Duration) {
+        let ending =
+            || self.shutdown.load(Ordering::SeqCst) || self.miner_control.lock().unwrap().stopping;
+        while !ending() {
+            let run = {
+                let c = self.miner_control.lock().unwrap();
+                (!c.paused).then_some(c.run)
+            };
+            let Some(run) = run else {
+                thread::sleep(Duration::from_millis(20));
+                continue;
+            };
+            let changed = || {
+                let c = self.miner_control.lock().unwrap();
+                c.stopping || c.paused || c.run != run
+            };
+            let t = Instant::now();
+            while !changed() && !ending() && t.elapsed() < every {
+                thread::sleep(Duration::from_millis(20).min(every));
+            }
+            if changed() {
+                continue;
+            }
+            match self.mine(reward_to, &changed, Some(run)) {
+                Ok(_) => {}
+                // Given up (a control change, or shutdown): the loop decides.
+                Err(ChainError::ShuttingDown) => {}
+                Err(e) => log!(self, "mining failed: {e}"),
+            }
+        }
+    }
+
+    /// See [`Node::submit_block`]: onto `parent` only, if given (`Ok(None)`
+    /// if the tip moved), its PoW already checked if `pow_checked`.
+    fn submit_block_on(
+        &self,
+        block: Block,
+        parent: Option<Hash512>,
+        pow_checked: bool,
+    ) -> Result<Option<Hash512>, ChainError> {
+        let hash = block.hash();
+        let header = block.header.clone();
+        let mut entered = vec![];
+        let res = {
+            let mut guard = self.lock();
+            let st = &mut *guard;
+            if self.shutdown.load(Ordering::SeqCst) {
+                return Err(ChainError::ShuttingDown);
+            }
+            if parent.is_some_and(|p| p != st.chain.tip()) {
+                return Ok(None);
+            }
+            if pow_checked {
+                st.chain.mark_pow_verified([hash]);
+            }
+            let r = st.chain.submit_block(block, Some(now_secs()))?;
+            if let Accepted::NewTip { .. } = r {
+                entered = st.on_new_tip();
+                self.tip_epoch.fetch_add(1, Ordering::SeqCst);
+                self.changed.notify_all();
+            }
+            r
+        };
+        if !entered.is_empty() {
+            for m in inv_tx_messages(&entered) {
+                self.broadcast_tx(&m, None);
+            }
+        }
+        if let Accepted::NewTip { height, .. } = res {
+            log!(self, "mined tip {height} {}…", &hash.to_hex()[..12]);
+            self.broadcast(&Message::Headers(vec![header]), None);
+        }
+        Ok(Some(hash))
+    }
+
     /// The identity pinned for `ep`: configured first, then the current
     /// seed-name answers.
     fn pin(&self, ep: &SocketAddr) -> Option<Address> {
@@ -2400,6 +2603,8 @@ pub struct Node {
     shared: Arc<Shared>,
     local_addr: Option<SocketAddr>,
     threads: Mutex<Vec<JoinHandle<()>>>,
+    /// The node's own miner's thread ([`Node::start_miner`]).
+    miner: Mutex<Option<JoinHandle<()>>>,
     mempool_loaded: Option<Result<crate::mempool::LoadReport, String>>,
 }
 
@@ -2487,6 +2692,8 @@ impl Node {
             shutdown: AtomicBool::new(false),
             tip_epoch: AtomicU64::new(0),
             miner_scratch: Mutex::new(None),
+            miner_control: Mutex::new(MinerControl::default()),
+            miner_submit_hook: Mutex::new(None),
             miner_progress: Mutex::new(MinerProgress::default()),
             pow_headers: AtomicU64::new(0),
             addrs: Mutex::new(book),
@@ -2542,6 +2749,7 @@ impl Node {
             shared,
             local_addr,
             threads: Mutex::new(threads),
+            miner: Mutex::new(None),
             mempool_loaded,
         })
     }
@@ -2696,67 +2904,7 @@ impl Node {
         reward_to: Address,
         stop: &dyn Fn() -> bool,
     ) -> Result<Hash512, ChainError> {
-        let sh = &self.shared;
-        let mut scratch = sh.miner_scratch.lock().unwrap().take().unwrap_or_default();
-        let stopped = || stop() || sh.shutdown.load(Ordering::SeqCst);
-        // Where this search last stopped, kept local to it: another miner on
-        // the node (another payout) can't take it or overwrite it.
-        let mut resume: Option<BlockHeader> = None;
-        let res = loop {
-            if stopped() {
-                break Err(ChainError::ShuttingDown);
-            }
-            let epoch = sh.tip_epoch.load(Ordering::SeqCst);
-            let mut block = {
-                let st = sh.lock();
-                crate::miner::build_template(&st.chain, &st.mempool, reward_to, now_secs())
-            };
-            // Same header as where the last search stopped (same parent,
-            // transactions and timestamp): carry on from its next nonce.
-            if let Some(r) = resume.take()
-                && same_but_nonce(&r, &block.header)
-            {
-                block.header.nonce = r.nonce;
-            }
-            let built = Instant::now();
-            let refresh = sh.config.template_refresh;
-            let mut tried = 0u64;
-            let found =
-                crate::miner::mine_until(&mut block, &sh.config.params.pow, &mut scratch, || {
-                    // A refresh comes only after at least one nonce, so even
-                    // a zero interval makes progress.
-                    let give_up = stopped()
-                        || sh.tip_epoch.load(Ordering::SeqCst) != epoch
-                        || (tried > 0 && built.elapsed() >= refresh);
-                    if !give_up {
-                        tried += 1;
-                    }
-                    give_up
-                });
-            sh.miner_progress.lock().unwrap().record(
-                reward_to,
-                tried,
-                found.is_none().then(|| block.header.clone()),
-            );
-            if found.is_none() {
-                resume = Some(block.header.clone());
-                continue;
-            }
-            // A stop request or a new tip may have come during the winning
-            // evaluation: check again, and submit only onto the parent it
-            // was mined on, under the lock submission takes.
-            if stopped() {
-                break Err(ChainError::ShuttingDown);
-            }
-            let parent = block.header.prev;
-            match self.submit_block_on(block, Some(parent), true) {
-                Ok(Some(h)) => break Ok(h),
-                Ok(None) => continue, // the tip moved: mine on the new one
-                Err(e) => break Err(e),
-            }
-        };
-        *sh.miner_scratch.lock().unwrap() = Some(scratch);
-        res
+        self.shared.mine(reward_to, stop, None)
     }
 
     /// For a payout address: PoW evaluations the local miner has run for
@@ -2765,6 +2913,96 @@ impl Node {
     #[doc(hidden)]
     pub fn mining_progress(&self, reward_to: &Address) -> (u64, Option<BlockHeader>) {
         self.shared.miner_progress.lock().unwrap().get(reward_to)
+    }
+
+    /// Start the node's own miner (`--mine-to`): a thread that mines to
+    /// `reward_to`, waiting `every` before each block, until the node shuts
+    /// down. `paused`: it starts paused (`--mine-paused`). Controlled by
+    /// [`Self::set_mining`] and [`Self::set_mining_blocks`]; one per node.
+    pub fn start_miner(&self, reward_to: Address, every: Duration, paused: bool) {
+        {
+            let mut c = self.shared.miner_control.lock().unwrap();
+            assert!(!c.attached, "one miner per node");
+            c.attached = true;
+            c.paused = paused;
+            c.run += 1;
+        }
+        let sh = self.shared.clone();
+        let t = thread::spawn(move || sh.run_miner(reward_to, every));
+        *self.miner.lock().unwrap() = Some(t);
+    }
+
+    /// Stop the node's own miner for good and wait for its thread: a search
+    /// gives up within one PoW evaluation, and nothing found is submitted.
+    pub fn stop_miner(&self) {
+        {
+            let mut c = self.shared.miner_control.lock().unwrap();
+            c.stopping = true;
+            c.run += 1;
+        }
+        if let Some(t) = self.miner.lock().unwrap().take() {
+            let _ = t.join();
+        }
+    }
+
+    /// Whether the node has its own miner ([`Self::start_miner`]).
+    pub fn has_miner(&self) -> bool {
+        self.shared.miner_control.lock().unwrap().attached
+    }
+
+    /// Pause (`false`) or resume (`true`) the node's own miner, without a
+    /// block limit, for an operator taking a checkpoint. When this returns,
+    /// the miner submits nothing more until resumed: a search under way
+    /// stops at its next evaluation, and a block it had already found is
+    /// dropped. Mining calls made directly (`mine_block`,
+    /// `generatetoaddress`) aren't affected.
+    /// Returns the state it set, `(paused, blocks_left)`, read under the
+    /// same lock.
+    pub fn set_mining(&self, enabled: bool) -> (bool, Option<u64>) {
+        let mut c = self.shared.miner_control.lock().unwrap();
+        c.paused = !enabled;
+        c.left = None;
+        c.run += 1;
+        (c.paused, c.left)
+    }
+
+    /// Resume the node's own miner for exactly `blocks` more blocks it
+    /// submits as new tips, then pause it (0: pause now), so a checkpoint
+    /// lands at a known height however fast blocks come. Only this node's
+    /// own blocks count: not peers', not searches given up, not a block
+    /// found before this call.
+    /// Returns the state it set, as [`Self::set_mining`] does.
+    pub fn set_mining_blocks(&self, blocks: u64) -> (bool, Option<u64>) {
+        let mut c = self.shared.miner_control.lock().unwrap();
+        c.paused = blocks == 0;
+        c.left = Some(blocks);
+        c.run += 1;
+        (c.paused, c.left)
+    }
+
+    /// The node's own miner's state, `(paused, blocks_left)`, from one read
+    /// of its controls, so the pair is one that existed (`blocks_left`:
+    /// blocks it may still find before pausing itself; `None`: no limit).
+    pub fn mining_status(&self) -> (bool, Option<u64>) {
+        let c = self.shared.miner_control.lock().unwrap();
+        (c.paused, c.left)
+    }
+
+    /// See [`Self::mining_status`].
+    pub fn mining_blocks_left(&self) -> Option<u64> {
+        self.mining_status().1
+    }
+
+    /// Whether the node's own miner is paused.
+    pub fn mining_paused(&self) -> bool {
+        self.mining_status().0
+    }
+
+    /// For tests: run `hook` in the node's own miner after each winning
+    /// evaluation, before it takes the control lock to submit.
+    #[doc(hidden)]
+    pub fn set_miner_submit_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.shared.miner_submit_hook.lock().unwrap() = hook;
     }
 
     /// Payout addresses the miner's diagnostics currently hold.
@@ -2791,39 +3029,7 @@ impl Node {
         parent: Option<Hash512>,
         pow_checked: bool,
     ) -> Result<Option<Hash512>, ChainError> {
-        let hash = block.hash();
-        let header = block.header.clone();
-        let mut entered = vec![];
-        let res = {
-            let mut guard = self.shared.lock();
-            let st = &mut *guard;
-            if self.shared.shutdown.load(Ordering::SeqCst) {
-                return Err(ChainError::ShuttingDown);
-            }
-            if parent.is_some_and(|p| p != st.chain.tip()) {
-                return Ok(None);
-            }
-            if pow_checked {
-                st.chain.mark_pow_verified([hash]);
-            }
-            let r = st.chain.submit_block(block, Some(now_secs()))?;
-            if let Accepted::NewTip { .. } = r {
-                entered = st.on_new_tip();
-                self.shared.tip_epoch.fetch_add(1, Ordering::SeqCst);
-                self.shared.changed.notify_all();
-            }
-            r
-        };
-        if !entered.is_empty() {
-            for m in inv_tx_messages(&entered) {
-                self.shared.broadcast_tx(&m, None);
-            }
-        }
-        if let Accepted::NewTip { height, .. } = res {
-            log!(self.shared, "mined tip {height} {}…", &hash.to_hex()[..12]);
-            self.shared.broadcast(&Message::Headers(vec![header]), None);
-        }
-        Ok(Some(hash))
+        self.shared.submit_block_on(block, parent, pow_checked)
     }
 
     /// Block until `pred` holds or `timeout` passes. Re-evaluated whenever
@@ -2857,6 +3063,7 @@ impl Node {
         if self.shared.shutdown.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
+        self.stop_miner();
         // Record the outbound peers as anchors before disconnecting.
         self.shared.save_peers();
         let ids: Vec<u64> = self.shared.peers.lock().unwrap().keys().copied().collect();

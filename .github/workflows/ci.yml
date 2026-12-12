@@ -25,6 +25,9 @@ jobs:
       # Five nodes: seed sync, a late joiner, losing the seed, a partition
       # and rejoining, converging with no confirmed balance lost.
       - run: scripts/rehearsal.sh
+      # The hosted testnet runbook under the testnet's rules (100-block
+      # maturity, the retarget at block 144) with a cheap PoW.
+      - run: scripts/testnet_rehearsal.sh
 
   # The oldest compiler Cargo.toml's rust-version promises, with the
   # committed lock file.
