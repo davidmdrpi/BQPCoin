@@ -153,10 +153,18 @@ fn reorg_after_restart_uses_stored_undo() {
         let pay = alice.pay(&c, bob.primary_address(), 20 * COIN, 0).unwrap();
         let old = extend(&mut c, vec![pay.clone()], alice.primary_address());
         assert_eq!(bob.balance(&c), 20 * COIN);
+        // The streaming UTXO digest equals the buffered reference with a
+        // payment's outputs (not coinbases) in the set.
+        assert_eq!(c.utxo_digest(), c.utxo_digest_reference());
         (fork, pay, old)
     };
 
     let mut c = open(&db);
+    assert_eq!(
+        c.utxo_digest(),
+        c.utxo_digest_reference(),
+        "after reopening"
+    );
     let b1 = block_on(&c, fork, vec![], bob.primary_address(), 1);
     assert_eq!(c.submit_block(b1.clone(), None), Ok(Accepted::SideBranch));
     let b2 = block_on(&c, b1.hash(), vec![], bob.primary_address(), 1);
@@ -171,6 +179,11 @@ fn reorg_after_restart_uses_stored_undo() {
     assert!(
         c.utxo(&pay.inputs[0].prev).is_some(),
         "spent coin restored from undo"
+    );
+    assert_eq!(
+        c.utxo_digest(),
+        c.utxo_digest_reference(),
+        "after the reorg"
     );
     let after = state(&c);
     drop(c);

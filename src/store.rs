@@ -22,7 +22,7 @@ use crate::crypto::Address;
 use crate::encoding::{DecodeError, Reader, Writer};
 use crate::hash::Hash512;
 use crate::tx::{OutPoint, TxOut};
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
@@ -139,7 +139,10 @@ impl Batch {
 pub struct Snapshot {
     pub entries: Vec<(Hash512, IndexEntry)>,
     pub active: Vec<Hash512>,
-    pub utxos: Vec<(OutPoint, UtxoEntry)>,
+    /// Built at its final size from the table's row count and handed to
+    /// the chain as it is: the set is never held twice, nor grown by
+    /// doubling, while a node restarts.
+    pub utxos: std::collections::HashMap<OutPoint, UtxoEntry>,
     /// One-time nullifiers: claimed snapshot entries and used LMS leaves.
     pub nullifiers: Vec<Hash512>,
     /// Digest of the consensus parameters the database was created under.
@@ -419,10 +422,13 @@ impl Store for DiskStore {
             }
             active.push(hash_key(v.value())?);
         }
-        let mut utxos = vec![];
-        for row in tx.open_table(UTXOS).map_err(se)?.iter().map_err(se)? {
+        let table = tx.open_table(UTXOS).map_err(se)?;
+        let rows = usize::try_from(table.len().map_err(se)?)
+            .map_err(|_| StoreError("too many UTXOs".into()))?;
+        let mut utxos = std::collections::HashMap::with_capacity(rows);
+        for row in table.iter().map_err(se)? {
             let (k, v) = row.map_err(se)?;
-            utxos.push((decode_outpoint(k.value())?, decode_utxo(v.value())?));
+            utxos.insert(decode_outpoint(k.value())?, decode_utxo(v.value())?);
         }
         let mut nullifiers = vec![];
         for row in tx.open_table(NULLIFIERS).map_err(se)?.iter().map_err(se)? {
