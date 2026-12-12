@@ -2956,11 +2956,14 @@ impl Node {
     /// stops at its next evaluation, and a block it had already found is
     /// dropped. Mining calls made directly (`mine_block`,
     /// `generatetoaddress`) aren't affected.
-    pub fn set_mining(&self, enabled: bool) {
+    /// Returns the state it set, `(paused, blocks_left)`, read under the
+    /// same lock.
+    pub fn set_mining(&self, enabled: bool) -> (bool, Option<u64>) {
         let mut c = self.shared.miner_control.lock().unwrap();
         c.paused = !enabled;
         c.left = None;
         c.run += 1;
+        (c.paused, c.left)
     }
 
     /// Resume the node's own miner for exactly `blocks` more blocks it
@@ -2968,22 +2971,31 @@ impl Node {
     /// lands at a known height however fast blocks come. Only this node's
     /// own blocks count: not peers', not searches given up, not a block
     /// found before this call.
-    pub fn set_mining_blocks(&self, blocks: u64) {
+    /// Returns the state it set, as [`Self::set_mining`] does.
+    pub fn set_mining_blocks(&self, blocks: u64) -> (bool, Option<u64>) {
         let mut c = self.shared.miner_control.lock().unwrap();
         c.paused = blocks == 0;
         c.left = Some(blocks);
         c.run += 1;
+        (c.paused, c.left)
     }
 
-    /// Blocks the node's own miner may still find before pausing itself
-    /// (`None`: no limit).
+    /// The node's own miner's state, `(paused, blocks_left)`, from one read
+    /// of its controls, so the pair is one that existed (`blocks_left`:
+    /// blocks it may still find before pausing itself; `None`: no limit).
+    pub fn mining_status(&self) -> (bool, Option<u64>) {
+        let c = self.shared.miner_control.lock().unwrap();
+        (c.paused, c.left)
+    }
+
+    /// See [`Self::mining_status`].
     pub fn mining_blocks_left(&self) -> Option<u64> {
-        self.shared.miner_control.lock().unwrap().left
+        self.mining_status().1
     }
 
     /// Whether the node's own miner is paused.
     pub fn mining_paused(&self) -> bool {
-        self.shared.miner_control.lock().unwrap().paused
+        self.mining_status().0
     }
 
     /// For tests: run `hook` in the node's own miner after each winning

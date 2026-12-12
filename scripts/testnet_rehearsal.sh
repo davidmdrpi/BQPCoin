@@ -38,7 +38,8 @@ dir() { echo "$WORK/$1"; }
 cli() { local n=$1; shift; "$BIN" "$@" --datadir "$(dir "$n")" "${NET[@]}"; }
 json() { python3 -c "import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1]))" "$1"; }
 info() { cli "$1" rpc getinfo | json "d['$2']"; }
-txout() { cli "$1" rpc gettxoutsetinfo | json "d['tip'] + ' ' + d['utxo_digest']"; }
+# Height, tip and UTXO digest, from one call (so they belong together).
+txout() { cli "$1" rpc gettxoutsetinfo | json "f\"{d['height']} {d['tip']} {d['utxo_digest']}\""; }
 spendable() { cli "$1" wallet balances | json "d['spendable']"; }
 locked() { cli "$1" rpc getinfo | json "d['wallet']['locked']"; }
 
@@ -95,8 +96,8 @@ mine() {
     [ "$got" -ge $((h0 + k)) ] || fail "$n mined to $got, expected at least $((h0 + k))"
 }
 
-# A checkpoint: every listed node on the same tip and UTXO digest (each
-# pair from one call), miners paused. Prints the tip's height and hash.
+# A checkpoint: every listed node on the same height, tip and UTXO digest
+# (each from one call), miners paused. Prints all three.
 checkpoint() {
     local first="" same=""
     for _ in $(seq 300); do
@@ -106,7 +107,7 @@ checkpoint() {
         sleep 0.2
     done
     [ -n "$same" ] || fail "no convergence on $*"
-    echo "$(info "$1" height) ${first%% *}"
+    echo "$first"
 }
 
 wait_balance() {

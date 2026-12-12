@@ -273,18 +273,22 @@ fn eventually(mut f: impl FnMut() -> bool) -> bool {
 }
 
 /// A hook that stops the node's own miner after its first winning
-/// evaluation, before submission, until released; later wins pass.
+/// evaluation, before submission, until released; later wins pass. It
+/// counts every arrival (every win), the held one included.
 struct Barrier {
     won: Arc<AtomicBool>,
     release: Arc<AtomicBool>,
+    wins: Arc<AtomicUsize>,
 }
 
 fn barrier(n: &Node) -> Barrier {
     let won = Arc::new(AtomicBool::new(false));
     let release = Arc::new(AtomicBool::new(false));
-    let (w, r) = (won.clone(), release.clone());
+    let wins = Arc::new(AtomicUsize::new(0));
+    let (w, r, count) = (won.clone(), release.clone(), wins.clone());
     let first = AtomicBool::new(true);
     n.set_miner_submit_hook(Some(Arc::new(move || {
+        count.fetch_add(1, Ordering::SeqCst);
         if first.swap(false, Ordering::SeqCst) {
             w.store(true, Ordering::SeqCst);
             while !r.load(Ordering::SeqCst) {
@@ -292,7 +296,7 @@ fn barrier(n: &Node) -> Barrier {
             }
         }
     })));
-    Barrier { won, release }
+    Barrier { won, release, wins }
 }
 
 /// A pause that has returned is a checkpoint: a block the miner had already
@@ -331,6 +335,9 @@ fn a_new_budget_counts_only_its_own_blocks() {
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(n.tip().0, h + 3, "exactly the new budget's three");
     assert_eq!(n.mining_blocks_left(), Some(0));
+    // The held win was dropped, not charged to the new budget: four wins
+    // in all, the held one and three new (an isolated node, no reorgs).
+    assert_eq!(b.wins.load(Ordering::SeqCst), 4);
 }
 
 /// A pause and an immediate resume around a winning search: the search is
@@ -352,6 +359,8 @@ fn a_quick_pause_and_resume_keeps_the_miner_running() {
         "the one-block run finished"
     );
     assert_eq!(n.tip().0, h + 1);
+    // From a new win, not the held one: two wins in all.
+    assert_eq!(b.wins.load(Ordering::SeqCst), 2);
 }
 
 /// Shutdown stops the node's own miner, mid-search, promptly.
