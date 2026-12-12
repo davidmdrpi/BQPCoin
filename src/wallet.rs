@@ -94,6 +94,10 @@ fn fits_template(limit: usize, bytes: usize, inputs: usize) -> Result<(), Wallet
     Ok(())
 }
 
+/// Each stateful key's next unreserved leaf (by one-time key ID), read
+/// from the signing state before the chain lock.
+pub(crate) type SigningCursors = BTreeMap<crate::hash::Hash512, u32>;
+
 /// A test hook, run once per signing operation right before its first
 /// signature (after any one-time leaf is reserved), so a test can pause
 /// signing there and show the chain lock is free.
@@ -776,7 +780,8 @@ impl Wallet {
     /// before signing. Never adds a preimage: see
     /// [`Self::release_preimages`]. Returns how many signatures were added.
     pub fn sign_partial(&self, chain: &Chain, ptx: &mut PartialTx) -> Result<usize, WalletError> {
-        let draft = self.prepare_partial(chain, ptx.clone())?;
+        let cursors = self.signing_cursors();
+        let draft = self.prepare_partial(chain, ptx.clone(), cursors.as_ref())?;
         let (signed, added) = self.sign_partial_draft(draft)?;
         *ptx = signed;
         Ok(added)
@@ -791,6 +796,7 @@ impl Wallet {
         &self,
         chain: &Chain,
         ptx: PartialTx,
+        cursors: Option<&SigningCursors>,
     ) -> Result<PartialDraft, WalletError> {
         self.secrets()?;
         self.check_partial(chain, &ptx)?;
@@ -809,7 +815,7 @@ impl Wallet {
                 }
             }
         }
-        let snapshot = self.snapshot(chain, idxs)?;
+        let snapshot = self.snapshot(chain, idxs, cursors)?;
         Ok(PartialDraft { ptx, snapshot })
     }
 
@@ -920,7 +926,8 @@ impl Wallet {
         to: Address,
         fee: Amount,
     ) -> Result<Transaction, WalletError> {
-        let draft = self.draft_sweep(chain, outpoint, to, fee)?;
+        let cursors = self.signing_cursors();
+        let draft = self.draft_sweep(chain, outpoint, to, fee, cursors.as_ref())?;
         self.finish_sweep(draft)
     }
 
@@ -935,6 +942,7 @@ impl Wallet {
         outpoint: OutPoint,
         to: Address,
         fee: Amount,
+        cursors: Option<&SigningCursors>,
     ) -> Result<PartialDraft, WalletError> {
         let coin = self
             .policy_coins(chain)
@@ -959,7 +967,7 @@ impl Wallet {
             vec![TxOut { value, address: to }],
         )?;
         self.release_preimages(chain, &mut ptx, 0)?;
-        self.prepare_partial(chain, ptx)
+        self.prepare_partial(chain, ptx, cursors)
     }
 
     /// Sign and finalize a sweep from [`Self::draft_sweep`], without the
@@ -969,16 +977,30 @@ impl Wallet {
         ptx.finalize().map_err(WalletError::Partial)
     }
 
+    /// Each stateful key's next unreserved leaf, from one read of the
+    /// signing state, taken *before* the chain lock (a read waits for the
+    /// state's file lock and decodes the file). `None` without signing
+    /// state or if it can't be read: stateful keys then sign with their
+    /// fallback. A cursor may be stale by the time of signing (another
+    /// instance reserved meanwhile); the snapshot built on it then simply
+    /// doesn't cover the leaf reserved, which is never signed with.
+    pub(crate) fn signing_cursors(&self) -> Option<SigningCursors> {
+        self.signing_state.as_ref()?.next_leaves().ok()
+    }
+
     /// Copy what signing with keys `idxs` needs from `chain` (see
     /// [`ChainSnapshot`]); a key listed n times may sign n times. Cheap
-    /// enough to run under the chain lock: without signing state no leaf is
-    /// read (stateful keys sign with their fallback); with it, each stateful
-    /// key reads from its next leaf until it has found as many unrecorded
-    /// leaves as it could use, usually one lookup per signature.
+    /// enough to run under the chain lock, and it never touches the signing
+    /// state: `cursors` ([`Self::signing_cursors`]) were read before. With
+    /// none, no leaf is read (stateful keys sign with their fallback);
+    /// otherwise each stateful key reads from its cursor until it has found
+    /// as many unrecorded leaves as it could use, usually one lookup per
+    /// signature.
     pub(crate) fn snapshot(
         &self,
         chain: &Chain,
         idxs: impl IntoIterator<Item = u32>,
+        cursors: Option<&SigningCursors>,
     ) -> Result<ChainSnapshot, WalletError> {
         let secrets = self.secrets()?;
         let mut snap = ChainSnapshot {
@@ -990,7 +1012,7 @@ impl Wallet {
             hook: None,
             hooked: std::cell::Cell::new(false),
         };
-        let Some(state) = self.signing_state.as_ref() else {
+        let Some(cursors) = cursors else {
             return Ok(snap);
         };
         let mut need: BTreeMap<crate::hash::Hash512, (u32, usize)> = BTreeMap::new();
@@ -1004,10 +1026,7 @@ impl Wallet {
         }
         for (id, (idx, n)) in need {
             let key = &secrets.keys[&idx];
-            // Unreadable state: read nothing, so the key falls back.
-            let Ok(from) = state.next_leaf(&id) else {
-                continue;
-            };
+            let from = cursors.get(&id).copied().unwrap_or(0);
             let (mut leaf, mut found) = (from, 0);
             while found < n && leaf < key.one_time_keys() {
                 if chain.is_leaf_used(key.public_key(), leaf) {
@@ -1274,7 +1293,8 @@ impl Wallet {
         amount: Amount,
         fee: Amount,
     ) -> Result<Transaction, WalletError> {
-        let draft = self.draft_payment(chain, pending, to, amount, fee)?;
+        let cursors = self.signing_cursors();
+        let draft = self.draft_payment(chain, pending, to, amount, fee, cursors.as_ref())?;
         self.sign_payment(draft)
     }
 
@@ -1289,6 +1309,7 @@ impl Wallet {
         to: Address,
         amount: Amount,
         fee: Amount,
+        cursors: Option<&SigningCursors>,
     ) -> Result<PaymentDraft, WalletError> {
         self.secrets()?;
         let needed = amount
@@ -1346,7 +1367,7 @@ impl Wallet {
             .map(|(_, o)| self.by_address[&o.address])
             .collect();
         let spent = selected.iter().map(|(_, o)| o.clone()).collect();
-        let snapshot = self.snapshot(chain, idxs.iter().copied())?;
+        let snapshot = self.snapshot(chain, idxs.iter().copied(), cursors)?;
         Ok(PaymentDraft {
             tx,
             spent,
@@ -1368,9 +1389,17 @@ impl Wallet {
             idxs,
             snapshot: snap,
         } = draft;
-        // The draft's own wallet, every key present, before anything is
-        // reserved or signed.
-        if snap.wallet != self.id() || idxs.iter().any(|i| !self.pubs.contains_key(i)) {
+        // The draft's own wallet, before anything is reserved or signed:
+        // the same seed, and each input's key the one this wallet would
+        // sign with (a wallet restored from the seed under another scheme
+        // has the same ID but other keys).
+        let own = |(input, idx): (&TxIn, &u32)| {
+            input.witness.key().map(|(pk, _)| pk) == self.pubs.get(idx)
+        };
+        if snap.wallet != self.id()
+            || idxs.len() != tx.inputs.len()
+            || !tx.inputs.iter().zip(&idxs).all(own)
+        {
             return Err(WalletError::DraftMismatch);
         }
         let scheme = |idx: &u32| self.pubs[idx].scheme;
@@ -1467,21 +1496,94 @@ mod snapshot_tests {
         let idx = w.by_address[&w.primary_address()];
         let id = w.primary_key_id();
         let stateless = Wallet::from_seed(w.seed().unwrap(), SigScheme::LmsShake192Hybrid);
-        let s = stateless.snapshot(&chain, [idx, idx]).unwrap();
+        let s = stateless
+            .snapshot(&chain, [idx, idx], stateless.signing_cursors().as_ref())
+            .unwrap();
         assert!(s.windows.is_empty(), "no signing state: nothing read");
         assert_eq!(s.leaf(&id, 0), LeafStatus::Unknown);
-        assert_eq!(w.snapshot(&chain, [idx]).unwrap().windows[&id], (0, 1));
-        assert_eq!(w.snapshot(&chain, [idx; 3]).unwrap().windows[&id], (0, 3));
+        assert_eq!(
+            w.snapshot(&chain, [idx], w.signing_cursors().as_ref())
+                .unwrap()
+                .windows[&id],
+            (0, 1)
+        );
+        assert_eq!(
+            w.snapshot(&chain, [idx; 3], w.signing_cursors().as_ref())
+                .unwrap()
+                .windows[&id],
+            (0, 3)
+        );
         // From the state's next leaf, wherever that is.
         let state = SigningState::open(&path).unwrap();
         for _ in 0..5 {
             state.reserve(&id, 1024).unwrap();
         }
-        let s = w.snapshot(&chain, [idx]).unwrap();
+        let s = w
+            .snapshot(&chain, [idx], w.signing_cursors().as_ref())
+            .unwrap();
         assert_eq!(s.windows[&id], (5, 6));
         assert_eq!(s.leaf(&id, 5), LeafStatus::Unused);
         assert_eq!(s.leaf(&id, 4), LeafStatus::Unknown);
         assert_eq!(s.leaf(&id, 6), LeafStatus::Unknown);
+    }
+
+    /// The snapshot works from the cursors it is given, read before the
+    /// chain lock, and never touches the signing state itself.
+    #[test]
+    fn a_snapshot_uses_the_cursors_read_before_it() {
+        let chain = Chain::new(Params::regtest());
+        let (w, _) = hybrid_with_state("cursors");
+        let idx = w.by_address[&w.primary_address()];
+        let id = w.primary_key_id();
+        assert_eq!(w.signing_cursors(), Some(SigningCursors::new()));
+        let given: SigningCursors = [(id, 7)].into_iter().collect();
+        let s = w.snapshot(&chain, [idx, idx], Some(&given)).unwrap();
+        assert_eq!(
+            s.windows[&id],
+            (7, 9),
+            "from the given cursor, not the state's 0"
+        );
+        assert!(w.snapshot(&chain, [idx], None).unwrap().windows.is_empty());
+    }
+
+    /// A wallet restored from the same seed under another scheme has the
+    /// same ID but other keys: it refuses the draft too.
+    #[test]
+    fn a_draft_is_refused_by_the_same_seed_under_another_scheme() {
+        let chain = Chain::new(Params::regtest());
+        let a = Wallet::from_seed([5; 64], SigScheme::SlhDsaShake128f);
+        let b = Wallet::from_seed([5; 64], SigScheme::SlhDsaShake128s);
+        assert_eq!(a.id(), b.id());
+        let idx = a.by_address[&a.primary_address()];
+        let draft = PaymentDraft {
+            tx: Transaction {
+                version: 1,
+                claim: None,
+                inputs: vec![TxIn {
+                    prev: OutPoint {
+                        txid: crate::hash::Hash512::ZERO,
+                        index: 0,
+                    },
+                    witness: Witness::Key {
+                        public_key: a.pubs[&idx].clone(),
+                        signature: vec![],
+                    },
+                }],
+                outputs: vec![],
+                lock_time: 0,
+            },
+            spent: vec![TxOut {
+                value: 2,
+                address: a.primary_address(),
+            }],
+            idxs: vec![idx],
+            snapshot: a.snapshot(&chain, [idx], None).unwrap(),
+        };
+        assert!(matches!(
+            b.sign_payment(draft.clone()),
+            Err(WalletError::DraftMismatch)
+        ));
+        assert!(a.sign_payment(draft).is_ok());
     }
 
     /// If another instance takes the leaf the snapshot read, the next one
@@ -1494,7 +1596,9 @@ mod snapshot_tests {
         let (w, path) = hybrid_with_state("beyond");
         let idx = w.by_address[&w.primary_address()];
         let id = w.primary_key_id();
-        let snap = w.snapshot(&chain, [idx]).unwrap();
+        let snap = w
+            .snapshot(&chain, [idx], w.signing_cursors().as_ref())
+            .unwrap();
         assert_eq!(snap.windows[&id], (0, 1));
         let other = SigningState::open(&path).unwrap();
         assert_eq!(other.reserve(&id, 1024).unwrap(), Some(0));
@@ -1535,7 +1639,9 @@ mod snapshot_tests {
                 address: a.primary_address(),
             }],
             idxs: vec![idx],
-            snapshot: a.snapshot(&chain, [idx]).unwrap(),
+            snapshot: a
+                .snapshot(&chain, [idx], a.signing_cursors().as_ref())
+                .unwrap(),
         };
         let b = Wallet::from_seed([9; 64], SigScheme::SlhDsaShake128f);
         assert!(matches!(
@@ -1569,7 +1675,9 @@ mod snapshot_tests {
         }
         let whole = t.elapsed();
         let t = std::time::Instant::now();
-        let s = w.snapshot(&chain, [idx]).unwrap();
+        let s = w
+            .snapshot(&chain, [idx], w.signing_cursors().as_ref())
+            .unwrap();
         let one = t.elapsed();
         std::hint::black_box(s);
         println!("one hybrid key: whole tree {whole:?}, one signature's window {one:?}");

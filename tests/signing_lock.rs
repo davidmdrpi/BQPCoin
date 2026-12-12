@@ -249,6 +249,42 @@ fn a_hybrid_payment_refused_after_signing_keeps_its_leaf_consumed() {
     assert_eq!(state.next_leaf(&key).unwrap(), 2, "it used leaf 1");
 }
 
+/// The signing state is read before the chain lock: while another holder
+/// keeps the state's file lock, a hybrid wallet's `send` waits for it with
+/// the chain free, and goes ahead once the lock is released.
+#[test]
+fn a_busy_signing_state_never_holds_up_the_chain() {
+    let ((n, r, _), d) = funded_with("state-busy", Some("hybrid"));
+    let mut lock_file = d.join(rpc::SIGNING_STATE_FILE).into_os_string();
+    lock_file.push(".lock");
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_file)
+        .unwrap();
+    held.lock().unwrap();
+    let r = Arc::new(r);
+    let rr = r.clone();
+    let to = other(b"payee").to_string();
+    let send = std::thread::spawn(move || rr.call("send", json!([to, COIN, 2_000])));
+    std::thread::sleep(Duration::from_millis(500));
+    let waited = lock_wait(&n, Duration::from_secs(5));
+    let still_waiting = !send.is_finished();
+    held.unlock().unwrap();
+    let txid = send.join().unwrap().unwrap();
+    assert!(still_waiting, "send waited for the signing state");
+    assert!(
+        waited.is_some(),
+        "the chain was held while the state was busy"
+    );
+    assert!(
+        r.ok("getrawmempool", json!([]))
+            .as_array()
+            .unwrap()
+            .contains(&txid)
+    );
+}
+
 /// `sweeppolicy` and `partialsign` also sign with the chain free.
 #[test]
 fn policy_spends_sign_with_the_chain_free() {

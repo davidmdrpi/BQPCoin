@@ -988,8 +988,18 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
             // and mining go on meanwhile, and admission revalidates.
             let w = wallet();
             let wallet = w.get()?;
+            // The signing state is read before the chain lock: its read
+            // waits for the state's file lock.
+            let cursors = wallet.signing_cursors();
             let mut draft = node.with_state(|s| {
-                wallet.draft_payment(&s.chain, &|op| s.mempool.spends(op), to, amount, fee)
+                wallet.draft_payment(
+                    &s.chain,
+                    &|op| s.mempool.spends(op),
+                    to,
+                    amount,
+                    fee,
+                    cursors.as_ref(),
+                )
             })?;
             draft.set_hook(signing_hook(ctx));
             let tx = wallet.sign_payment(draft)?;
@@ -1080,7 +1090,9 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
                     "a pending transaction already spends it",
                 ));
             }
-            let mut draft = node.with_state(|s| wallet.draft_sweep(&s.chain, op, to, fee))?;
+            let cursors = wallet.signing_cursors();
+            let mut draft =
+                node.with_state(|s| wallet.draft_sweep(&s.chain, op, to, fee, cursors.as_ref()))?;
             draft.set_hook(signing_hook(ctx));
             let tx = wallet.finish_sweep(draft)?;
             submit(node, tx)
@@ -1114,7 +1126,9 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
             let ptx = partial(p.str(0, "partial")?)?;
             let w = wallet();
             let wallet = w.get()?;
-            let mut draft = node.with_state(|s| wallet.prepare_partial(&s.chain, ptx))?;
+            let cursors = wallet.signing_cursors();
+            let mut draft =
+                node.with_state(|s| wallet.prepare_partial(&s.chain, ptx, cursors.as_ref()))?;
             draft.set_hook(signing_hook(ctx));
             let (ptx, added) = wallet.sign_partial_draft(draft)?;
             Ok(

@@ -483,15 +483,19 @@ are clients of it.
   transaction out and copy what signing needs (`ChainSnapshot`, bound to
   the wallet that took it: the chain ID, the block template budget, and,
   for each stateful key the signing may use, which of the leaves it could
-  take next the chain records). Without signing state no leaf is read and
-  stateful keys sign with their fallback; with it, a key reads from its
-  next leaf until it has as many unrecorded leaves as it could use,
-  usually one lookup per signature (48 µs per hybrid key, against 0.46 ms
-  for its whole tree). A leaf outside what was read, as when another
+  take next the chain records). The signing state itself is read once,
+  before the chain lock (its read waits for the state's file lock), for
+  every key's next leaf; the snapshot under the lock only looks up the
+  chain. Without signing state no leaf is read and stateful keys sign
+  with their fallback; with it, a key reads from its next leaf until it
+  has as many unrecorded leaves as it could use, usually one lookup per
+  signature, instead of its whole tree (0.46 ms per hybrid key). A leaf outside what was read, as when another
   instance reserved meanwhile, is never signed with: it stays consumed
   and the signature falls back. The drafts are crate-private and carry
   the partial transaction they checked, so the transaction signed is the
-  one checked, by the wallet that checked it. The signatures, slow with
+  one checked, by the wallet that checked it: the same seed, and for a
+  payment each input's key the one the wallet would sign with (a wallet
+  restored from the seed under another scheme refuses it). The signatures, slow with
   hash-based keys, are then made with the chain free, so blocks arrive
   and the miner works meanwhile; the wallet stays held throughout, so
   payments are still made one at a time. Admission checks the result

@@ -450,6 +450,13 @@ impl SigningState {
         File::open(dir.unwrap_or(Path::new(".")))?.sync_all()
     }
 
+    /// Every key's lowest leaf not yet reserved (a key never reserved is
+    /// absent: its next leaf is 0), from one read of the state.
+    pub fn next_leaves(&self) -> io::Result<BTreeMap<Hash512, u32>> {
+        let mut held = self.hold()?;
+        Ok(self.current(&mut held)?.next)
+    }
+
     /// The lowest leaf of `key` not yet reserved.
     pub fn next_leaf(&self, key: &Hash512) -> io::Result<u32> {
         let mut held = self.hold()?;
