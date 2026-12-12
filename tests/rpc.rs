@@ -732,3 +732,51 @@ fn balances_and_reserved_coins_over_rpc() {
         b["spendable"].as_u64().unwrap()
     );
 }
+
+/// `setmining` pauses and resumes the node's own miner, and resumed for N
+/// blocks it pauses itself after the Nth; `getinfo` reports the pause, the
+/// budget and the tip's and next block's targets.
+#[test]
+fn setmining_pauses_resumes_and_counts_blocks() {
+    let n = node("rpc-setmining");
+    let d = dir("setmining");
+    let r = Rpc::start(&n, &d);
+    let i = r.ok("getinfo", json!([]));
+    assert_eq!(i["mining_paused"], json!(false));
+    assert_eq!(i["mining_blocks_left"], Value::Null);
+    let t = i["target"].as_str().unwrap();
+    assert_eq!(t.len(), 32);
+    assert_eq!(
+        u128::from_str_radix(t, 16).unwrap(),
+        Params::regtest().genesis_target
+    );
+    assert_eq!(i["next_target"], i["target"]);
+    let s = r.ok("setmining", json!([false]));
+    assert_eq!(s["mining_paused"], json!(true));
+    assert!(n.mining_paused());
+    // Resumed for two blocks: the second pauses it.
+    let s = r.ok("setmining", json!([true, 2]));
+    assert_eq!(
+        (s["mining_paused"].clone(), s["blocks_left"].clone()),
+        (json!(false), json!(2))
+    );
+    n.note_mined();
+    assert!(!n.mining_paused());
+    assert_eq!(n.mining_blocks_left(), Some(1));
+    n.note_mined();
+    assert!(n.mining_paused(), "paused after its budget");
+    assert_eq!(r.ok("getinfo", json!([]))["mining_blocks_left"], json!(0));
+    // Resumed without a count: no limit.
+    r.ok("setmining", json!([true]));
+    n.note_mined();
+    assert!(!n.mining_paused());
+    assert_eq!(n.mining_blocks_left(), None);
+    // A budget of zero pauses at once; a count only goes with enabling.
+    r.ok("setmining", json!([true, 0]));
+    assert!(n.mining_paused());
+    assert_eq!(
+        r.code("setmining", json!([false, 3])),
+        codes::INVALID_PARAMS
+    );
+    assert_eq!(r.code("setmining", json!(["yes"])), codes::INVALID_PARAMS);
+}

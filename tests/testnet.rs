@@ -143,3 +143,75 @@ fn testnet_signatures_dont_verify_elsewhere() {
     assert!(!pk.verify(on(&Params::mainnet()).as_bytes(), &sig));
     assert!(!pk.verify(on(&Params::regtest()).as_bytes(), &sig));
 }
+
+/// The rehearsal network: the testnet's rules but for the PoW (and a
+/// lighter handshake puzzle), under its own name, so nothing crosses over
+/// to the testnet.
+#[test]
+fn the_rehearsal_network_is_the_testnet_but_for_its_pow() {
+    let t = Params::testnet();
+    let r = Params::testnet_rehearsal();
+    r.validate().unwrap();
+    assert_eq!(
+        Params::by_name("test-rehearsal").unwrap().network,
+        r.network
+    );
+    assert_eq!(r.coinbase_maturity, 100);
+    assert_eq!(r.retarget_interval, 144);
+    assert_eq!(r.allowed_schemes, t.allowed_schemes);
+    assert_eq!(r.p2p_identity_scheme, t.p2p_identity_scheme);
+    assert_eq!(r.target_spacing_secs, t.target_spacing_secs);
+    assert_eq!(r.max_block_bytes, t.max_block_bytes);
+    assert_eq!(r.snapshot_root, None);
+    assert_eq!(r.pow, Params::regtest().pow, "a cheap PoW");
+    assert_ne!(r.chain_id(), t.chain_id());
+    assert_ne!(r.network_id(), t.network_id());
+    assert_ne!(r.default_port, t.default_port);
+    // A public network's peer rules, as on the testnet.
+    let c = NodeConfig::new(r.clone(), KeyPair::from_seed(r.p2p_identity_scheme, b"r"));
+    assert!(!c.accept_private_addrs);
+    assert!(c.outbound_netgroup_diversity);
+}
+
+/// Its first retarget, at block 144: blocks 1-143 far faster than 600 s
+/// apart make the next period the most it can, 4x harder.
+#[test]
+fn the_rehearsal_network_retargets_at_block_144() {
+    let mut chain = Chain::new(Params::testnet_rehearsal());
+    let fast = |chain: &mut Chain| {
+        let prev = chain.tip();
+        let height = chain.height() + 1;
+        let cb = Transaction::coinbase(
+            height,
+            vec![TxOut {
+                value: chain.params().subsidy(height),
+                address: wallet(1).primary_address(),
+            }],
+        );
+        let mut b = Block {
+            header: BlockHeader {
+                version: 1,
+                prev,
+                merkle_root: merkle_root(&[cb.wtxid()]),
+                time: chain.params().genesis_time + height as u64,
+                target: chain.expected_target(&prev),
+                nonce: 0,
+            },
+            txs: vec![cb],
+        };
+        miner::mine(&mut b, &chain.params().pow, 1 << 20).unwrap();
+        assert!(matches!(
+            chain.submit_block(b, None),
+            Ok(Accepted::NewTip { .. })
+        ));
+    };
+    let t0 = chain.params().genesis_target;
+    for _ in 0..143 {
+        fast(&mut chain);
+    }
+    assert_eq!(chain.tip_header().target, t0);
+    assert_eq!(chain.expected_target(&chain.tip()), t0 / 4);
+    fast(&mut chain);
+    assert_eq!(chain.height(), 144);
+    assert_eq!(chain.tip_header().target, t0 / 4);
+}

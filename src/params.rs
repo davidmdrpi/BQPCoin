@@ -201,6 +201,30 @@ impl Params {
         }
     }
 
+    /// The testnet's rules with a cheap PoW, to rehearse the hosted testnet
+    /// runbook on one machine (`scripts/testnet_rehearsal.sh`, in CI):
+    /// 100-block maturity, retargets every 144 blocks, the testnet's
+    /// schemes, P2P identities and peer rules. Only the PoW differs:
+    /// regtest's 64-block scratchpad and an easy genesis target, so a block
+    /// takes milliseconds, and a light handshake puzzle. Its own name (so
+    /// its own chain ID, network ID and port): nothing signed for it
+    /// verifies on the testnet, and its nodes never peer with testnet
+    /// nodes. Not a network anyone joins.
+    pub fn testnet_rehearsal() -> Self {
+        Params {
+            network: "bqpcoin-testnet-rehearsal",
+            pow: PowParams {
+                memory_blocks: 64,
+                rounds: 64,
+            },
+            pow_limit: u128::MAX >> 1,
+            genesis_target: u128::MAX >> 4,
+            p2p_puzzle_bits: 8,
+            default_port: 19650,
+            ..Params::testnet()
+        }
+    }
+
     /// Local regression-test parameters: trivial PoW, fast maturity, and
     /// the fast 128f scheme allowed so tests run quickly.
     pub fn regtest() -> Self {
@@ -254,6 +278,7 @@ impl Params {
         match name {
             "main" | "mainnet" => Some(Params::mainnet()),
             "test" | "testnet" => Some(Params::testnet()),
+            "test-rehearsal" | "testnet-rehearsal" => Some(Params::testnet_rehearsal()),
             "regtest" => Some(Params::regtest()),
             _ => None,
         }

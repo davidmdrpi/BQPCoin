@@ -655,6 +655,13 @@ struct Shared {
     tip_epoch: AtomicU64,
     /// The local miner's scratchpad, reused across blocks and templates.
     miner_scratch: Mutex<Option<crate::pow::Scratchpad>>,
+    /// Set by the `setmining` RPC (and `--mine-paused`): the node's own
+    /// miner searches no further until cleared. A search under way stops
+    /// at its next evaluation, submitting nothing.
+    mining_paused: AtomicBool,
+    /// Blocks the node's own miner may still find before pausing itself
+    /// (`setmining true N`); `u64::MAX`: no limit.
+    mining_left: AtomicU64,
     /// Per payout address: PoW evaluations run, and where that search last
     /// stopped (the header, with its next untried nonce). For diagnostics
     /// only: each search resumes from its own local copy. Bounded to the
@@ -2487,6 +2494,8 @@ impl Node {
             shutdown: AtomicBool::new(false),
             tip_epoch: AtomicU64::new(0),
             miner_scratch: Mutex::new(None),
+            mining_paused: AtomicBool::new(false),
+            mining_left: AtomicU64::new(u64::MAX),
             miner_progress: Mutex::new(MinerProgress::default()),
             pow_headers: AtomicU64::new(0),
             addrs: Mutex::new(book),
@@ -2765,6 +2774,51 @@ impl Node {
     #[doc(hidden)]
     pub fn mining_progress(&self, reward_to: &Address) -> (u64, Option<BlockHeader>) {
         self.shared.miner_progress.lock().unwrap().get(reward_to)
+    }
+
+    /// Pause (`false`) or resume (`true`) the node's own miner (`--mine-to`),
+    /// for operators taking a checkpoint: a search under way stops at its
+    /// next evaluation and submits nothing. Mining calls made directly
+    /// (`mine_block`, `generatetoaddress`) aren't affected.
+    pub fn set_mining(&self, enabled: bool) {
+        self.shared.mining_left.store(u64::MAX, Ordering::SeqCst);
+        self.shared.mining_paused.store(!enabled, Ordering::SeqCst);
+    }
+
+    /// Resume the node's own miner for exactly `blocks` more blocks it
+    /// finds, then pause it (0: pause now), so a checkpoint lands at a known
+    /// height however fast blocks come.
+    pub fn set_mining_blocks(&self, blocks: u64) {
+        self.shared.mining_left.store(blocks, Ordering::SeqCst);
+        self.shared
+            .mining_paused
+            .store(blocks == 0, Ordering::SeqCst);
+    }
+
+    /// Blocks the node's own miner may still find before pausing itself
+    /// (`None`: no limit).
+    pub fn mining_blocks_left(&self) -> Option<u64> {
+        let n = self.shared.mining_left.load(Ordering::SeqCst);
+        (n != u64::MAX).then_some(n)
+    }
+
+    /// Called by the node's own miner after each block it found: counts it
+    /// against the [`Self::set_mining_blocks`] budget, pausing at zero.
+    pub fn note_mined(&self) {
+        let sh = &self.shared;
+        let left = sh
+            .mining_left
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n != u64::MAX).then(|| n.saturating_sub(1))
+            });
+        if left == Ok(1) {
+            sh.mining_paused.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Whether the node's own miner is paused (see [`Self::set_mining`]).
+    pub fn mining_paused(&self) -> bool {
+        self.shared.mining_paused.load(Ordering::SeqCst)
     }
 
     /// Payout addresses the miner's diagnostics currently hold.

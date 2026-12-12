@@ -647,6 +647,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ("sendrawtransaction", "hex"),
     ("getrawmempool", ""),
     ("generatetoaddress", "count address (regtest only)"),
+    ("setmining", "enabled [blocks]"),
     ("createwallet", "passphrase [scheme]"),
     ("restorewallet", "seed_hex passphrase [scheme] [keys]"),
     ("rescanwallet", "[keys]"),
@@ -705,8 +706,9 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
         })),
         "getinfo" => {
             let (height, tip) = node.tip();
-            let (chain_id, network, snapshot, mempool, mempool_bytes, caches) =
-                node.with_state(|s| {
+            let (chain_id, network, snapshot, mempool, mempool_bytes, caches, targets) = node
+                .with_state(|s| {
+                    let tip = s.chain.tip();
                     (
                         *s.chain.chain_id(),
                         s.chain.params().network,
@@ -714,6 +716,7 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
                         s.mempool.len(),
                         s.mempool.bytes(),
                         s.chain.cache_sizes(),
+                        (s.chain.tip_header().target, s.chain.expected_target(&tip)),
                     )
                 });
             let w = wallet();
@@ -732,6 +735,12 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
                     "pow": caches.2,
                 },
                 "node_id": node.node_id().to_string(),
+                // The tip's PoW target and the next block's (they differ
+                // only across a retarget), as 32 hex digits.
+                "target": format!("{:032x}", targets.0),
+                "next_target": format!("{:032x}", targets.1),
+                "mining_paused": node.mining_paused(),
+                "mining_blocks_left": node.mining_blocks_left(),
                 "wallet": w.loaded.as_ref().map(|(_, w)| json!({"locked": w.is_locked()})),
             }))
         }
@@ -772,6 +781,24 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
                 hashes.push(h.to_hex());
             }
             Ok(json!(hashes))
+        }
+        "setmining" => {
+            // Pause or resume the node's own miner (`--mine-to`), e.g. at a
+            // rehearsal's convergence checkpoints; resumed for `blocks`, it
+            // pauses itself after finding that many.
+            let on = p
+                .get(0)
+                .and_then(Value::as_bool)
+                .ok_or_else(|| params_err("enabled: true or false is required"))?;
+            match (on, p.opt_u64(1, "blocks")?) {
+                (true, Some(n)) => node.set_mining_blocks(n),
+                (_, Some(_)) => return Err(params_err("blocks: only when enabling")),
+                (_, None) => node.set_mining(on),
+            }
+            Ok(json!({
+                "mining_paused": node.mining_paused(),
+                "blocks_left": node.mining_blocks_left(),
+            }))
         }
         "createwallet" | "restorewallet" => {
             let (pass, s, sch, at_least) = if method == "createwallet" {
