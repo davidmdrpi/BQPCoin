@@ -520,16 +520,20 @@ are clients of it.
     (16,225 bytes). If that bound fits, it signs as usual. If not, and
     the payment spends hybrid inputs whose signing state is attached, it
     plans one-time leaves for the whole payment under a single hold of
-    the signing-state lock (`SigningState::reserve_plan`): each such
-    input is counted at the one-time length (901 bytes), and leaves are
-    reserved, one durable write per key, only if every key has enough
-    and the payment then fits. Each planned input signs with its leaf;
-    none falls back, so the size can't grow after the check (a leaf that
-    can't be used is `WalletError::SigningState`). Otherwise the payment
-    is refused before signing, saying how many inputs it needed and to
-    consolidate first, and no leaf is reserved. A restored wallet
-    without signing state, or one whose keys lack enough leaves, gets
-    the fallback bound. The signed size is checked exactly too. On
+    the signing-state lock (`SigningState::reserve_plan`): each key's
+    first inputs, as many as it has leaves left, are counted at the
+    one-time length (901 bytes) and the rest at their fallback, and the
+    leaves are reserved, one durable write per key, only if the payment
+    then fits. Each planned input signs with its leaf, and only the
+    inputs sized at their fallback use it, so the size can't grow after
+    the check (a leaf that can't be used is `WalletError::SigningState`).
+    Otherwise the payment is refused before signing, saying how many
+    inputs it needed and to consolidate first, and no leaf is reserved.
+    A restored wallet without signing state gets the fallback bound. A
+    two-input payment is 2,294 bytes with two one-time signatures and
+    17,618 with one and a fallback; on mainnet, 1,024 hybrid inputs fit
+    with a single leaf left (832 bytes to spare) but not with none. The
+    signed size is checked exactly too. On
     mainnet a two-output payment fits 560 256s inputs (16,760,396 bytes)
     but not 561, or 1,026 192s inputs but not 1,027;
   * a policy spend's bound (`PartialTx::max_final_size`) counts, per key

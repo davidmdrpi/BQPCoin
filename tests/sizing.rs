@@ -142,6 +142,52 @@ fn mainnet_payment_size_boundaries() {
     assert_eq!(h.one_time_signature_len(), Some(901));
 }
 
+/// On mainnet, a two-output payment from 1,024 hybrid inputs is too large
+/// with every input at its fallback, but fits with one of them signed by a
+/// one-time leaf (832 bytes to spare): the case where only one leaf is
+/// left.
+#[test]
+fn a_mainnet_hybrid_payment_fits_with_one_leaf_left() {
+    let budget = template_budget(&Params::mainnet());
+    let scheme = SigScheme::LmsShake192Hybrid;
+    let n = 1024;
+    let tx = Transaction {
+        version: 1,
+        claim: None,
+        lock_time: 0,
+        inputs: (0..n)
+            .map(|index| TxIn {
+                prev: OutPoint {
+                    txid: Hash512::ZERO,
+                    index,
+                },
+                witness: Witness::Key {
+                    public_key: PublicKey {
+                        scheme,
+                        bytes: vec![0; scheme.public_key_len()],
+                    },
+                    signature: vec![],
+                },
+            })
+            .collect(),
+        outputs: vec![
+            TxOut {
+                value: 1,
+                address: Address(Hash512::ZERO),
+            };
+            2
+        ],
+    };
+    let fallback = scheme.signature_len();
+    let one_time = scheme.one_time_signature_len().unwrap();
+    let all_fallback = tx.serialized_size_with(vec![fallback; n as usize]);
+    assert!(all_fallback > budget);
+    let mut lens = vec![fallback; n as usize];
+    lens[0] = one_time;
+    let one_leaf = tx.serialized_size_with(lens);
+    assert_eq!(budget - one_leaf, 832);
+}
+
 /// The mempool admits a transaction exactly the template budget's size,
 /// and refuses one byte more.
 #[test]
@@ -217,11 +263,14 @@ fn leaf_of(sig: &[u8]) -> Option<u32> {
 
 /// A hybrid payment too large at its fallback length is planned with
 /// one-time leaves under one hold of the signing state, and goes ahead if
-/// that fits. The template here holds one fallback input (17,225 bytes)
-/// but two one-time inputs: with fresh leaves the two-input payment is
-/// signed with leaves 0 and 1; with one leaf left it is refused and that
-/// leaf is not consumed; without signing state (a restored wallet) it is
-/// refused.
+/// that fits. A two-input payment is 2,294 bytes with two one-time
+/// signatures, 17,618 with one and a fallback, 32,942 with two fallbacks.
+/// - A template of 17,225 bytes: with fresh leaves the payment signs with
+///   leaves 0 and 1; with one leaf left it is refused and the leaf kept.
+/// - With one leaf left, 17,617 bytes refuses it (nothing reserved) and
+///   17,618 signs it with that leaf and a fallback, at exactly 17,618.
+/// - Once the leaves are gone, and for a wallet restored without signing
+///   state, it is refused.
 #[test]
 fn hybrid_payments_use_planned_leaves_when_the_fallback_is_too_large() {
     let dir = std::env::temp_dir().join(format!("bqpcoin-sizing-{}", std::process::id()));
@@ -280,12 +329,42 @@ fn hybrid_payments_use_planned_leaves_when_the_fallback_is_too_large() {
         total - 1,
         "no leaf consumed"
     );
-    // The last leaf still signs a payment that fits.
-    let tx = w.pay(&chain, other(), 10 * COIN, 1_000).unwrap();
-    assert_eq!(
-        leaf_of(tx.inputs[0].witness.key().unwrap().1),
-        Some(total - 1)
+    // One leaf and one fallback: refused one byte short, signed at exactly
+    // the size.
+    let mixed = 17_618;
+    let short = paying(
+        small_blocks(mixed - 1 + TEMPLATE_RESERVE),
+        w.primary_address(),
+        3,
     );
+    assert!(matches!(
+        w.pay(&short, other(), 80 * COIN, 1_000),
+        Err(WalletError::TooLarge { inputs: 2, .. })
+    ));
+    assert_eq!(
+        state.next_leaf(&key).unwrap(),
+        total - 1,
+        "nothing reserved"
+    );
+    let enough = paying(
+        small_blocks(mixed + TEMPLATE_RESERVE),
+        w.primary_address(),
+        3,
+    );
+    let tx = w.pay(&enough, other(), 80 * COIN, 1_000).unwrap();
+    assert_eq!(tx.serialized_size(), mixed);
+    let leaves: Vec<_> = tx
+        .inputs
+        .iter()
+        .map(|i| leaf_of(i.witness.key().unwrap().1))
+        .collect();
+    assert_eq!(leaves, vec![Some(total - 1), None]);
+    assert_eq!(state.next_leaf(&key).unwrap(), total, "the last leaf used");
+    // No leaves left: both inputs at their fallback, too large.
+    assert!(matches!(
+        w.pay(&enough, other(), 80 * COIN, 1_000),
+        Err(WalletError::TooLarge { inputs: 2, .. })
+    ));
     // Restored from the seed, without signing state: only the fallback.
     let restored = Wallet::from_seed(w.seed().unwrap(), SigScheme::LmsShake192Hybrid);
     assert!(matches!(

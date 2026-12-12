@@ -803,11 +803,13 @@ impl Wallet {
     }
 
     /// For a payment `tx` (empty signatures) signed by keys `idxs`: plan a
-    /// one-time leaf for every input of a stateful key, under one hold of
-    /// the signing state, and reserve them only if the payment then fits
-    /// the template budget (stateless inputs at their scheme's longest).
-    /// `None` if there is no signing state, a key lacks enough leaves, or
-    /// it still wouldn't fit: then nothing is reserved.
+    /// one-time leaf for as many inputs of each stateful key as it has
+    /// leaves left, under one hold of the signing state, and reserve them
+    /// only if the payment then fits the template budget, with that key's
+    /// remaining inputs at their fallback and stateless inputs at their
+    /// scheme's longest. A key's first inputs (in input order) take its
+    /// leaves. `None` if there is no signing state or it still wouldn't
+    /// fit: then nothing is reserved.
     fn plan_one_time(
         &self,
         chain: &Chain,
@@ -838,23 +840,34 @@ impl Wallet {
         let one_time = SigScheme::LmsShake192Hybrid
             .one_time_signature_len()
             .expect("the hybrid's one-time length");
-        let lens: Vec<usize> = idxs
+        let ids: Vec<Option<crate::hash::Hash512>> = idxs
             .iter()
-            .map(|i| {
-                let s = self.pubs[i].scheme;
-                if s.is_stateful() {
-                    one_time
-                } else {
-                    s.signature_len()
-                }
-            })
+            .map(|i| secrets.keys[i].public_key().one_time_key_id())
             .collect();
-        let size = tx.serialized_size_with(lens);
+        // The size with this plan: each key's first inputs one-time, the
+        // rest (and stateless inputs) at their scheme's longest.
+        let size = |plan: &crate::signing_state::LeafPlan| {
+            let mut taken: std::collections::BTreeMap<crate::hash::Hash512, usize> =
+                Default::default();
+            let lens = idxs.iter().zip(&ids).map(|(i, id)| match id {
+                Some(id) => {
+                    let k = taken.entry(*id).or_default();
+                    *k += 1;
+                    if *k <= plan.get(id).map_or(0, Vec::len) {
+                        one_time
+                    } else {
+                        self.pubs[i].scheme.signature_len()
+                    }
+                }
+                None => self.pubs[i].scheme.signature_len(),
+            });
+            tx.serialized_size_with(lens)
+        };
         state
             .reserve_plan(
                 &wants,
                 &|id, leaf| chain.is_leaf_used(&pk_of[id], leaf),
-                &mut |_| size <= limit,
+                &mut |plan| size(plan) <= limit,
             )
             .map_err(|_| WalletError::SigningState)
     }
@@ -1094,9 +1107,10 @@ impl Wallet {
                 };
             }
         } else {
-            // Too large if any hybrid input fell back: plan one-time leaves
-            // for every hybrid input under one hold of the signing state,
-            // size the payment with them, and reserve them only if it fits.
+            // Too large with every hybrid input at its fallback: plan the
+            // one-time leaves each key has left under one hold of the
+            // signing state, size the payment with them (the inputs left
+            // over at their fallback), and reserve them only if it fits.
             // Nothing is reserved otherwise.
             let planned = self.plan_one_time(chain, &tx, &idxs)?;
             let Some(plan) = planned else {
@@ -1114,13 +1128,18 @@ impl Wallet {
                 let key = &self.secrets()?.keys[&idx];
                 let signature = match key.public_key().one_time_key_id() {
                     // A planned leaf: it signs, or the payment fails. It
-                    // never silently falls back to the longer signature.
+                    // never silently falls back to the longer signature;
+                    // only the inputs the plan sized at their fallback use it.
                     Some(id) => {
                         let k = next.entry(id).or_default();
-                        let leaf = plan[&id][*k];
+                        let leaf = plan.get(&id).and_then(|v| v.get(*k)).copied();
                         *k += 1;
-                        key.sign_one_time(leaf, msg.as_bytes())
-                            .ok_or(WalletError::SigningState)?
+                        match leaf {
+                            Some(leaf) => key
+                                .sign_one_time(leaf, msg.as_bytes())
+                                .ok_or(WalletError::SigningState)?,
+                            None => key.sign(msg.as_bytes()),
+                        }
                     }
                     None => key.sign(msg.as_bytes()),
                 };

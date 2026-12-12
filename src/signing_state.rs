@@ -459,10 +459,12 @@ impl SigningState {
     /// Plan and reserve leaves for a whole payment under **one** hold of
     /// the lock, so no other signer can take them between the plan and the
     /// reservation. `wants` lists, per key, its tree size and how many
-    /// leaves it needs; leaves `used` says the chain already records are
-    /// skipped (and consumed). `fits` sees the complete plan before anything
-    /// is written: if any key lacks enough leaves, or `fits` refuses (the
-    /// payment would be too large), nothing is reserved and `None` returned.
+    /// leaves it could use; each key is given as many as it has left, up to
+    /// that (possibly fewer, possibly none), and leaves `used` says the
+    /// chain already records are skipped (and consumed). `fits` sees the
+    /// complete plan before anything is written: if it refuses (the payment
+    /// would be too large with the inputs left over signing at their
+    /// fallback), nothing is reserved and `None` returned.
     /// Otherwise each key's leaves are reserved by one durable write per
     /// key, recording its highest leaf as the pending reservation, so
     /// recovery after a crash (or a backup put back) keeps every leaf of
@@ -484,9 +486,6 @@ impl SigningState {
                     got.push(leaf);
                 }
                 leaf += 1;
-            }
-            if got.len() < n {
-                return Ok(None);
             }
             plan.insert(key, got);
         }
