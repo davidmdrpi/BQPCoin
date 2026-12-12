@@ -9,14 +9,46 @@ jobs:
         with:
           components: clippy, rustfmt
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked --all-targets --features parallel -- -D warnings
+      - run: cargo test --locked
       # Optimised builds have hit an LLVM miscompilation before (see
       # .cargo/config.toml), so the suite also runs in release mode.
-      - run: cargo test --release
+      - run: cargo test --locked --release
       # The README's two-node quick start, end to end from empty data
       # directories (uses the release binary the step above built).
-      - run: cargo build --release && scripts/quickstart.sh
+      - run: cargo build --locked --release && scripts/quickstart.sh
       # Five nodes: seed sync, a late joiner, losing the seed, a partition
       # and rejoining, converging with no confirmed balance lost.
       - run: scripts/rehearsal.sh
+
+  # The oldest compiler Cargo.toml's rust-version promises, with the
+  # committed lock file.
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.93"
+      # This job's toolchain and Cargo.toml must agree.
+      - run: grep -qx 'rust-version = "1.93"' Cargo.toml
+      - run: cargo test --locked --release
+
+  # Multi-threaded STARK proving (Plonky3's rayon backend). Proofs must be
+  # identical either way, so the whole suite runs with it too.
+  parallel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked --release --features parallel
+
+  # A second architecture (aarch64), so the consensus reference vectors
+  # (tests/vectors.rs) and everything else are checked on more than x86-64.
+  arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked --release
