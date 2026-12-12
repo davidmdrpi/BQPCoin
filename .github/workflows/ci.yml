@@ -9,6 +9,10 @@ jobs:
         with:
           components: clippy, rustfmt
       - run: cargo fmt --check
+      # The consensus reference vectors in tests/vectors.rs against an
+      # independent computation (standard-library Python). Read-only: a
+      # mismatch fails, naming the network and field.
+      - run: python3 scripts/reference_vectors.py --check tests/vectors.rs
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo clippy --locked --all-targets --features parallel -- -D warnings
       - run: cargo test --locked
@@ -31,18 +35,23 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.93"
-      # This job's toolchain and Cargo.toml must agree.
-      - run: grep -qx 'rust-version = "1.93"' Cargo.toml
+      # The compiler actually installed must be the release series
+      # Cargo.toml declares (1.93.1 is in the 1.93 series).
+      - run: scripts/check_msrv.py
       - run: cargo test --locked --release
 
-  # Multi-threaded STARK proving (Plonky3's rayon backend). Proofs must be
-  # identical either way, so the whole suite runs with it too.
+  # Multi-threaded STARK proving (Plonky3's rayon backend). Serial and
+  # parallel provers must use the same proof format and verification
+  # rules, so the whole suite runs with it too, and proofs made by each
+  # build are verified by the other (proofs are randomised, so they are
+  # never byte for byte equal).
   parallel:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked --release --features parallel
+      - run: scripts/cross_build_proofs.sh
 
   # A second architecture (aarch64), so the consensus reference vectors
   # (tests/vectors.rs) and everything else are checked on more than x86-64.

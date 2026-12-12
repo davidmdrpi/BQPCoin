@@ -80,9 +80,15 @@ cargo test
 
 It needs Rust 1.93 or newer (`rust-version` in `Cargo.toml`; the pinned
 Plonky3 release uses a library feature stabilised in 1.93). Multi-threaded
-STARK proving is opt-in (`--features parallel`); proofs are the same
-either way. CI runs the suite on stable in debug and release, on 1.93
-with the committed lock file, with `--features parallel`, and on aarch64.
+STARK proving is opt-in (`--features parallel`). Serial and parallel
+provers use the same proof format and verification rules: a proof made by
+either build verifies in the other (`scripts/cross_build_proofs.sh`).
+Proofs are randomised, so no two are byte for byte equal. CI runs the
+suite on stable in debug and release, on 1.93 with the committed lock
+file, with `--features parallel`, and on aarch64, checks the consensus
+reference vectors against an independent Python computation
+(`scripts/reference_vectors.py`), and exchanges proofs between the serial
+and parallel builds.
 
 ```bash
 cargo run --release -- params
@@ -260,7 +266,8 @@ mempool accepted 18dd2647d0caa1bd… (verified in 2.0ms)
 | `tests/claim_tool.rs` | The claim tool: WIF vectors, snapshot files, a key's entries in every format, claims accepted |
 | `tests/cli.rs` | The binary end to end: node, RPC, wallet, send and claim subcommands, secrets on standard input, resuming a claim batch, a second node restoring the wallet |
 | `tests/stateful.rs` | The hybrid: both signing paths and contexts, a one-time spend recorded, a leaf used on the active chain refused, one leaf twice in a transaction or block, pending conflicts, reorg and restart; the wallet's signing state (fallback without it, abandoned payments, restarts, reorgs, restored backups (one on a reused inode, one taken between a reservation's writes), a crash or hard-link restore before the rename (the pending leaf kept consumed), file systems without inode generations, another wallet's state, shared instances, exhaustion, a crash between writes, broken state); payment sizes; mainnet policy |
-| `tests/vectors.rs` | Consensus reference vectors computed independently in Python: each network's genesis hash, chain ID, consensus digest and network ID, and the SeqMem-SHAKE digest of a fixed header at regtest's and mainnet's sizes |
+| `tests/vectors.rs` | Consensus reference vectors computed independently in Python (`scripts/reference_vectors.py`, which CI also runs with `--check`): each network's genesis hash, chain ID, consensus digest and network ID, and the SeqMem-SHAKE digest of a fixed header at regtest's and mainnet's sizes |
+| `tests/proof_exchange.rs` | A claim-style proof made by one build verified by another (serial and parallel provers), run by `scripts/cross_build_proofs.sh`; ignored in ordinary runs |
 | `tests/chain.rs` | Tests: payments, double-spends, forgeries, replay, reorgs, invalid branches, bad PoW, retargeting, sync helpers |
 | `tests/storage.rs` | Persistence: restart, reorg after restart, invalid status, failure injection, network binding |
 | `tests/stark.rs` | Claim proofs: SHA-256 against `sha2`, AIR soundness under tampering, statement and profile binding, security estimates, hiding budget, proof height and encoding, timings |
