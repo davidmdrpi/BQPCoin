@@ -591,45 +591,15 @@ fn run_node(args: &[String]) {
         }
     }
 
-    // --mine-to mines on its own thread, so the control loop below keeps
-    // answering a stop request during a search. The search itself checks
-    // for shutdown, and for a new tip, before every PoW evaluation.
-    let miner_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    // It can be paused and resumed (`setmining`, `--mine-paused`): paused,
-    // it waits without searching, and a search under way stops at its next
-    // evaluation, submitting nothing.
-    let mut miner = None;
-    if mine_paused {
-        if mine_to.is_none() {
-            arg_error("node: --mine-paused needs --mine-to".to_string());
-        }
-        node.set_mining(false);
+    // --mine-to mines on the node's own miner thread, so the control loop
+    // below keeps answering a stop request during a search. The search
+    // checks for shutdown, a new tip and a control change (`setmining`,
+    // `--mine-paused`) before every PoW evaluation.
+    if mine_paused && mine_to.is_none() {
+        arg_error("node: --mine-paused needs --mine-to".to_string());
     }
     if let Some(to) = mine_to {
-        let node = node.clone();
-        let stop = miner_stop.clone();
-        miner = Some(std::thread::spawn(move || {
-            let stopped = || stop.load(std::sync::atomic::Ordering::SeqCst);
-            let halted = || stopped() || node.mining_paused();
-            while !stopped() {
-                let t = Instant::now();
-                while !halted() && t.elapsed() < Duration::from_secs(mine_every) {
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                if node.mining_paused() {
-                    std::thread::sleep(Duration::from_millis(50));
-                    continue;
-                }
-                match node.mine_block_until(to, &halted) {
-                    Ok(_) => node.note_mined(),
-                    // Paused mid-search: wait to be resumed.
-                    Err(bqpcoin::chain::ChainError::ShuttingDown)
-                        if !stopped() && node.mining_paused() => {}
-                    Err(bqpcoin::chain::ChainError::ShuttingDown) => break,
-                    Err(e) => warn!("mining failed: {e}"),
-                }
-            }
-        }));
+        node.start_miner(to, Duration::from_secs(mine_every), mine_paused);
     }
 
     let mut last_status = Instant::now() - Duration::from_secs(3600);
@@ -643,13 +613,10 @@ fn run_node(args: &[String]) {
             || rpc.as_ref().is_some_and(|r| r.stop_requested())
         {
             say!("stopping");
-            // The miner gives up within one PoW evaluation (or 100 ms of
-            // its wait between blocks); it is joined before the node stops,
-            // so nothing of it outlives the database.
-            miner_stop.store(true, std::sync::atomic::Ordering::SeqCst);
-            if let Some(m) = miner.take() {
-                let _ = m.join();
-            }
+            // The miner gives up within one PoW evaluation (or 20 ms of its
+            // wait between blocks); it is joined before the node stops, so
+            // nothing of it outlives the database.
+            node.stop_miner();
             if let Some(mut r) = rpc.take() {
                 r.shutdown();
             }

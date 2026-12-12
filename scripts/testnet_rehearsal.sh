@@ -200,8 +200,12 @@ PAY2=$(cli A send "$ADDR_C" 3.0 --fee "${FEE}base")
 wait_pool B "$PAY2"
 mine A 1                       # payment 2, confirmed on {A, B} only
 HA=$(checkpoint A B); HA=${HA%% *}
+# Payment 2 really is confirmed there, not merely pending: gone from both
+# pools, and its change (output 1) an unspent output of A's wallet.
+for n in A B; do in_pool "$n" "$PAY2" && fail "payment 2 still pending on $n"; done
+cli A wallet unspent | grep -q "\"$PAY2:1\"" || fail "payment 2's change isn't confirmed on A"
 mine D 3                       # the heavier side
-HD=$(checkpoint C D); HD=${HD%% *}
+CD=$(checkpoint C D); HD=${CD%% *}
 [ "$(info A height)" = "$HA" ] || fail "the partition leaked"
 [ "$HD" -gt "$HA" ] || fail "{C, D} isn't the heavier side"
 wait_balance C $((2 * COIN))
@@ -210,7 +214,7 @@ say "rejoin: A connects to both sides"
 stop A
 start A --max-outbound 0 --connect "$(pin B)" --connect "$(pin C)"
 CP=$(checkpoint A B C D); echo "converged on ${CP}"
-[ "${CP%% *}" = "$HD" ] || fail "converged at ${CP%% *}, not the heavier side's $HD"
+[ "$CP" = "$CD" ] || fail "converged on ${CP}, not the heavier side's ${CD}"
 # Payment 2 was confirmed only on the losing side: the reorg returns it to
 # the pool, it is relayed, and mined again.
 wait_pool D "$PAY2"

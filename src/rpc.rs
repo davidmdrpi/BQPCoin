@@ -705,9 +705,10 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
             })
         })),
         "getinfo" => {
-            let (height, tip) = node.tip();
-            let (chain_id, network, snapshot, mempool, mempool_bytes, caches, targets) = node
-                .with_state(|s| {
+            // Height, tip and targets from one hold of the chain, so they
+            // belong together across a retarget.
+            let (chain_id, network, snapshot, mempool, mempool_bytes, caches, targets, height, tip) =
+                node.with_state(|s| {
                     let tip = s.chain.tip();
                     (
                         *s.chain.chain_id(),
@@ -717,6 +718,8 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
                         s.mempool.bytes(),
                         s.chain.cache_sizes(),
                         (s.chain.tip_header().target, s.chain.expected_target(&tip)),
+                        s.chain.height(),
+                        tip,
                     )
                 });
             let w = wallet();
@@ -790,6 +793,12 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
                 .get(0)
                 .and_then(Value::as_bool)
                 .ok_or_else(|| params_err("enabled: true or false is required"))?;
+            if !node.has_miner() {
+                return Err(err(
+                    codes::MISC,
+                    "this node has no miner: start it with --mine-to",
+                ));
+            }
             match (on, p.opt_u64(1, "blocks")?) {
                 (true, Some(n)) => node.set_mining_blocks(n),
                 (_, Some(_)) => return Err(params_err("blocks: only when enabling")),

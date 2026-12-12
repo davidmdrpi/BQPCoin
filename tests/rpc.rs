@@ -735,7 +735,8 @@ fn balances_and_reserved_coins_over_rpc() {
 
 /// `setmining` pauses and resumes the node's own miner, and resumed for N
 /// blocks it pauses itself after the Nth; `getinfo` reports the pause, the
-/// budget and the tip's and next block's targets.
+/// budget and the tip's and next block's targets. A node without a miner
+/// refuses `setmining`.
 #[test]
 fn setmining_pauses_resumes_and_counts_blocks() {
     let n = node("rpc-setmining");
@@ -751,26 +752,30 @@ fn setmining_pauses_resumes_and_counts_blocks() {
         Params::regtest().genesis_target
     );
     assert_eq!(i["next_target"], i["target"]);
+    assert_eq!(r.code("setmining", json!([true])), codes::MISC, "no miner");
+    let pay = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"miner").address();
+    n.start_miner(pay, Duration::ZERO, true);
+    assert_eq!(r.ok("getinfo", json!([]))["mining_paused"], json!(true));
+    // Resumed for two blocks: exactly two, then paused.
+    let s = r.ok("setmining", json!([true, 2]));
+    assert_eq!(s["blocks_left"], json!(2));
+    let t = std::time::Instant::now();
+    while !n.mining_paused() && t.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(n.mining_paused());
+    assert_eq!(n.tip().0, 2);
+    assert_eq!(r.ok("getinfo", json!([]))["mining_blocks_left"], json!(0));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(n.tip().0, 2, "paused after its budget");
+    // Resumed without a count, then paused: the height stays put.
+    r.ok("setmining", json!([true]));
+    assert!(n.wait_until(Duration::from_secs(30), |s| s.chain.height() >= 4));
     let s = r.ok("setmining", json!([false]));
     assert_eq!(s["mining_paused"], json!(true));
-    assert!(n.mining_paused());
-    // Resumed for two blocks: the second pauses it.
-    let s = r.ok("setmining", json!([true, 2]));
-    assert_eq!(
-        (s["mining_paused"].clone(), s["blocks_left"].clone()),
-        (json!(false), json!(2))
-    );
-    n.note_mined();
-    assert!(!n.mining_paused());
-    assert_eq!(n.mining_blocks_left(), Some(1));
-    n.note_mined();
-    assert!(n.mining_paused(), "paused after its budget");
-    assert_eq!(r.ok("getinfo", json!([]))["mining_blocks_left"], json!(0));
-    // Resumed without a count: no limit.
-    r.ok("setmining", json!([true]));
-    n.note_mined();
-    assert!(!n.mining_paused());
-    assert_eq!(n.mining_blocks_left(), None);
+    let h = n.tip().0;
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(n.tip().0, h, "nothing after the pause returned");
     // A budget of zero pauses at once; a count only goes with enabling.
     r.ok("setmining", json!([true, 0]));
     assert!(n.mining_paused());

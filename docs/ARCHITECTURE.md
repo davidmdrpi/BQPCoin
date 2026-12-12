@@ -506,9 +506,12 @@ are clients of it.
   signing, to 52 ms, mostly admission verifying the 40 signatures.
 * **Methods.** Node: `getinfo`, `getblockcount`, `gettxoutsetinfo`, `stop` (a clean shutdown), `sendrawtransaction`, `getrawmempool`,
   `generatetoaddress` (regtest only), `setmining` (pause or resume the
-  node's own `--mine-to` miner, optionally for exactly N more blocks; a
-  search under way stops at its next evaluation and submits nothing; the
-  node can also start paused, `--mine-paused`). `getinfo` also reports
+  node's own `--mine-to` miner, optionally for exactly N more of its own
+  blocks; refused on a node without one). Its controls share one lock
+  with the miner's last check, submission and budget count, so once
+  `setmining` returns, no block found before it is submitted or counted:
+  a paused node's height stays put. The node can also start paused
+  (`--mine-paused`). `getinfo` also reports
   the tip's and the next block's PoW targets and whether mining is
   paused. Wallet: `createwallet` (returns the
   seed once, to back up), `restorewallet` (seed, passphrase, scheme,
@@ -1734,32 +1737,48 @@ A, the payer and first miner; B; C, the payee; D, the late joiner), the
 same sequence as the script, at the testnet's real PoW: about 12
 core-minutes per block at launch difficulty, so the first 100 blocks are
 about 20 core-hours and the run takes a day or two.
+Every node runs with a reachable P2P address and a persistent data
+directory (`--listen 0.0.0.0:19333 --datadir DIR`: the defaults are
+loopback and, without `--datadir`, in memory). The CLI unlocks a wallet for
+300 seconds by default and a restart locks it again, so A unlocks just
+before each payment.
 1. **Start.** S with `--no-default-seeds`; A, B and C with `--seed`
    pinned to S. Create A's and C's wallets (`wallet create`, which prints
    the address) and restart A with `--mine-to` that address and
    `--mine-paused`.
 2. **Mine to maturity, wallet locked.** `rpc setmining true 100` on A.
-   Leave A's wallet locked: check `wallet balances` until `spendable`
-   covers the first payment (at tip 100, a block-1 coinbase), and only
-   then `wallet unlock`.
-3. **Checkpoints.** Before each check, pause every miner
-   (`rpc setmining false`, or mine a counted run with
-   `setmining true N`), then compare `gettxoutsetinfo` (tip and UTXO
-   digest together) on every node, and record `getinfo`'s height,
-   `target` and `verification_caches`, and the process's peak memory.
+   A budget counts only that node's own blocks accepted as new tips (not
+   peers', not searches given up), so with several miners, pause each
+   (`setmining false`) once the height is reached instead. Leave A's
+   wallet locked: check `wallet balances` until `spendable` covers the
+   first payment (at tip 100, a block-1 coinbase).
+3. **Checkpoints.** Before each check, pause every miner. A pause that has
+   returned is final: the miner submits nothing found before it, so the
+   height stays put. Then compare `gettxoutsetinfo` (tip and UTXO digest
+   together) on every node, and record `getinfo`'s height, `target` and
+   `next_target` (read together with the height), `verification_caches`,
+   and the process's peak memory.
 4. **Late joiner.** Start D with `--seed` S once the chain has 100
    blocks; record its sync time.
-5. **Payments and the retarget.** A pays C; mine one block; checkpoint.
-   Mine to block 145 (`setmining true N` to land on it) and check every
-   node's `target` against `next_target` recorded at tip 143. On the real
-   testnet, the first period's span sets it, between a quarter and four
-   times the genesis target.
-6. **Seed loss, partition, rejoin.** Stop S and mine a block. Split A–B
-   from C–D (restart each with `--max-outbound 0` and `--connect` only to
-   its side), pay from A on its side, mine one block there and more on
-   the other side (D with `--mine-to`), then reconnect A to both sides
-   and check convergence on the heavier tip, the payment back in D's pool
-   and C's balance holding both payments.
+5. **Payment 1.** `wallet unlock` on A, pay C, and mine one block
+   (`setmining true 1`); checkpoint, and check C's confirmed balance.
+6. **The retarget.** Mine to tip 143 exactly (`setmining true N`),
+   checkpoint, and record `next_target`. Then mine two blocks, checkpoint,
+   and check every node's `target` equals it. On the real testnet the
+   first period's span sets it, between a quarter and four times the
+   genesis target.
+7. **Seed loss.** Stop S, mine a block, checkpoint.
+8. **Partition.** Split A–B from C–D: restart each with
+   `--max-outbound 0` and `--connect` only to its side, A and D with
+   `--mine-to` and `--mine-paused`. `wallet unlock` on A again (the
+   restart locked it), pay C, and mine one block on A. Check payment 2 is
+   confirmed there: gone from A's and B's pools, its change an unspent
+   output of A's wallet. Mine more blocks on D, and record the C–D
+   checkpoint (height and tip).
+9. **Rejoin.** Restart A connected to both sides. Check every node
+   converges on exactly the recorded C–D tip and UTXO digest, and that
+   payment 2 is back in D's pool. Mine one more block on D, checkpoint,
+   and check C's confirmed balance holds both payments.
 
 The numbers to record for sign-off: the build commit, D's sync time, the
 height and tip at each checkpoint, the targets around block 144, each

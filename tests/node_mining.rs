@@ -259,3 +259,109 @@ fn mining_diagnostics_are_bounded() {
         "the oldest dropped"
     );
 }
+
+/// Poll `f` (outside any node lock) for up to 30 s.
+fn eventually(mut f: impl FnMut() -> bool) -> bool {
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(30) {
+        if f() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    false
+}
+
+/// A hook that stops the node's own miner after its first winning
+/// evaluation, before submission, until released; later wins pass.
+struct Barrier {
+    won: Arc<AtomicBool>,
+    release: Arc<AtomicBool>,
+}
+
+fn barrier(n: &Node) -> Barrier {
+    let won = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let (w, r) = (won.clone(), release.clone());
+    let first = AtomicBool::new(true);
+    n.set_miner_submit_hook(Some(Arc::new(move || {
+        if first.swap(false, Ordering::SeqCst) {
+            w.store(true, Ordering::SeqCst);
+            while !r.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    })));
+    Barrier { won, release }
+}
+
+/// A pause that has returned is a checkpoint: a block the miner had already
+/// found when it was paused is dropped, so the height stays fixed. The
+/// miner is still alive afterwards: resumed for one block, it mines one.
+#[test]
+fn a_pause_drops_a_block_found_before_it() {
+    let n = node("pause-drops", Params::regtest());
+    n.start_miner(to(), Duration::ZERO, true);
+    let b = barrier(&n);
+    n.set_mining(true);
+    assert!(eventually(|| b.won.load(Ordering::SeqCst)), "a win");
+    let h = n.tip().0;
+    n.set_mining(false);
+    b.release.store(true, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(n.tip().0, h, "nothing submitted after the pause returned");
+    n.set_mining_blocks(1);
+    assert!(eventually(|| n.mining_paused()));
+    assert_eq!(n.tip().0, h + 1, "the miner is still alive");
+}
+
+/// A new budget set while a block from the old one is waiting to submit:
+/// that block is dropped, and exactly the new budget's blocks are mined.
+#[test]
+fn a_new_budget_counts_only_its_own_blocks() {
+    let n = node("budget-replaced", Params::regtest());
+    n.start_miner(to(), Duration::ZERO, true);
+    let b = barrier(&n);
+    n.set_mining_blocks(5);
+    assert!(eventually(|| b.won.load(Ordering::SeqCst)));
+    let h = n.tip().0;
+    n.set_mining_blocks(3);
+    b.release.store(true, Ordering::SeqCst);
+    assert!(eventually(|| n.mining_paused()));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(n.tip().0, h + 3, "exactly the new budget's three");
+    assert_eq!(n.mining_blocks_left(), Some(0));
+}
+
+/// A pause and an immediate resume around a winning search: the search is
+/// given up (its block dropped) and the miner carries on, so the next
+/// one-block run finishes.
+#[test]
+fn a_quick_pause_and_resume_keeps_the_miner_running() {
+    let n = node("quick-resume", Params::regtest());
+    n.start_miner(to(), Duration::ZERO, true);
+    let b = barrier(&n);
+    n.set_mining(true);
+    assert!(eventually(|| b.won.load(Ordering::SeqCst)));
+    let h = n.tip().0;
+    n.set_mining(false);
+    n.set_mining_blocks(1);
+    b.release.store(true, Ordering::SeqCst);
+    assert!(
+        eventually(|| n.mining_paused()),
+        "the one-block run finished"
+    );
+    assert_eq!(n.tip().0, h + 1);
+}
+
+/// Shutdown stops the node's own miner, mid-search, promptly.
+#[test]
+fn shutdown_stops_the_nodes_own_miner() {
+    let n = node("miner-shutdown", unminable());
+    n.start_miner(to(), Duration::ZERO, false);
+    std::thread::sleep(Duration::from_millis(100));
+    let t = Instant::now();
+    n.shutdown().unwrap();
+    assert!(t.elapsed() < Duration::from_secs(5));
+    assert_eq!(n.tip().0, 0);
+}
