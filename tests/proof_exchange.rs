@@ -35,8 +35,9 @@ fn write_proof() {
     std::fs::write(path(), proof.to_bytes()).unwrap();
 }
 
-/// Read a proof another build wrote, and verify it with this one; it must
-/// also fail for another context, so the check isn't vacuous.
+/// Read a proof another build wrote, and verify it with this one. It must
+/// also be refused for another context, and with any one of several bytes
+/// flipped, so the other build's verifier rejects as well as accepts.
 #[test]
 #[ignore = "run by scripts/cross_build_proofs.sh"]
 fn verify_proof() {
@@ -46,4 +47,13 @@ fn verify_proof() {
     let digest = sha256_short(&m);
     verify_preimage(&digest, m.len(), context, &proof).unwrap();
     assert!(verify_preimage(&digest, m.len(), b"another destination", &proof).is_err());
+    let n = bytes.len();
+    for at in [n / 7, n / 3, n / 2, 2 * n / 3, n - 9] {
+        let mut b = bytes.clone();
+        b[at] ^= 0x01;
+        let ok = StarkProof::from_bytes(&b)
+            .map(|p| verify_preimage(&digest, m.len(), context, &p).is_ok())
+            .unwrap_or(false);
+        assert!(!ok, "a flipped bit at byte {at} of {n} was accepted");
+    }
 }
