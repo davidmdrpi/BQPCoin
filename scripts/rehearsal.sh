@@ -14,6 +14,8 @@ set -euo pipefail
 BIN=${BQPCOIN:-target/release/bqpcoin}
 WORK=$(mktemp -d)
 export BQPCOIN_PASSPHRASE=rehearsal-only-not-secret
+# One fee, in base units, for every payment and every funding check.
+FEE=10000
 declare -A PID PORT ID PEAK
 PORT=([S]=19500 [A]=19502 [B]=19504 [C]=19506 [D]=19508)
 
@@ -143,8 +145,8 @@ echo "D synced 10 blocks in ${SYNC}s"
 
 say "payment 1: A pays C 2 BQP, mined by B"
 for n in A B C D; do wait_peers "$n" 2; done
-wait_spendable A 200001000
-cli A send "$ADDR_C" 2.0 >/dev/null
+wait_spendable A $((200000000 + FEE))
+cli A send "$ADDR_C" 2.0 --fee "${FEE}base" >/dev/null
 for _ in $(seq 100); do [ "$(info B mempool)" = 1 ] && break; sleep 0.2; done
 mine B 1
 wait_all height 11 S A B C D
@@ -162,9 +164,9 @@ start A --max-outbound 0 --connect "$(pin B)"
 start D --max-outbound 0
 start C --max-outbound 0 --connect "$(pin D)"
 wait_peers A 1; wait_peers C 1
-wait_spendable A 300001000
+wait_spendable A $((300000000 + FEE))
 cli A wallet unlock 3600 >/dev/null
-PAY2=$(cli A send "$ADDR_C" 3.0)
+PAY2=$(cli A send "$ADDR_C" 3.0 --fee "${FEE}base")
 for _ in $(seq 100); do [ "$(info B mempool)" = 1 ] && break; sleep 0.2; done
 mine A 1                       # payment 2, confirmed on {A, B} only
 wait_all height 13 A B

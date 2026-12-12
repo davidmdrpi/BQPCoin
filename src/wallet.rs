@@ -47,6 +47,9 @@ pub enum WalletError {
     SpentMismatch(OutPoint),
     /// No clause the wallet can satisfy alone at the next block.
     NotSpendableAlone(OutPoint),
+    /// The signing state couldn't be read or written, or a planned
+    /// one-time leaf couldn't sign: nothing was sent.
+    SigningState,
     /// The payment would be larger than a block template can hold (local
     /// policy, [`crate::miner::template_budget`]), sized before anything is
     /// signed: consolidate smaller coins first (pay yourself in parts).
@@ -799,6 +802,63 @@ impl Wallet {
         ptx.finalize().map_err(WalletError::Partial)
     }
 
+    /// For a payment `tx` (empty signatures) signed by keys `idxs`: plan a
+    /// one-time leaf for every input of a stateful key, under one hold of
+    /// the signing state, and reserve them only if the payment then fits
+    /// the template budget (stateless inputs at their scheme's longest).
+    /// `None` if there is no signing state, a key lacks enough leaves, or
+    /// it still wouldn't fit: then nothing is reserved.
+    fn plan_one_time(
+        &self,
+        chain: &Chain,
+        tx: &Transaction,
+        idxs: &[u32],
+    ) -> Result<Option<crate::signing_state::LeafPlan>, WalletError> {
+        let Some(state) = self.signing_state.as_ref() else {
+            return Ok(None);
+        };
+        let secrets = self.secrets()?;
+        let mut wants: Vec<(crate::hash::Hash512, u32, usize)> = vec![];
+        let mut pk_of: std::collections::BTreeMap<crate::hash::Hash512, PublicKey> =
+            Default::default();
+        for idx in idxs {
+            let key = &secrets.keys[idx];
+            if let Some(id) = key.public_key().one_time_key_id() {
+                match wants.iter_mut().find(|(k, _, _)| *k == id) {
+                    Some(w) => w.2 += 1,
+                    None => wants.push((id, key.one_time_keys(), 1)),
+                }
+                pk_of.insert(id, key.public_key().clone());
+            }
+        }
+        if wants.is_empty() {
+            return Ok(None);
+        }
+        let limit = crate::miner::template_budget(chain.params());
+        let one_time = SigScheme::LmsShake192Hybrid
+            .one_time_signature_len()
+            .expect("the hybrid's one-time length");
+        let lens: Vec<usize> = idxs
+            .iter()
+            .map(|i| {
+                let s = self.pubs[i].scheme;
+                if s.is_stateful() {
+                    one_time
+                } else {
+                    s.signature_len()
+                }
+            })
+            .collect();
+        let size = tx.serialized_size_with(lens);
+        state
+            .reserve_plan(
+                &wants,
+                &|id, leaf| chain.is_leaf_used(&pk_of[id], leaf),
+                &mut |_| size <= limit,
+            )
+            .map_err(|_| WalletError::SigningState)
+    }
+
     /// Sign `msg` with key `idx`: with a freshly reserved one-time leaf
     /// when the key is stateful and the wallet has signing state, else
     /// statelessly.
@@ -997,14 +1057,9 @@ impl Wallet {
                 address: self.primary_address(),
             });
         }
-        // Sized before anything is signed, with every signature at its
-        // scheme's longest: a hybrid input counts its fallback (16,225
-        // bytes), so the bound holds whether or not one-time leaves turn
-        // out to be available, and a refused payment reserves none.
-        let placeholder = |idx: u32| Witness::Key {
-            public_key: self.pubs[&idx].clone(),
-            signature: vec![0; self.pubs[&idx].scheme.signature_len()],
-        };
+        // The skeleton, with empty signatures: sizes are counted from it,
+        // never by building signatures (a 10,000-input consolidation would
+        // otherwise allocate hundreds of megabytes before being refused).
         let mut tx = Transaction {
             version: 1,
             claim: None,
@@ -1012,24 +1067,68 @@ impl Wallet {
                 .iter()
                 .map(|(op, o)| TxIn {
                     prev: *op,
-                    witness: placeholder(self.by_address[&o.address]),
+                    witness: Witness::Key {
+                        public_key: self.pubs[&self.by_address[&o.address]].clone(),
+                        signature: vec![],
+                    },
                 })
                 .collect(),
             outputs,
             lock_time: 0,
         };
-        fits_template(chain, tx.serialized_size(), tx.inputs.len())?;
-        // The sighash excludes witnesses, so every input can be signed
-        // against the same skeleton. With signing state, a stateful key
-        // spends one freshly reserved leaf per input while it has any;
-        // otherwise, and for stateless keys, the signature is stateless.
-        for (i, (_, spent)) in selected.iter().enumerate() {
-            let idx = self.by_address[&spent.address];
-            let msg = tx.sighash(chain.chain_id(), i, spent);
-            tx.inputs[i].witness = Witness::Key {
-                public_key: self.pubs[&idx].clone(),
-                signature: self.sign_with(chain, idx, msg.as_bytes())?,
+        let idxs: Vec<u32> = selected
+            .iter()
+            .map(|(_, o)| self.by_address[&o.address])
+            .collect();
+        let scheme = |idx: &u32| self.pubs[idx].scheme;
+        // The fast path: every signature at its scheme's longest (a hybrid
+        // input at its 16,225-byte fallback), a bound that holds whether or
+        // not one-time leaves turn out to be available.
+        let bound = tx.serialized_size_with(idxs.iter().map(|i| scheme(i).signature_len()));
+        if bound <= crate::miner::template_budget(chain.params()) {
+            for (i, (_, spent)) in selected.iter().enumerate() {
+                let msg = tx.sighash(chain.chain_id(), i, spent);
+                tx.inputs[i].witness = Witness::Key {
+                    public_key: self.pubs[&idxs[i]].clone(),
+                    signature: self.sign_with(chain, idxs[i], msg.as_bytes())?,
+                };
+            }
+        } else {
+            // Too large if any hybrid input fell back: plan one-time leaves
+            // for every hybrid input under one hold of the signing state,
+            // size the payment with them, and reserve them only if it fits.
+            // Nothing is reserved otherwise.
+            let planned = self.plan_one_time(chain, &tx, &idxs)?;
+            let Some(plan) = planned else {
+                return Err(WalletError::TooLarge {
+                    bytes: bound,
+                    limit: crate::miner::template_budget(chain.params()),
+                    inputs: tx.inputs.len(),
+                });
             };
+            let mut next: std::collections::BTreeMap<crate::hash::Hash512, usize> =
+                Default::default();
+            for (i, (_, spent)) in selected.iter().enumerate() {
+                let idx = idxs[i];
+                let msg = tx.sighash(chain.chain_id(), i, spent);
+                let key = &self.secrets()?.keys[&idx];
+                let signature = match key.public_key().one_time_key_id() {
+                    // A planned leaf: it signs, or the payment fails. It
+                    // never silently falls back to the longer signature.
+                    Some(id) => {
+                        let k = next.entry(id).or_default();
+                        let leaf = plan[&id][*k];
+                        *k += 1;
+                        key.sign_one_time(leaf, msg.as_bytes())
+                            .ok_or(WalletError::SigningState)?
+                    }
+                    None => key.sign(msg.as_bytes()),
+                };
+                tx.inputs[i].witness = Witness::Key {
+                    public_key: self.pubs[&idx].clone(),
+                    signature,
+                };
+            }
         }
         // The signed size, exactly (never above the bound above).
         fits_template(chain, tx.serialized_size(), tx.inputs.len())?;

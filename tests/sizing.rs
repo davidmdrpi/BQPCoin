@@ -119,6 +119,17 @@ fn mainnet_payment_size_boundaries() {
             ],
         };
         assert_eq!(tx.serialized_size(), last, "{scheme:?}");
+        // Counted without the signatures: the same.
+        let mut skeleton = tx.clone();
+        for i in &mut skeleton.inputs {
+            if let Witness::Key { signature, .. } = &mut i.witness {
+                signature.clear();
+            }
+        }
+        assert_eq!(
+            skeleton.serialized_size_with(vec![scheme.signature_len(); n as usize]),
+            last
+        );
         assert!(last <= budget);
         tx.inputs.push(input(n));
         assert_eq!(tx.serialized_size(), next, "{scheme:?}");
@@ -195,31 +206,92 @@ fn the_wallet_refuses_a_payment_too_large_for_a_block() {
     }
 }
 
-/// A hybrid wallet sizes every input at its fallback length, so the bound
-/// holds whether or not one-time leaves are available; a refused payment
-/// reserves no leaf (the next payment signs with leaf 0).
+/// The leaf of a one-time signature, or `None` for the fallback.
+fn leaf_of(sig: &[u8]) -> Option<u32> {
+    match sig.len() {
+        901 => Some(u32::from_be_bytes(sig[1..5].try_into().unwrap())),
+        16_225 => None,
+        n => panic!("unexpected signature length {n}"),
+    }
+}
+
+/// A hybrid payment too large at its fallback length is planned with
+/// one-time leaves under one hold of the signing state, and goes ahead if
+/// that fits. The template here holds one fallback input (17,225 bytes)
+/// but two one-time inputs: with fresh leaves the two-input payment is
+/// signed with leaves 0 and 1; with one leaf left it is refused and that
+/// leaf is not consumed; without signing state (a restored wallet) it is
+/// refused.
 #[test]
-fn a_refused_hybrid_payment_uses_no_one_time_leaf() {
+fn hybrid_payments_use_planned_leaves_when_the_fallback_is_too_large() {
     let dir = std::env::temp_dir().join(format!("bqpcoin-sizing-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let w = Wallet::generate_with_signing_state(SigScheme::LmsShake192Hybrid, &dir.join("state"))
+    let path = dir.join("state");
+    let w = Wallet::generate_with_signing_state(SigScheme::LmsShake192Hybrid, &path).unwrap();
+    let state = bqpcoin::signing_state::SigningState::open(&path).unwrap();
+    let key = w.primary_key_id();
+    // Too small even with one-time signatures (a two-input payment needs
+    // 2,294 bytes): refused, and the plan reserves nothing.
+    let tiny = paying(
+        small_blocks(2_000 + TEMPLATE_RESERVE),
+        w.primary_address(),
+        3,
+    );
+    assert!(matches!(
+        w.pay(&tiny, other(), 80 * COIN, 1_000),
+        Err(WalletError::TooLarge { inputs: 2, .. })
+    ));
+    assert_eq!(state.next_leaf(&key).unwrap(), 0, "nothing reserved");
+    let budget = 16_225 + 1_000;
+    let chain = paying(
+        small_blocks(budget + TEMPLATE_RESERVE),
+        w.primary_address(),
+        3,
+    );
+    // Fresh: both inputs one-time, leaves 0 and 1.
+    let tx = w.pay(&chain, other(), 80 * COIN, 1_000).unwrap();
+    assert_eq!(tx.inputs.len(), 2);
+    assert!(tx.serialized_size() <= budget);
+    let leaves: Vec<_> = tx
+        .inputs
+        .iter()
+        .map(|i| leaf_of(i.witness.key().unwrap().1))
+        .collect();
+    assert_eq!(leaves, vec![Some(0), Some(1)]);
+    // One leaf left: the plan needs two, so nothing is reserved.
+    let total = 1024;
+    let taken = state
+        .reserve_plan(
+            &[(key, total, total as usize - 3)],
+            &|_, _| false,
+            &mut |_| true,
+        )
+        .unwrap()
         .unwrap();
-    // Room for one hybrid input at its fallback length, not two.
-    let one = 16_225 + 1_000;
-    let chain = paying(small_blocks(one + TEMPLATE_RESERVE), w.primary_address(), 3);
+    assert_eq!(taken[&key].last(), Some(&(total - 2)));
+    assert_eq!(state.next_leaf(&key).unwrap(), total - 1);
     assert!(matches!(
         w.pay(&chain, other(), 80 * COIN, 1_000),
         Err(WalletError::TooLarge { inputs: 2, .. })
     ));
-    let tx = w.pay(&chain, other(), 10 * COIN, 1_000).unwrap();
-    let sig = &tx.inputs[0].witness.key().unwrap().1;
-    assert_eq!(sig.len(), 901, "a one-time signature");
     assert_eq!(
-        u32::from_be_bytes(sig[1..5].try_into().unwrap()),
-        0,
-        "leaf 0"
+        state.next_leaf(&key).unwrap(),
+        total - 1,
+        "no leaf consumed"
     );
+    // The last leaf still signs a payment that fits.
+    let tx = w.pay(&chain, other(), 10 * COIN, 1_000).unwrap();
+    assert_eq!(
+        leaf_of(tx.inputs[0].witness.key().unwrap().1),
+        Some(total - 1)
+    );
+    // Restored from the seed, without signing state: only the fallback.
+    let restored = Wallet::from_seed(w.seed().unwrap(), SigScheme::LmsShake192Hybrid);
+    assert!(matches!(
+        restored.pay(&chain, other(), 80 * COIN, 1_000),
+        Err(WalletError::TooLarge { inputs: 2, .. })
+    ));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -246,76 +318,175 @@ fn an_oversized_saved_transaction_is_left_out_on_reload() {
     let _ = std::fs::remove_file(&path);
 }
 
-/// The balance by what the next block can spend, with testnet's maturity
-/// (100): A mines blocks 1-10, others mine after.
+/// The balance by what the next block can spend, on a node with testnet's
+/// maturity (100): A mines blocks 1-10, others mine after. The pending
+/// payment is in the node's real pool throughout (reserved via
+/// `mempool.spends`): across a restart, its confirmation, and a reorg that
+/// returns it to the pool by the node's own recovery.
 #[test]
 fn balances_follow_maturity_pending_spends_restarts_and_reorgs() {
+    use bqpcoin::net::node::{Node, NodeConfig};
     let mut params = Params::regtest();
     params.coinbase_maturity = 100;
     let a = Wallet::from_seed([4; 64], SigScheme::SlhDsaShake128f);
     let dir = std::env::temp_dir().join(format!("bqpcoin-balances-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let mut chain = Chain::open(params.clone(), &dir.join("chain.redb")).unwrap();
-    let mut at_90 = Hash512::ZERO;
+    let start = || {
+        let id = KeyPair::from_seed(params.p2p_identity_scheme, b"balances");
+        let mut c = NodeConfig::new(params.clone(), id);
+        c.listen = Some("127.0.0.1:0".parse().unwrap());
+        c.set_max_outbound(0);
+        c.data_dir = Some(dir.clone());
+        Node::start(c).unwrap()
+    };
+    let balances = |n: &Node| n.with_state(|s| a.balances(&s.chain, &|op| s.mempool.spends(op)));
+    let b = |spendable, immature, reserved, confirmed| Balances {
+        spendable,
+        immature,
+        reserved,
+        confirmed,
+    };
+    // Blocks spaced 600 s apart: mining them back to back would raise
+    // regtest's difficulty at every retarget.
+    let spaced = |n: &Node, to: Address| {
+        let blk = n.with_state(|s| block_on(&s.chain, s.chain.tip(), vec![], to, 0));
+        n.submit_block(blk).unwrap();
+    };
+    let n = start();
     for h in 1..=99 {
         let to = if h <= 10 {
             a.primary_address()
         } else {
             other()
         };
-        extend(&mut chain, vec![], to);
-        if h == 90 {
-            at_90 = chain.tip();
-        }
+        spaced(&n, to);
     }
-    let bqp = |b: Balances| [b.spendable, b.immature, b.reserved, b.confirmed].map(|v| v / COIN);
-    let none = |_: &OutPoint| false;
-    assert_eq!(chain.height(), 99);
-    assert_eq!(bqp(a.balances(&chain, &none)), [0, 500, 0, 500], "tip 99");
-    extend(&mut chain, vec![], other());
-    assert_eq!(bqp(a.balances(&chain, &none)), [50, 450, 0, 500], "tip 100");
-    // A pending payment reserves the one spendable coin.
-    let mut pool = Mempool::new();
-    let tx = a.pay(&chain, other(), 10 * COIN, 1_000).unwrap();
-    pool.add(tx, &mut chain).unwrap();
-    let pending = |op: &OutPoint| pool.spends(op);
+    assert_eq!(balances(&n), b(0, 500 * COIN, 0, 500 * COIN), "tip 99");
+    spaced(&n, other());
     assert_eq!(
-        bqp(a.balances(&chain, &pending)),
-        [0, 450, 50, 500],
+        balances(&n),
+        b(50 * COIN, 450 * COIN, 0, 500 * COIN),
+        "tip 100"
+    );
+    let fork = n.tip().1;
+    let tx = n
+        .with_state(|s| {
+            a.pay_excluding(
+                &s.chain,
+                &|op| s.mempool.spends(op),
+                other(),
+                10 * COIN,
+                1_000,
+            )
+        })
+        .unwrap();
+    let spent = tx.inputs[0].prev;
+    let txid = n.submit_tx(tx).unwrap();
+    assert_eq!(
+        balances(&n),
+        b(0, 450 * COIN, 50 * COIN, 500 * COIN),
         "pending"
     );
-    // Across a restart, with the pool saved and reloaded.
-    let pool_file = dir.join("mempool.dat");
-    pool.save(&pool_file, chain.chain_id()).unwrap();
-    drop(chain);
-    let mut chain = Chain::open(params, &dir.join("chain.redb")).unwrap();
-    let mut pool = Mempool::new();
-    assert_eq!(pool.load(&pool_file, &mut chain).unwrap().accepted, 1);
-    let pending = |op: &OutPoint| pool.spends(op);
+    // Restart: the pool is saved at shutdown and reloaded.
+    drop(n);
+    let n = start();
+    assert!(n.with_state(|s| s.mempool.contains(&txid)));
     assert_eq!(
-        bqp(a.balances(&chain, &pending)),
-        [0, 450, 50, 500],
+        balances(&n),
+        b(0, 450 * COIN, 50 * COIN, 500 * COIN),
         "after a restart"
     );
-    // The payment removed from the pool.
-    assert_eq!(bqp(a.balances(&chain, &none)), [50, 450, 0, 500], "removed");
-    // A reorganisation replacing blocks 91-100 with eleven others: the tip
-    // is 101, so coinbases 1 and 2 are mature for block 102.
-    let mut prev = at_90;
-    for _ in 0..11 {
-        let b = block_on(&chain, prev, vec![], other(), 7);
-        prev = b.hash();
-        chain.submit_block(b, None).unwrap();
-    }
-    assert_eq!(chain.height(), 101);
+    // Confirmed in block 101: out of the pool, its input no longer
+    // reserved, its change spendable, coinbase 2 now mature too.
+    n.mine_block(other()).unwrap();
+    assert!(n.with_state(|s| !s.mempool.contains(&txid) && !s.mempool.spends(&spent)));
+    let change = 40 * COIN - 1_000;
     assert_eq!(
-        bqp(a.balances(&chain, &none)),
-        [100, 400, 0, 500],
+        balances(&n),
+        b(50 * COIN + change, 400 * COIN, 0, 450 * COIN + change),
+        "confirmed"
+    );
+    // A heavier branch from tip 100 takes block 101 off: the node returns
+    // the payment to its pool, which reserves its input again. Tip 102:
+    // coinbases 1-3 mature for block 103, coinbase 1 reserved.
+    let rival = |prev: Hash512, tag: u64| {
+        n.with_state(|s| {
+            let chain = &s.chain;
+            let height = chain.height_of(&prev).unwrap() + 1;
+            let cb = Transaction::coinbase(
+                height,
+                vec![TxOut {
+                    value: chain.params().subsidy(height),
+                    address: other(),
+                }],
+            );
+            let mut blk = Block {
+                header: BlockHeader {
+                    version: 1,
+                    prev,
+                    merkle_root: merkle_root(&[cb.wtxid()]),
+                    time: chain.block(&prev).unwrap().header.time + 1 + tag,
+                    target: chain.expected_target(&prev),
+                    nonce: 0,
+                },
+                txs: vec![cb],
+            };
+            miner::mine(&mut blk, &chain.params().pow, 1 << 20).unwrap();
+            blk
+        })
+    };
+    let r1 = rival(fork, 5);
+    n.submit_block(r1.clone()).unwrap();
+    let r2 = rival(r1.hash(), 5);
+    n.submit_block(r2.clone()).unwrap();
+    assert_eq!(n.tip(), (102, r2.hash()));
+    assert!(n.with_state(|s| s.mempool.contains(&txid) && s.mempool.spends(&spent)));
+    assert_eq!(
+        balances(&n),
+        b(100 * COIN, 350 * COIN, 50 * COIN, 500 * COIN),
         "after a reorg"
     );
-    // getbalance's scalar is unchanged: the confirmed total.
-    assert_eq!(a.balance(&chain), 500 * COIN);
-    drop(chain);
+    // getbalance's scalar: the confirmed total.
+    assert_eq!(n.with_state(|s| a.balance(&s.chain)), 500 * COIN);
+    drop(n);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Counting the signatures matches serializing them across the input
+/// count's length-prefix change (252 to 253 inputs), for each length.
+#[test]
+fn counted_sizes_match_serialization() {
+    for scheme in [SigScheme::SlhDsaShake128f, SigScheme::LmsShake192Hybrid] {
+        for n in [1u32, 252, 253] {
+            for len in [0usize, 252, 253, 901, scheme.signature_len()] {
+                let tx = |sig: Vec<u8>| Transaction {
+                    version: 1,
+                    claim: None,
+                    lock_time: 0,
+                    inputs: (0..n)
+                        .map(|index| TxIn {
+                            prev: OutPoint {
+                                txid: Hash512::ZERO,
+                                index,
+                            },
+                            witness: Witness::Key {
+                                public_key: PublicKey {
+                                    scheme,
+                                    bytes: vec![0; scheme.public_key_len()],
+                                },
+                                signature: sig.clone(),
+                            },
+                        })
+                        .collect(),
+                    outputs: vec![],
+                };
+                assert_eq!(
+                    tx(vec![]).serialized_size_with(vec![len; n as usize]),
+                    tx(vec![0; len]).serialized_size(),
+                    "{scheme:?} {n} {len}"
+                );
+            }
+        }
+    }
 }

@@ -513,16 +513,25 @@ are clients of it.
   block limit less the miner's 4 KiB header-and-coinbase reserve
   (16,773,120 bytes on mainnet), is shared by the miner, the wallet and
   the mempool:
-  * the wallet builds the payment with every signature at its scheme's
-    longest, so a hybrid input counts its fallback (16,225 bytes)
-    whether or not a one-time leaf turns out to be available (checking a
-    leaf and reserving it take separate locks, so a check can't promise
-    the path), and refuses it before signing if that bound is over the
-    budget, saying how many inputs it needed and to consolidate first.
-    A refused payment reserves no one-time leaf. The signed size is
-    checked exactly too. On mainnet a two-output payment fits 560 256s
-    inputs (16,760,396 bytes) but not 561, or 1,026 192s inputs but not
-    1,027;
+  * the wallet counts the payment's size without building any signature
+    (`Transaction::serialized_size_with`: the unsigned transaction plus
+    each signature's length and length prefix), first with every
+    signature at its scheme's longest, a hybrid input at its fallback
+    (16,225 bytes). If that bound fits, it signs as usual. If not, and
+    the payment spends hybrid inputs whose signing state is attached, it
+    plans one-time leaves for the whole payment under a single hold of
+    the signing-state lock (`SigningState::reserve_plan`): each such
+    input is counted at the one-time length (901 bytes), and leaves are
+    reserved, one durable write per key, only if every key has enough
+    and the payment then fits. Each planned input signs with its leaf;
+    none falls back, so the size can't grow after the check (a leaf that
+    can't be used is `WalletError::SigningState`). Otherwise the payment
+    is refused before signing, saying how many inputs it needed and to
+    consolidate first, and no leaf is reserved. A restored wallet
+    without signing state, or one whose keys lack enough leaves, gets
+    the fallback bound. The signed size is checked exactly too. On
+    mainnet a two-output payment fits 560 256s inputs (16,760,396 bytes)
+    but not 561, or 1,026 192s inputs but not 1,027;
   * a policy spend's bound (`PartialTx::max_final_size`) counts, per key
     condition, the k longest of its signatures: those present at their
     length, the rest at their scheme's longest. It is checked when the

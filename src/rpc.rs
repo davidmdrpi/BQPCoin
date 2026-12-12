@@ -312,9 +312,11 @@ impl RpcServer {
         self.ctx.stop.load(Ordering::SeqCst)
     }
 
-    /// Stop serving: no new connections, open ones closed (a request being
-    /// handled finishes, but can't answer), and their threads waited for,
-    /// up to ten seconds. Then the wallet is locked and the cookie removed.
+    /// Stop serving: no new connections; open ones have their read half
+    /// closed, so one waiting for a request ends while one being handled
+    /// finishes and can still write its answer (a `generatetoaddress`
+    /// ending with "shutting down", say); their threads are waited for, up
+    /// to ten seconds. Then the wallet is locked and the cookie removed.
     pub fn shutdown(&mut self) {
         self.ctx.shutdown.store(true, Ordering::SeqCst);
         for t in self.threads.drain(..) {

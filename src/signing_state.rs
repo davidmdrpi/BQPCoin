@@ -61,6 +61,10 @@ use std::sync::Mutex;
 
 use crate::hash::{Hash512, tagged_hash};
 
+/// The one-time leaves planned for a payment, per hybrid key id, in the
+/// order its inputs will use them.
+pub type LeafPlan = BTreeMap<Hash512, Vec<u32>>;
+
 const STATE_MAGIC: &[u8; 8] = b"BQPLEAF2";
 /// Version 3 adds the inode generation; older lock files are refused (the
 /// wallet signs with its fallback).
@@ -450,6 +454,61 @@ impl SigningState {
     pub fn next_leaf(&self, key: &Hash512) -> io::Result<u32> {
         let mut held = self.hold()?;
         Ok(self.current(&mut held)?.next.get(key).copied().unwrap_or(0))
+    }
+
+    /// Plan and reserve leaves for a whole payment under **one** hold of
+    /// the lock, so no other signer can take them between the plan and the
+    /// reservation. `wants` lists, per key, its tree size and how many
+    /// leaves it needs; leaves `used` says the chain already records are
+    /// skipped (and consumed). `fits` sees the complete plan before anything
+    /// is written: if any key lacks enough leaves, or `fits` refuses (the
+    /// payment would be too large), nothing is reserved and `None` returned.
+    /// Otherwise each key's leaves are reserved by one durable write per
+    /// key, recording its highest leaf as the pending reservation, so
+    /// recovery after a crash (or a backup put back) keeps every leaf of
+    /// that key consumed, as for [`Self::reserve`].
+    pub fn reserve_plan(
+        &self,
+        wants: &[(Hash512, u32, usize)],
+        used: &dyn Fn(&Hash512, u32) -> bool,
+        fits: &mut dyn FnMut(&LeafPlan) -> bool,
+    ) -> io::Result<Option<LeafPlan>> {
+        let mut held = self.hold()?;
+        let mut state = self.current(&mut held)?;
+        let mut plan = LeafPlan::new();
+        for &(key, leaves, n) in wants {
+            let mut leaf = state.next.get(&key).copied().unwrap_or(0);
+            let mut got = Vec::with_capacity(n);
+            while got.len() < n && leaf < leaves {
+                if !used(&key, leaf) {
+                    got.push(leaf);
+                }
+                leaf += 1;
+            }
+            if got.len() < n {
+                return Ok(None);
+            }
+            plan.insert(key, got);
+        }
+        if !fits(&plan) {
+            return Ok(None);
+        }
+        for (key, got) in &plan {
+            let Some(&last) = got.last() else { continue };
+            let prev = held.read()?.file;
+            state.next.insert(*key, last + 1);
+            state.count += 1;
+            let (tmp, id) = self.write_pending(&state)?;
+            held.write(&Lock {
+                token: state.token,
+                count: state.count,
+                file: id,
+                prev,
+                pending: (*key, last),
+            })?;
+            self.install(&tmp)?;
+        }
+        Ok(Some(plan))
     }
 
     /// Reserve the lowest unreserved leaf of `key` (of `leaves`), durably:
