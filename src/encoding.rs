@@ -49,6 +49,16 @@ impl Writer {
         self.buf.extend_from_slice(&v.to_le_bytes());
         self
     }
+    /// How many bytes [`Self::varint`] writes for `v`.
+    pub fn varint_len(v: u64) -> usize {
+        match v {
+            0..=0xfc => 1,
+            0xfd..=0xffff => 3,
+            0x1_0000..=0xffff_ffff => 5,
+            _ => 9,
+        }
+    }
+
     pub fn varint(&mut self, v: u64) -> &mut Self {
         match v {
             0..=0xfc => self.u8(v as u8),

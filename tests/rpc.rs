@@ -26,10 +26,15 @@ fn node(tag: &str) -> Arc<Node> {
 }
 
 fn node_on(tag: &str, params: Params) -> Arc<Node> {
+    node_with(tag, params, |_| {})
+}
+
+fn node_with(tag: &str, params: Params, f: impl FnOnce(&mut NodeConfig)) -> Arc<Node> {
     let id = KeyPair::from_seed(params.p2p_identity_scheme, tag.as_bytes());
     let mut c = NodeConfig::new(params, id);
     c.listen = Some("127.0.0.1:0".parse().unwrap());
     c.set_max_outbound(0);
+    f(&mut c);
     Arc::new(Node::start(c).unwrap())
 }
 
@@ -611,16 +616,26 @@ fn the_rpc_address_is_recorded_in_the_data_directory() {
 fn rpc_shutdown_ends_an_unfinished_generatetoaddress() {
     let mut params = Params::regtest();
     params.genesis_target = 1; // no nonce meets it in a test's lifetime
-    let n = node_on("rpc-gen-stop", params);
+    // A short template refresh, so the miner reports progress soon.
+    let n = node_with("rpc-gen-stop", params, |c| {
+        c.template_refresh = std::time::Duration::from_millis(20)
+    });
     let d = dir("rpc-gen-stop");
     let mut rpc = Rpc::start(&n, &d);
     let (addr, cookie) = (rpc.addr(), rpc::read_cookie(&d).unwrap());
     let to = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"x")
         .address()
         .encode();
+    let payout = Address::decode(&to).unwrap();
     let call =
         std::thread::spawn(move || rpc::call(addr, &cookie, "generatetoaddress", json!([1, to])));
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    // Wait until the handler is mining (it has run evaluations), not just
+    // until the request was sent.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while n.mining_progress(&payout).0 == 0 {
+        assert!(std::time::Instant::now() < deadline, "never started mining");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     assert!(!call.is_finished(), "still searching");
     let t = std::time::Instant::now();
     rpc.server.shutdown();
@@ -661,4 +676,59 @@ fn the_utxo_digest_comes_with_its_tip_and_not_from_getinfo() {
     let (digest, count) = n.with_state(|s| (s.chain.utxo_digest(), s.chain.utxo_count()));
     assert_eq!(set["utxo_digest"], json!(digest.to_hex()));
     assert_eq!(set["utxos"], json!(count));
+}
+
+/// getbalance stays the confirmed scalar; getwalletinfo adds the breakdown,
+/// and listunspent marks the coins a pending payment already spends.
+#[test]
+fn balances_and_reserved_coins_over_rpc() {
+    let n = node("rpc-balances");
+    let d = dir("balances");
+    let r = Rpc::start(&n, &d);
+    let created = r.ok("createwallet", json!(["pass phrase"]));
+    let addr = created["address"].as_str().unwrap().to_string();
+    // Two coinbases to the wallet at heights 1 and 2; at tip 2 only the
+    // first is mature for block 3 (regtest maturity: 2).
+    mine(&n, &addr, 2);
+    let other = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"o")
+        .address()
+        .encode();
+    let b = r.ok("getwalletinfo", json!([]))["balances"].clone();
+    assert_eq!(b["confirmed"], json!(100 * COIN));
+    assert_eq!(b["spendable"], json!(50 * COIN), "only the first is mature");
+    assert_eq!(b["immature"], json!(50 * COIN));
+    assert_eq!(b["reserved"], json!(0));
+    r.ok("walletpassphrase", json!(["pass phrase", 60]));
+    r.ok("send", json!([other, COIN, 2_000]));
+    let b = r.ok("getwalletinfo", json!([]))["balances"].clone();
+    assert_eq!(b["spendable"], json!(0));
+    assert_eq!(b["reserved"], json!(50 * COIN));
+    assert_eq!(
+        r.ok("getbalance", json!([])),
+        json!(100 * COIN),
+        "the scalar is unchanged"
+    );
+    let coins = r.ok("listunspent", json!([]));
+    assert_eq!(coins.as_array().unwrap().len(), 1);
+    assert_eq!(coins[0]["reserved"], json!(true));
+    // The unreserved coins add up to the spendable balance.
+    let unreserved = |coins: &Value| -> u64 {
+        coins
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["reserved"] == json!(false))
+            .map(|c| c["value"].as_u64().unwrap())
+            .sum()
+    };
+    assert_eq!(unreserved(&coins), b["spendable"].as_u64().unwrap());
+    // After a block confirms the payment, nothing is reserved, and the sum
+    // still matches.
+    mine(&n, &other, 1);
+    let b = r.ok("getwalletinfo", json!([]))["balances"].clone();
+    assert_eq!(b["reserved"], json!(0));
+    assert_eq!(
+        unreserved(&r.ok("listunspent", json!([]))),
+        b["spendable"].as_u64().unwrap()
+    );
 }

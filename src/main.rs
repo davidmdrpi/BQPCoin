@@ -26,7 +26,7 @@ USAGE:
     Wallet and co-signing (talk to a running node over its RPC; give the
     node's --datadir, which holds the cookie, and --network if not regtest):
     bqpcoin wallet create [--scheme S] | restore [--seed-file F] [--keys N] [--scheme S]
-                   | unlock [SECONDS] | lock | rescan [--keys N] | info | address | balance
+                   | unlock [SECONDS] | lock | rescan [--keys N] | info | address | balance | balances
                    | unspent | seed
     bqpcoin send ADDRESS AMOUNT [--fee N]
     bqpcoin descriptor newkey | import DESCRIPTOR | list | coins
@@ -86,6 +86,12 @@ USAGE:
     std::process::exit(2)
 }
 
+/// A command-line mistake: say what, and exit before doing anything.
+fn arg_error(m: impl std::fmt::Display) -> ! {
+    eprintln!("error: {m} (bqpcoin with no arguments shows the usage)");
+    std::process::exit(2)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -97,8 +103,23 @@ fn main() {
     }
     let mut scheme = SigScheme::SlhDsaShake256s;
     let mut blocks = 5u32;
+    // Each command takes only its own options, each once.
+    let command = args.first().map(String::as_str).unwrap_or("");
+    let allowed: &[&str] = match command {
+        "demo" => &["--scheme", "--blocks"],
+        "keygen" => &["--scheme"],
+        "pow-bench" => &["--evals"],
+        _ => &[],
+    };
+    let mut seen = std::collections::HashSet::new();
     let mut it = args.iter().skip(1);
     while let Some(a) = it.next() {
+        if !allowed.contains(&a.as_str()) {
+            arg_error(format!("{command} doesn't take {a:?}"));
+        }
+        if !seen.insert(a.clone()) {
+            arg_error(format!("{a} given twice"));
+        }
         match a.as_str() {
             "--scheme" => {
                 scheme = it
@@ -106,13 +127,12 @@ fn main() {
                     .and_then(|s| parse_scheme(s))
                     .unwrap_or_else(|| usage())
             }
-            "--blocks" | "--evals" => {
+            _ => {
                 blocks = it
                     .next()
                     .and_then(|s| s.parse().ok())
                     .unwrap_or_else(|| usage())
             }
-            _ => usage(),
         }
     }
     match args.first().map(String::as_str) {
@@ -423,7 +443,13 @@ fn run_node(args: &[String]) {
     let mut default_seeds = true;
     let mut local_peers = false;
     let mut it = args.iter();
+    // Every option but the repeatable --connect and --seed may be given
+    // once: a second value would silently replace the first.
+    let mut seen = std::collections::HashSet::new();
     while let Some(a) = it.next() {
+        if !matches!(a.as_str(), "--connect" | "--seed") && !seen.insert(a.clone()) {
+            arg_error(format!("node: {a} given twice"));
+        }
         let mut val = || it.next().cloned().unwrap_or_else(|| usage());
         match a.as_str() {
             "--network" => params = Params::by_name(&val()).unwrap_or_else(|| usage()),
@@ -684,9 +710,14 @@ mod client {
                 let v = it
                     .next()
                     .unwrap_or_else(|| die(format!("{name} needs a value")));
-                a.flags.insert(name.to_string(), v.clone());
+                // A second value would silently replace the first.
+                if a.flags.insert(name.to_string(), v.clone()).is_some() {
+                    die(format!("{name} given twice"));
+                }
             } else if switches.contains(&name) {
-                a.switches.insert(name.to_string());
+                if !a.switches.insert(name.to_string()) {
+                    die(format!("{name} given twice"));
+                }
             } else if name.starts_with("--") {
                 die(format!("unknown option {name}"))
             } else {
@@ -716,12 +747,37 @@ mod client {
         }
     }
 
-    /// The positional counts of a subcommand of `wallet`, `descriptor` or
-    /// `partial` (its own name included), with its usage.
+    /// Refuse an option the command (or subcommand) doesn't take, before
+    /// anything connects: a command family parses all its members'
+    /// options, so `wallet create --seed-file F` would otherwise create a
+    /// fresh wallet, ignoring the seed. `--datadir`, `--rpc` and
+    /// `--network` go with every command.
+    fn options(a: &Args, allowed: &[&str], what: &str) {
+        for name in a.flags.keys().chain(a.switches.iter()) {
+            if !["--datadir", "--rpc", "--network"].contains(&name.as_str())
+                && !allowed.contains(&name.as_str())
+            {
+                die(format!("{what} doesn't take {name}"));
+            }
+        }
+    }
+
+    /// The options and positional counts of a subcommand of `wallet`,
+    /// `descriptor` or `partial` (its own name included), with its usage.
     fn sub_arity(command: &str, a: &Args) {
         let Some(sub) = a.positional.first() else {
             return;
         };
+        let allowed: &[&str] = match (command, sub.as_str()) {
+            ("wallet", "create") => &["--scheme"],
+            ("wallet", "restore") => &["--seed-file", "--keys", "--scheme"],
+            ("wallet", "rescan") => &["--keys"],
+            ("descriptor", "sweep") => &["--fee"],
+            ("descriptor", "preimage") => &["--preimage-file"],
+            ("partial", "finalize") => &["--no-broadcast"],
+            _ => &[],
+        };
+        options(a, allowed, &format!("{command} {sub}"));
         let (min, max, usage): (usize, Option<usize>, &str) = match (command, sub.as_str()) {
             ("wallet", "unlock") => (1, Some(2), "wallet unlock [SECONDS]"),
             ("wallet", "restore") | ("descriptor", "preimage") => return, // own message
@@ -951,6 +1007,7 @@ mod client {
                     "info" => c.call("getwalletinfo", json!([])),
                     "address" => c.call("getnewaddress", json!([])),
                     "balance" => c.call("getbalance", json!([])),
+                    "balances" => c.call("getwalletinfo", json!([]))["balances"].clone(),
                     "unspent" => c.call("listunspent", json!([])),
                     "seed" => c.call("dumpseed", json!([])),
                     x => die(format!("unknown wallet command {x}")),
@@ -959,6 +1016,7 @@ mod client {
             }
             "send" => {
                 let a = parse(args, &["--fee"], &[]);
+                options(&a, &["--fee"], "send");
                 arity(&a, 2, Some(2), "send ADDRESS AMOUNT [--fee N]");
                 let fee = a.flags.get("--fee").map(|f| amount(f));
                 print(&connect(&a).call(

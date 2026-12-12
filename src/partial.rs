@@ -258,6 +258,62 @@ impl PartialTx {
             .count()
     }
 
+    /// An upper bound on the finalized transaction's size, whatever paths
+    /// its remaining signers take: each key condition counts the `k` longest
+    /// of its signatures, those already present at their length and the
+    /// rest at their scheme's longest (a hybrid's fallback, 16,225 bytes,
+    /// whether or not a one-time leaf turns out to be available), and each
+    /// hashlock a 32-byte preimage. Checked before anyone signs, so an
+    /// oversized spend is refused before it uses a one-time leaf.
+    pub fn max_final_size(&self) -> usize {
+        // Counted, not built: empty signatures in the witnesses, and their
+        // lengths added (a 10,000-input consolidation would otherwise
+        // allocate hundreds of megabytes before being refused).
+        let mut tx = self.tx.clone();
+        let mut lens = vec![];
+        for (i, p) in self.inputs.iter().enumerate() {
+            let satisfactions = p
+                .clause
+                .0
+                .iter()
+                .enumerate()
+                .map(|(c, cond)| match cond {
+                    Condition::Keys { k, keys } => {
+                        let mut by_len: Vec<(usize, u8)> = keys
+                            .iter()
+                            .enumerate()
+                            .map(|(j, key)| {
+                                let have = p.signatures.get(&(c as u8, j as u8));
+                                (have.map_or(key.scheme.signature_len(), Vec::len), j as u8)
+                            })
+                            .collect();
+                        by_len.sort_by(|a, b| b.cmp(a));
+                        let mut chosen: Vec<(u8, Vec<u8>)> = by_len
+                            .into_iter()
+                            .take(*k as usize)
+                            .map(|(len, j)| {
+                                lens.push(len);
+                                (j, vec![])
+                            })
+                            .collect();
+                        chosen.sort_by_key(|(j, _)| *j);
+                        Satisfaction::Signatures(chosen)
+                    }
+                    Condition::HashLock(_) => {
+                        Satisfaction::Preimage(vec![0; crate::policy::PREIMAGE_LEN])
+                    }
+                    _ => Satisfaction::Nothing,
+                })
+                .collect();
+            tx.inputs[i].witness = Witness::Policy(PolicyWitness {
+                clause: p.clause.clone(),
+                path: p.path.clone(),
+                satisfactions,
+            });
+        }
+        tx.serialized_size_with(lens)
+    }
+
     pub fn is_complete(&self) -> bool {
         (0..self.inputs.len())
             .all(|i| self.signatures_missing(i) == 0 && self.preimages_missing(i) == 0)

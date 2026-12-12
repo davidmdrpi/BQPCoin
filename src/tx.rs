@@ -340,6 +340,20 @@ impl Transaction {
         Ok(tx)
     }
 
+    /// The serialized size this transaction would have if each empty
+    /// signature in its witnesses were replaced by one of the given length
+    /// (`lens`, in witness order: each key witness's signature, then each
+    /// policy witness's signatures in order), without building them. A
+    /// length-prefixed signature of L bytes adds L and its longer prefix.
+    pub fn serialized_size_with(&self, lens: impl IntoIterator<Item = usize>) -> usize {
+        let empty = crate::encoding::Writer::varint_len(0);
+        self.serialized_size()
+            + lens
+                .into_iter()
+                .map(|l| l + crate::encoding::Writer::varint_len(l as u64) - empty)
+                .sum::<usize>()
+    }
+
     pub fn serialized_size(&self) -> usize {
         self.to_bytes().len()
     }

@@ -2145,8 +2145,14 @@ fn local_peers_relax_a_public_networks_peer_rules() {
 }
 
 /// `--local-peers` also lifts the one-outbound-peer-per-network-group rule:
-/// told of two loopback peers (both in 127.0/16), a node dials both at
-/// once. With only loopback addresses accepted, it would stop at one.
+/// told of two loopback peers (both in 127.0/16), a node keeps outbound
+/// connections to both at once. With only loopback addresses accepted, it
+/// would stop at one.
+///
+/// The two are gossiped one at a time. Both fall in one bucket of the
+/// address book's new table, where they share a slot 1 time in 16 (the
+/// bucket's size, under c's random key) and the second is dropped. Once c
+/// has connected to a, a moves to the tried table, so b always finds room.
 #[test]
 fn local_peers_allow_two_outbound_loopback_peers() {
     use bqpcoin::net::addrman::PeerAddr;
@@ -2166,26 +2172,30 @@ fn local_peers_allow_two_outbound_loopback_peers() {
     let b = start("lp2-b", 0);
     let c = start("lp2-c", 2);
     let (mut s, mut est) = raw_client_with(&c, "lp2-gossip", Some(false), &params);
-    let gossip = Message::Addr(
-        [&a, &b]
-            .iter()
-            .map(|n| PeerAddr {
-                addr: n.local_addr().unwrap(),
-                node_id: Some(n.node_id()),
-                last_seen: now_secs(),
-            })
-            .collect(),
-    );
-    est.send.write_record(&mut s, &gossip.encode()).unwrap();
-    est.send
-        .write_record(&mut s, &Message::Ping(1).encode())
-        .unwrap();
-    while Message::decode(&est.recv.read_record(&mut s).unwrap()).unwrap() != Message::Pong(1) {}
     let outbound_to = |n: &Node| {
         c.peers()
             .iter()
             .any(|p| p.identity == n.node_id() && !p.inbound)
     };
+    // Gossip one address and wait until c has processed it (a ping sent
+    // after it is answered in order).
+    let mut gossip = |n: &Node, nonce: u64| {
+        let msg = Message::Addr(vec![PeerAddr {
+            addr: n.local_addr().unwrap(),
+            node_id: Some(n.node_id()),
+            last_seen: now_secs(),
+        }]);
+        est.send.write_record(&mut s, &msg.encode()).unwrap();
+        est.send
+            .write_record(&mut s, &Message::Ping(nonce).encode())
+            .unwrap();
+        while Message::decode(&est.recv.read_record(&mut s).unwrap()).unwrap()
+            != Message::Pong(nonce)
+        {}
+    };
+    gossip(&a, 1);
+    assert!(eventually(|| outbound_to(&a)), "c dials a");
+    gossip(&b, 2);
     assert!(
         eventually(|| outbound_to(&a) && outbound_to(&b)),
         "two outbound peers in one network group"

@@ -64,7 +64,12 @@ fn extend(chain: &mut Chain, txs: Vec<Transaction>) {
 
 /// A chain whose first `n` coinbases pay `addr`, then mature.
 fn paying(addr: Address, n: usize) -> Chain {
-    let mut chain = Chain::new(Params::regtest());
+    paying_with(Params::regtest(), addr, n)
+}
+
+/// [`paying`] under other parameters (a smaller block, say).
+fn paying_with(params: Params, addr: Address, n: usize) -> Chain {
+    let mut chain = Chain::new(params);
     for _ in 0..n {
         let b = block_on(&chain, vec![], addr);
         chain.submit_block(b, None).unwrap();
@@ -835,4 +840,117 @@ fn stateful_policy_keys_use_one_time_leaves() {
     assert_eq!(tag(&tx), 1, "the fallback");
     assert_eq!(chain.check_transaction(&tx), Ok(1_000));
     std::fs::remove_dir_all(dir).ok();
+}
+
+// ---------------------------------------------------------------------------
+// Sizing (local policy: what a block template can hold)
+// ---------------------------------------------------------------------------
+
+/// A 2-of-3 whose keys use three schemes (128f, 192s, 256s), each wallet
+/// tracking it, funded with 10 coins, on a chain under `params`.
+fn mixed_escrow(params: Params) -> Escrow {
+    let mut wallets: Vec<Wallet> = [
+        (21u8, SigScheme::SlhDsaShake128f),
+        (22, SigScheme::SlhDsaShake192s),
+        (23, SigScheme::SlhDsaShake256s),
+    ]
+    .into_iter()
+    .map(|(t, s)| Wallet::from_seed([t; 64], s))
+    .collect();
+    let (pks, origins): (Vec<_>, Vec<_>) = wallets
+        .iter_mut()
+        .map(|w| w.new_policy_key().unwrap())
+        .unzip();
+    let policy = Policy::new(vec![Clause(vec![Condition::Keys {
+        k: 2,
+        keys: pks.clone(),
+    }])])
+    .unwrap();
+    let text = described(policy, &pks.into_iter().zip(origins).collect::<Vec<_>>()).to_string();
+    for w in &mut wallets {
+        w.import_descriptor(&Descriptor::parse(&text).unwrap())
+            .unwrap();
+    }
+    let funder = wallet(9);
+    let mut chain = paying_with(params, funder.primary_address(), 2);
+    let addr = Descriptor::parse(&text).unwrap().address();
+    let out = fund(&mut chain, &funder, addr, 10 * COIN);
+    Escrow {
+        chain,
+        wallets,
+        out,
+    }
+}
+
+/// A policy spend's size bound counts each remaining signer at its
+/// scheme's longest (the two largest of three before anyone signs, then
+/// the signature present plus the largest remaining), and the finished
+/// transaction is never larger.
+#[test]
+fn a_policy_spends_size_bound_covers_any_signers() {
+    let Escrow {
+        mut chain,
+        wallets,
+        out,
+    } = mixed_escrow(Params::regtest());
+    let (a, b) = (&wallets[0], &wallets[1]);
+    let pay = vec![TxOut {
+        value: 10 * COIN - 1_000,
+        address: payee(),
+    }];
+    let mut ptx = a.start_policy_spend(&chain, &[(out, 0)], pay).unwrap();
+    // Before anyone signs: the two longest of 128f (17,088), 192s
+    // (16,224) and 256s (29,792), i.e. 256s and 128f.
+    let before = ptx.max_final_size();
+    a.sign_partial(&chain, &mut ptx).unwrap();
+    // a's actual 128f signature and, still, the 256s.
+    let after_a = ptx.max_final_size();
+    assert_eq!(after_a, before);
+    b.sign_partial(&chain, &mut ptx).unwrap();
+    let tx = ptx.finalize().unwrap();
+    // Finished with 128f and 192s: the bound less the 256s it allowed for,
+    // plus the 192s it didn't.
+    assert_eq!(tx.serialized_size(), after_a - 29_792 + 16_224);
+    assert!(tx.serialized_size() <= ptx.max_final_size());
+    assert_eq!(chain.check_transaction(&tx), Ok(1_000));
+}
+
+/// Too large for the block template: refused when the spend starts, and
+/// a partial transaction received from elsewhere is refused before this
+/// wallet signs it.
+#[test]
+fn an_oversized_policy_spend_is_refused_before_signing() {
+    // Build the spend under the default limit to learn its bound.
+    let Escrow {
+        chain,
+        wallets,
+        out,
+    } = mixed_escrow(Params::regtest());
+    let pay = vec![TxOut {
+        value: 10 * COIN - 1_000,
+        address: payee(),
+    }];
+    let ptx = wallets[0]
+        .start_policy_spend(&chain, &[(out, 0)], pay.clone())
+        .unwrap();
+    let bound = ptx.max_final_size();
+    // The same chain with a template one byte too small for it.
+    let mut small = Params::regtest();
+    small.max_block_bytes = bound - 1 + bqpcoin::miner::TEMPLATE_RESERVE;
+    small.max_claim_proof_bytes = 1024;
+    let Escrow {
+        chain: tight,
+        wallets: tight_wallets,
+        out: tight_out,
+    } = mixed_escrow(small);
+    assert!(matches!(
+        tight_wallets[0].start_policy_spend(&tight, &[(tight_out, 0)], pay),
+        Err(WalletError::TooLarge { .. })
+    ));
+    let mut received = PartialTx::from_bytes(&ptx.to_bytes()).unwrap();
+    assert!(matches!(
+        tight_wallets[1].sign_partial(&tight, &mut received),
+        Err(WalletError::TooLarge { .. })
+    ));
+    assert_eq!(received.signatures_missing(0), 2, "nothing signed");
 }

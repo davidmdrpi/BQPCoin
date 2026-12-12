@@ -41,6 +41,12 @@ pub enum MempoolError {
     /// The pool is at its byte budget and the transaction's fee rate
     /// doesn't beat those it would have to evict (or it alone is larger).
     Full,
+    /// Larger than a block template can hold (local policy,
+    /// [`crate::miner::template_budget`]): it could never be mined.
+    TooLargeForBlock {
+        bytes: usize,
+        limit: usize,
+    },
     Invalid(ChainError),
 }
 
@@ -224,6 +230,10 @@ impl Mempool {
             return Err(MempoolError::ConflictingLeaf);
         }
         let size = tx.serialized_size();
+        let limit = crate::miner::template_budget(chain.params());
+        if size > limit {
+            return Err(MempoolError::TooLargeForBlock { bytes: size, limit });
+        }
         if size > self.max_bytes {
             return Err(MempoolError::Full);
         }
