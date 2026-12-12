@@ -7,9 +7,11 @@ repository = "https://github.com/davidmdrpi/BQPCoin"
 rust-version = "1.93"
 
 [features]
-# Multi-threaded STARK proving (Plonky3's rayon backend). Off by default:
-# proofs are identical either way, only the prover's wall-clock time
-# changes.
+# Multi-threaded STARK proving (Plonky3's rayon backend). Off by default.
+# Serial and parallel provers use the same proof format and verification
+# rules: a proof from either verifies in either (scripts/cross_build_proofs.sh).
+# Proofs are randomised, so no two are byte for byte equal; only the
+# prover's wall-clock time depends on the feature.
 parallel = ["p3-maybe-rayon/parallel"]
 
 [dependencies]
