@@ -120,14 +120,23 @@ def written(rust):
         if len(found) != len(FIELDS):
             sys.exit(f'tests/vectors.rs: {net}: expected {len(FIELDS)} values, found {len(found)}')
         nets[net] = dict(zip(FIELDS, found))
+    def number(name, text, fn):
+        # Rust integer literals may carry `_` separators (131_072).
+        m = re.search(name + r':\s*([0-9][0-9_]*)\b', text)
+        if not m:
+            sys.exit(f'tests/vectors.rs: {fn}: no {name}')
+        return int(m.group(1).replace('_', ''))
+
     pows = {}
     for fn in ['pow_reference_regtest_size', 'pow_reference_mainnet_size']:
         b = body(fn)
-        size = re.search(r'memory_blocks:\s*(\d+)', b)
+        blocks, rounds = number('memory_blocks', b, fn), number('rounds', b, fn)
         found = HEX.findall(b)
-        if not size or len(found) != 1:
-            sys.exit(f'tests/vectors.rs: {fn}: expected a size and one digest')
-        pows[size.group(1)] = found[0]
+        if len(found) != 1:
+            sys.exit(f'tests/vectors.rs: {fn}: expected one digest, found {len(found)}')
+        # Each digest here is for M = R; a size with other rounds is not.
+        key = str(blocks) if blocks == rounds else f'{blocks} (rounds {rounds})'
+        pows[key] = found[0]
     return {'networks': nets, 'pow': pows}
 
 
