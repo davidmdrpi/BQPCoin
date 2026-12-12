@@ -80,9 +80,8 @@ impl std::fmt::Display for WalletError {
 }
 
 /// Refuse a transaction whose size (or upper bound) exceeds the template
-/// budget for `chain`'s parameters.
-fn fits_template(chain: &Chain, bytes: usize, inputs: usize) -> Result<(), WalletError> {
-    let limit = crate::miner::template_budget(chain.params());
+/// budget `limit`.
+fn fits_template(limit: usize, bytes: usize, inputs: usize) -> Result<(), WalletError> {
     if bytes > limit {
         return Err(WalletError::TooLarge {
             bytes,
@@ -91,6 +90,49 @@ fn fits_template(chain: &Chain, bytes: usize, inputs: usize) -> Result<(), Walle
         });
     }
     Ok(())
+}
+
+/// What signing needs from the chain, copied while the caller holds the
+/// chain (`Wallet::snapshot`), so that the signatures themselves, slow
+/// with hash-based keys, are made without it: the chain ID the messages
+/// commit to, the block template budget, and, for each stateful key the
+/// signing may use, which one-time leaves the chain already records. Mempool
+/// admission revalidates the finished transaction against the chain as it
+/// is then.
+#[derive(Clone, Debug)]
+pub struct ChainSnapshot {
+    chain_id: crate::hash::Hash512,
+    budget: usize,
+    /// The stateful keys (by one-time key ID) whose used leaves were read.
+    keys: HashSet<crate::hash::Hash512>,
+    used: HashSet<(crate::hash::Hash512, u32)>,
+}
+
+impl ChainSnapshot {
+    /// Whether the chain recorded `leaf` of key `id` as used. A key the
+    /// snapshot didn't read counts all its leaves as used, so it signs with
+    /// its fallback rather than risk a leaf the chain already holds.
+    fn leaf_used(&self, id: &crate::hash::Hash512, leaf: u32) -> bool {
+        !self.keys.contains(id) || self.used.contains(&(*id, leaf))
+    }
+}
+
+/// A payment selected and laid out against the chain (with empty
+/// signatures), ready to be signed without it: [`Wallet::draft_payment`]
+/// then [`Wallet::sign_payment`].
+#[derive(Clone, Debug)]
+pub struct PaymentDraft {
+    tx: Transaction,
+    spent: Vec<TxOut>,
+    idxs: Vec<u32>,
+    snapshot: ChainSnapshot,
+}
+
+impl PaymentDraft {
+    /// The outputs the payment spends.
+    pub fn inputs(&self) -> Vec<OutPoint> {
+        self.tx.inputs.iter().map(|i| i.prev).collect()
+    }
 }
 
 /// The confirmed balance by what the next block can spend
@@ -652,7 +694,11 @@ impl Wallet {
             lock_time: 0,
         };
         let ptx = PartialTx::new(*chain.chain_id(), tx, spends).map_err(WalletError::Partial)?;
-        fits_template(chain, ptx.max_final_size(), ptx.inputs().len())?;
+        fits_template(
+            crate::miner::template_budget(chain.params()),
+            ptx.max_final_size(),
+            ptx.inputs().len(),
+        )?;
         Ok(ptx)
     }
 
@@ -679,11 +725,50 @@ impl Wallet {
     /// before signing. Never adds a preimage: see
     /// [`Self::release_preimages`]. Returns how many signatures were added.
     pub fn sign_partial(&self, chain: &Chain, ptx: &mut PartialTx) -> Result<usize, WalletError> {
+        let snap = self.prepare_partial(chain, ptx)?;
+        self.sign_partial_with(&snap, ptx)
+    }
+
+    /// The part of [`Self::sign_partial`] that needs the chain: check
+    /// `ptx` against it (every input an unspent output, the right chain,
+    /// a finished size that fits a block) and copy what signing needs. A
+    /// caller holding the chain lock releases it before
+    /// [`Self::sign_partial_with`].
+    pub fn prepare_partial(
+        &self,
+        chain: &Chain,
+        ptx: &PartialTx,
+    ) -> Result<ChainSnapshot, WalletError> {
         self.secrets()?;
         self.check_partial(chain, ptx)?;
         // Before any signature (or one-time leaf), whoever started it: the
         // finished spend must fit a block, whichever paths its signers take.
-        fits_template(chain, ptx.max_final_size(), ptx.inputs().len())?;
+        fits_template(
+            crate::miner::template_budget(chain.params()),
+            ptx.max_final_size(),
+            ptx.inputs().len(),
+        )?;
+        let mut idxs = vec![];
+        for p in ptx.inputs() {
+            for cond in &p.clause.0 {
+                if let Condition::Keys { keys, .. } = cond {
+                    idxs.extend(keys.iter().filter_map(|pk| self.by_key.get(pk).copied()));
+                }
+            }
+        }
+        self.snapshot(chain, idxs)
+    }
+
+    /// Sign `ptx` (checked by [`Self::prepare_partial`]) without the chain.
+    pub fn sign_partial_with(
+        &self,
+        snap: &ChainSnapshot,
+        ptx: &mut PartialTx,
+    ) -> Result<usize, WalletError> {
+        self.secrets()?;
+        if ptx.chain_id() != &snap.chain_id {
+            return Err(WalletError::WrongChain);
+        }
         let mut added = 0;
         for i in 0..ptx.inputs().len() {
             let p = &ptx.inputs()[i];
@@ -708,7 +793,7 @@ impl Wallet {
                     let Some(&idx) = self.by_key.get(pk) else {
                         continue;
                     };
-                    let sig = self.sign_with(chain, idx, msg.as_bytes())?;
+                    let sig = self.sign_with(snap, idx, msg.as_bytes())?;
                     ptx.add_signature(i, c as u8, j as u8, sig)
                         .map_err(WalletError::Partial)?;
                     added += 1;
@@ -774,6 +859,22 @@ impl Wallet {
         to: Address,
         fee: Amount,
     ) -> Result<Transaction, WalletError> {
+        let (ptx, snap) = self.draft_sweep(chain, outpoint, to, fee)?;
+        self.finish_sweep(&snap, ptx)
+    }
+
+    /// The part of [`Self::sweep_policy`] that needs the chain: choose the
+    /// clause, lay the spend out with its preimages (the wallet's own
+    /// spend, which it finalizes itself) and copy what signing needs. A
+    /// caller holding the chain lock releases it before
+    /// [`Self::finish_sweep`].
+    pub fn draft_sweep(
+        &self,
+        chain: &Chain,
+        outpoint: OutPoint,
+        to: Address,
+        fee: Amount,
+    ) -> Result<(PartialTx, ChainSnapshot), WalletError> {
         let coin = self
             .policy_coins(chain)
             .into_iter()
@@ -796,10 +897,53 @@ impl Wallet {
             &[(outpoint, clause)],
             vec![TxOut { value, address: to }],
         )?;
-        self.sign_partial(chain, &mut ptx)?;
-        // The wallet's own spend, which it finalizes itself.
         self.release_preimages(chain, &mut ptx, 0)?;
+        let snap = self.prepare_partial(chain, &ptx)?;
+        Ok((ptx, snap))
+    }
+
+    /// Sign and finalize a sweep from [`Self::draft_sweep`], without the
+    /// chain.
+    pub fn finish_sweep(
+        &self,
+        snap: &ChainSnapshot,
+        mut ptx: PartialTx,
+    ) -> Result<Transaction, WalletError> {
+        self.sign_partial_with(snap, &mut ptx)?;
         ptx.finalize().map_err(WalletError::Partial)
+    }
+
+    /// Copy what signing with keys `idxs` needs from `chain` (see
+    /// [`ChainSnapshot`]). Cheap: for each stateful key, a lookup per leaf.
+    pub fn snapshot(
+        &self,
+        chain: &Chain,
+        idxs: impl IntoIterator<Item = u32>,
+    ) -> Result<ChainSnapshot, WalletError> {
+        let secrets = self.secrets()?;
+        let mut snap = ChainSnapshot {
+            chain_id: *chain.chain_id(),
+            budget: crate::miner::template_budget(chain.params()),
+            keys: HashSet::new(),
+            used: HashSet::new(),
+        };
+        for idx in idxs {
+            let Some(key) = secrets.keys.get(&idx) else {
+                continue;
+            };
+            let pk = key.public_key();
+            let Some(id) = pk.one_time_key_id() else {
+                continue;
+            };
+            if snap.keys.insert(id) {
+                for leaf in 0..key.one_time_keys() {
+                    if chain.is_leaf_used(pk, leaf) {
+                        snap.used.insert((id, leaf));
+                    }
+                }
+            }
+        }
+        Ok(snap)
     }
 
     /// For a payment `tx` (empty signatures) signed by keys `idxs`: plan a
@@ -812,7 +956,7 @@ impl Wallet {
     /// fit: then nothing is reserved.
     fn plan_one_time(
         &self,
-        chain: &Chain,
+        snap: &ChainSnapshot,
         tx: &Transaction,
         idxs: &[u32],
     ) -> Result<Option<crate::signing_state::LeafPlan>, WalletError> {
@@ -821,8 +965,6 @@ impl Wallet {
         };
         let secrets = self.secrets()?;
         let mut wants: Vec<(crate::hash::Hash512, u32, usize)> = vec![];
-        let mut pk_of: std::collections::BTreeMap<crate::hash::Hash512, PublicKey> =
-            Default::default();
         for idx in idxs {
             let key = &secrets.keys[idx];
             if let Some(id) = key.public_key().one_time_key_id() {
@@ -830,13 +972,12 @@ impl Wallet {
                     Some(w) => w.2 += 1,
                     None => wants.push((id, key.one_time_keys(), 1)),
                 }
-                pk_of.insert(id, key.public_key().clone());
             }
         }
         if wants.is_empty() {
             return Ok(None);
         }
-        let limit = crate::miner::template_budget(chain.params());
+        let limit = snap.budget;
         let one_time = SigScheme::LmsShake192Hybrid
             .one_time_signature_len()
             .expect("the hybrid's one-time length");
@@ -864,21 +1005,24 @@ impl Wallet {
             tx.serialized_size_with(lens)
         };
         state
-            .reserve_plan(
-                &wants,
-                &|id, leaf| chain.is_leaf_used(&pk_of[id], leaf),
-                &mut |plan| size(plan) <= limit,
-            )
+            .reserve_plan(&wants, &|id, leaf| snap.leaf_used(id, leaf), &mut |plan| {
+                size(plan) <= limit
+            })
             .map_err(|_| WalletError::SigningState)
     }
 
     /// Sign `msg` with key `idx`: with a freshly reserved one-time leaf
     /// when the key is stateful and the wallet has signing state, else
     /// statelessly.
-    fn sign_with(&self, chain: &Chain, idx: u32, msg: &[u8]) -> Result<Vec<u8>, WalletError> {
+    fn sign_with(
+        &self,
+        snap: &ChainSnapshot,
+        idx: u32,
+        msg: &[u8],
+    ) -> Result<Vec<u8>, WalletError> {
         let key = &self.secrets()?.keys[&idx];
         Ok(self
-            .reserve_leaf(chain, idx)
+            .reserve_leaf(snap, idx)
             .and_then(|q| key.sign_one_time(q, msg))
             .unwrap_or_else(|| key.sign(msg)))
     }
@@ -911,13 +1055,16 @@ impl Wallet {
     /// offered again, and not one the chain records. `None` (sign with the
     /// fallback) without signing state, if the state can't be read or
     /// written, once the tree is exhausted, or for a stateless key.
-    fn reserve_leaf(&self, chain: &Chain, idx: u32) -> Option<u32> {
+    fn reserve_leaf(&self, snap: &ChainSnapshot, idx: u32) -> Option<u32> {
         let state = self.signing_state.as_ref()?;
         let key = self.secrets.as_ref()?.keys.get(&idx)?;
         let id = key.public_key().one_time_key_id()?;
+        if !snap.keys.contains(&id) {
+            return None; // its used leaves weren't read: the fallback
+        }
         loop {
             let leaf = state.reserve(&id, key.one_time_keys()).ok()??;
-            if !chain.is_leaf_used(key.public_key(), leaf) {
+            if !snap.leaf_used(&id, leaf) {
                 return Some(leaf);
             }
         }
@@ -1038,6 +1185,22 @@ impl Wallet {
         amount: Amount,
         fee: Amount,
     ) -> Result<Transaction, WalletError> {
+        let draft = self.draft_payment(chain, pending, to, amount, fee)?;
+        self.sign_payment(draft)
+    }
+
+    /// The part of [`Self::pay_excluding`] that needs the chain: select
+    /// the coins and lay the payment out, with empty signatures, and copy
+    /// what signing needs ([`ChainSnapshot`]). Cheap; a caller holding the
+    /// chain lock releases it before [`Self::sign_payment`].
+    pub fn draft_payment(
+        &self,
+        chain: &Chain,
+        pending: &dyn Fn(&OutPoint) -> bool,
+        to: Address,
+        amount: Amount,
+        fee: Amount,
+    ) -> Result<PaymentDraft, WalletError> {
         self.secrets()?;
         let needed = amount
             .checked_add(fee)
@@ -1073,7 +1236,7 @@ impl Wallet {
         // The skeleton, with empty signatures: sizes are counted from it,
         // never by building signatures (a 10,000-input consolidation would
         // otherwise allocate hundreds of megabytes before being refused).
-        let mut tx = Transaction {
+        let tx = Transaction {
             version: 1,
             claim: None,
             inputs: selected
@@ -1093,17 +1256,40 @@ impl Wallet {
             .iter()
             .map(|(_, o)| self.by_address[&o.address])
             .collect();
+        let spent = selected.iter().map(|(_, o)| o.clone()).collect();
+        let snapshot = self.snapshot(chain, idxs.iter().copied())?;
+        Ok(PaymentDraft {
+            tx,
+            spent,
+            idxs,
+            snapshot,
+        })
+    }
+
+    /// Sign a [`PaymentDraft`], without the chain: sized against the
+    /// template budget first (planning one-time leaves when only those
+    /// fit), so a payment too large is refused before any signature or
+    /// leaf. The chain may have moved on since the draft; mempool
+    /// admission checks the result against it as it is then.
+    pub fn sign_payment(&self, draft: PaymentDraft) -> Result<Transaction, WalletError> {
+        self.secrets()?;
+        let PaymentDraft {
+            mut tx,
+            spent,
+            idxs,
+            snapshot: snap,
+        } = draft;
         let scheme = |idx: &u32| self.pubs[idx].scheme;
         // The fast path: every signature at its scheme's longest (a hybrid
         // input at its 16,225-byte fallback), a bound that holds whether or
         // not one-time leaves turn out to be available.
         let bound = tx.serialized_size_with(idxs.iter().map(|i| scheme(i).signature_len()));
-        if bound <= crate::miner::template_budget(chain.params()) {
-            for (i, (_, spent)) in selected.iter().enumerate() {
-                let msg = tx.sighash(chain.chain_id(), i, spent);
+        if bound <= snap.budget {
+            for (i, spent) in spent.iter().enumerate() {
+                let msg = tx.sighash(&snap.chain_id, i, spent);
                 tx.inputs[i].witness = Witness::Key {
                     public_key: self.pubs[&idxs[i]].clone(),
-                    signature: self.sign_with(chain, idxs[i], msg.as_bytes())?,
+                    signature: self.sign_with(&snap, idxs[i], msg.as_bytes())?,
                 };
             }
         } else {
@@ -1112,19 +1298,19 @@ impl Wallet {
             // signing state, size the payment with them (the inputs left
             // over at their fallback), and reserve them only if it fits.
             // Nothing is reserved otherwise.
-            let planned = self.plan_one_time(chain, &tx, &idxs)?;
+            let planned = self.plan_one_time(&snap, &tx, &idxs)?;
             let Some(plan) = planned else {
                 return Err(WalletError::TooLarge {
                     bytes: bound,
-                    limit: crate::miner::template_budget(chain.params()),
+                    limit: snap.budget,
                     inputs: tx.inputs.len(),
                 });
             };
             let mut next: std::collections::BTreeMap<crate::hash::Hash512, usize> =
                 Default::default();
-            for (i, (_, spent)) in selected.iter().enumerate() {
+            for (i, spent) in spent.iter().enumerate() {
                 let idx = idxs[i];
-                let msg = tx.sighash(chain.chain_id(), i, spent);
+                let msg = tx.sighash(&snap.chain_id, i, spent);
                 let key = &self.secrets()?.keys[&idx];
                 let signature = match key.public_key().one_time_key_id() {
                     // A planned leaf: it signs, or the payment fails. It
@@ -1150,7 +1336,7 @@ impl Wallet {
             }
         }
         // The signed size, exactly (never above the bound above).
-        fits_template(chain, tx.serialized_size(), tx.inputs.len())?;
+        fits_template(snap.budget, tx.serialized_size(), tx.inputs.len())?;
         Ok(tx)
     }
 }
