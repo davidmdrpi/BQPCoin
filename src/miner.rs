@@ -11,12 +11,20 @@ use crate::pow::{PowParams, mine_header};
 use crate::tx::{MAX_MONEY, Transaction, TxOut};
 
 /// Header + coinbase overhead reserved when filling a block.
-const TEMPLATE_RESERVE: usize = 4096;
+pub const TEMPLATE_RESERVE: usize = 4096;
+
+/// The bytes of transactions a block template takes: the block limit less
+/// the header and coinbase reserve. Local policy, not consensus: the wallet
+/// sizes payments to it and the mempool admits only what fits, so nothing
+/// accepted locally is too large ever to be mined.
+pub fn template_budget(params: &crate::params::Params) -> usize {
+    params.max_block_bytes.saturating_sub(TEMPLATE_RESERVE)
+}
 
 pub fn build_template(chain: &Chain, mempool: &Mempool, reward_to: Address, time: u64) -> Block {
     let height = chain.height() + 1;
     let params = chain.params();
-    let txs = mempool.select(params.max_block_bytes.saturating_sub(TEMPLATE_RESERVE));
+    let txs = mempool.select(template_budget(params));
     // Fees are recomputed from the UTXO set so the template can't overpay.
     let fees: u64 = txs
         .iter()

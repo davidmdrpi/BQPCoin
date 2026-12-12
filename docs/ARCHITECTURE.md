@@ -500,6 +500,47 @@ are clients of it.
   anything is sent), so a unit typed apart from its number
   (`send ADDR 1.0 base`, `--fee 1.0 base`) is an error, not ignored.
   JSON-RPC parameters stay base-unit integers.
+* **Options are checked per command, before anything connects.** A
+  command family parses all its members' options, so each subcommand
+  refuses the ones it doesn't take (`wallet create --seed-file F` would
+  otherwise create a fresh wallet and ignore the seed), and any option
+  given twice is an error, since the second value would silently replace
+  the first. The node's own options and the standalone commands (`demo`,
+  `keygen`, `params`, `pow-bench`, `pow-quantum`) follow the same rule;
+  the node's `--connect` and `--seed` stay repeatable.
+* **Payments are sized to a block before they are signed** (local policy,
+  not consensus: no rules-version change). `miner::template_budget`, the
+  block limit less the miner's 4 KiB header-and-coinbase reserve
+  (16,773,120 bytes on mainnet), is shared by the miner, the wallet and
+  the mempool:
+  * the wallet builds the payment with every signature at its scheme's
+    longest, so a hybrid input counts its fallback (16,225 bytes)
+    whether or not a one-time leaf turns out to be available (checking a
+    leaf and reserving it take separate locks, so a check can't promise
+    the path), and refuses it before signing if that bound is over the
+    budget, saying how many inputs it needed and to consolidate first.
+    A refused payment reserves no one-time leaf. The signed size is
+    checked exactly too. On mainnet a two-output payment fits 560 256s
+    inputs (16,760,396 bytes) but not 561, or 1,026 192s inputs but not
+    1,027;
+  * a policy spend's bound (`PartialTx::max_final_size`) counts, per key
+    condition, the k longest of its signatures: those present at their
+    length, the rest at their scheme's longest. It is checked when the
+    spend starts and before this wallet signs one received from others;
+    `partialfinalize` checks the exact size;
+  * the mempool refuses a transaction larger than the budget
+    (`MempoolError::TooLargeForBlock`), including one in a saved pool
+    loaded again, so nothing accepted locally is too large ever to be
+    mined.
+* **Balances by what the next block can spend.** `getbalance` and
+  `wallet balance` stay the confirmed total. `getwalletinfo` adds
+  `balances` (`wallet balances`): `spendable` (mature, not already spent
+  by a pending payment), `immature` (coinbases not yet mature for the next
+  block), `reserved` (mature, spent by a pending payment), summing to
+  `confirmed`. With testnet's maturity of 100, a wallet that mined blocks
+  1-10 shows 0 spendable and 500 immature at tip 99, and 50 spendable at
+  tip 100. `listunspent` marks the coins a pending payment already spends
+  (`reserved`), which `send` won't select.
 * **Secrets never on the command line.** Arguments are kept by shell
   history and shown in the process list, so the CLI reads a restored seed
   (`wallet restore`), a claim's Bitcoin key and a hashlock preimage
@@ -1404,7 +1445,9 @@ The pool (`src/mempool.rs`) holds at most a **byte budget** of serialized
 transactions (300 MB by default, `NodeConfig::mempool_max_bytes`). When
 full, a new transaction gets in only by paying a higher fee rate than the
 lowest-rate entries it evicts (`MempoolError::Full` otherwise, or when it
-alone is larger than the budget). Before, the pool had no bound.
+alone is larger than the budget). Before, the pool had no bound. A
+transaction larger than a block template is refused outright
+(`MempoolError::TooLargeForBlock`), as above.
 
 A node with a data directory keeps its pool in `<datadir>/mempool.dat`:
 

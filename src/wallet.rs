@@ -47,7 +47,57 @@ pub enum WalletError {
     SpentMismatch(OutPoint),
     /// No clause the wallet can satisfy alone at the next block.
     NotSpendableAlone(OutPoint),
+    /// The payment would be larger than a block template can hold (local
+    /// policy, [`crate::miner::template_budget`]), sized before anything is
+    /// signed: consolidate smaller coins first (pay yourself in parts).
+    TooLarge {
+        /// Upper bound on the signed transaction's size.
+        bytes: usize,
+        limit: usize,
+        inputs: usize,
+    },
     Partial(PartialError),
+}
+
+impl std::fmt::Display for WalletError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WalletError::TooLarge {
+                bytes,
+                limit,
+                inputs,
+            } => write!(
+                f,
+                "a payment from {inputs} inputs would be up to {bytes} bytes, more than a block \
+                 template's {limit}: consolidate smaller coins first (pay yourself in parts)"
+            ),
+            e => write!(f, "{e:?}"),
+        }
+    }
+}
+
+/// Refuse a transaction whose size (or upper bound) exceeds the template
+/// budget for `chain`'s parameters.
+fn fits_template(chain: &Chain, bytes: usize, inputs: usize) -> Result<(), WalletError> {
+    let limit = crate::miner::template_budget(chain.params());
+    if bytes > limit {
+        return Err(WalletError::TooLarge {
+            bytes,
+            limit,
+            inputs,
+        });
+    }
+    Ok(())
+}
+
+/// The confirmed balance by what the next block can spend
+/// ([`Wallet::balances`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Balances {
+    pub confirmed: Amount,
+    pub spendable: Amount,
+    pub immature: Amount,
+    pub reserved: Amount,
 }
 
 /// What one clause of a policy output still needs from outside the wallet.
@@ -598,7 +648,9 @@ impl Wallet {
             outputs,
             lock_time: 0,
         };
-        PartialTx::new(*chain.chain_id(), tx, spends).map_err(WalletError::Partial)
+        let ptx = PartialTx::new(*chain.chain_id(), tx, spends).map_err(WalletError::Partial)?;
+        fits_template(chain, ptx.max_final_size(), ptx.inputs().len())?;
+        Ok(ptx)
     }
 
     /// Refuse a partial transaction for another chain, or with an input
@@ -626,6 +678,9 @@ impl Wallet {
     pub fn sign_partial(&self, chain: &Chain, ptx: &mut PartialTx) -> Result<usize, WalletError> {
         self.secrets()?;
         self.check_partial(chain, ptx)?;
+        // Before any signature (or one-time leaf), whoever started it: the
+        // finished spend must fit a block, whichever paths its signers take.
+        fits_template(chain, ptx.max_final_size(), ptx.inputs().len())?;
         let mut added = 0;
         for i in 0..ptx.inputs().len() {
             let p = &ptx.inputs()[i];
@@ -863,6 +918,30 @@ impl Wallet {
         chain.utxos_for(&addrs).map(|(_, u)| u.output.value).sum()
     }
 
+    /// The confirmed balance split by what can be spent in the next block:
+    /// `spendable` (mature and not already spent by a pending transaction,
+    /// `pending` saying which are), `immature` (coinbases not yet mature
+    /// at the next height) and `reserved` (mature, spent by a pending
+    /// transaction). They add up to `confirmed`, which is [`Self::balance`].
+    pub fn balances(&self, chain: &Chain, pending: &dyn Fn(&OutPoint) -> bool) -> Balances {
+        let addrs = self.addresses();
+        let next = chain.height() + 1;
+        let maturity = chain.params().coinbase_maturity;
+        let mut b = Balances::default();
+        for (op, u) in chain.utxos_for(&addrs) {
+            let v = u.output.value;
+            b.confirmed += v;
+            if u.coinbase && next - u.height < maturity {
+                b.immature += v;
+            } else if pending(op) {
+                b.reserved += v;
+            } else {
+                b.spendable += v;
+            }
+        }
+        b
+    }
+
     /// Build and sign a payment. Change returns to the primary address.
     pub fn pay(
         &self,
@@ -918,9 +997,13 @@ impl Wallet {
                 address: self.primary_address(),
             });
         }
+        // Sized before anything is signed, with every signature at its
+        // scheme's longest: a hybrid input counts its fallback (16,225
+        // bytes), so the bound holds whether or not one-time leaves turn
+        // out to be available, and a refused payment reserves none.
         let placeholder = |idx: u32| Witness::Key {
             public_key: self.pubs[&idx].clone(),
-            signature: vec![],
+            signature: vec![0; self.pubs[&idx].scheme.signature_len()],
         };
         let mut tx = Transaction {
             version: 1,
@@ -935,6 +1018,7 @@ impl Wallet {
             outputs,
             lock_time: 0,
         };
+        fits_template(chain, tx.serialized_size(), tx.inputs.len())?;
         // The sighash excludes witnesses, so every input can be signed
         // against the same skeleton. With signing state, a stateful key
         // spends one freshly reserved leaf per input while it has any;
@@ -947,6 +1031,8 @@ impl Wallet {
                 signature: self.sign_with(chain, idx, msg.as_bytes())?,
             };
         }
+        // The signed size, exactly (never above the bound above).
+        fits_template(chain, tx.serialized_size(), tx.inputs.len())?;
         Ok(tx)
     }
 }

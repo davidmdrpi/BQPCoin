@@ -662,3 +662,38 @@ fn the_utxo_digest_comes_with_its_tip_and_not_from_getinfo() {
     assert_eq!(set["utxo_digest"], json!(digest.to_hex()));
     assert_eq!(set["utxos"], json!(count));
 }
+
+/// getbalance stays the confirmed scalar; getwalletinfo adds the breakdown,
+/// and listunspent marks the coins a pending payment already spends.
+#[test]
+fn balances_and_reserved_coins_over_rpc() {
+    let n = node("rpc-balances");
+    let d = dir("balances");
+    let r = Rpc::start(&n, &d);
+    let created = r.ok("createwallet", json!(["pass phrase"]));
+    let addr = created["address"].as_str().unwrap().to_string();
+    // Two coinbases to the wallet at heights 1 and 2; at tip 2 only the
+    // first is mature for block 3 (regtest maturity: 2).
+    mine(&n, &addr, 2);
+    let other = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"o")
+        .address()
+        .encode();
+    let b = r.ok("getwalletinfo", json!([]))["balances"].clone();
+    assert_eq!(b["confirmed"], json!(100 * COIN));
+    assert_eq!(b["spendable"], json!(50 * COIN), "only the first is mature");
+    assert_eq!(b["immature"], json!(50 * COIN));
+    assert_eq!(b["reserved"], json!(0));
+    r.ok("walletpassphrase", json!(["pass phrase", 60]));
+    r.ok("send", json!([other, COIN, 2_000]));
+    let b = r.ok("getwalletinfo", json!([]))["balances"].clone();
+    assert_eq!(b["spendable"], json!(0));
+    assert_eq!(b["reserved"], json!(50 * COIN));
+    assert_eq!(
+        r.ok("getbalance", json!([])),
+        json!(100 * COIN),
+        "the scalar is unchanged"
+    );
+    let coins = r.ok("listunspent", json!([]));
+    assert_eq!(coins.as_array().unwrap().len(), 1);
+    assert_eq!(coins[0]["reserved"], json!(true));
+}

@@ -110,6 +110,20 @@ same_txout() {
 
 mine() { cli "$1" rpc generatetoaddress "$2" "$ADDR_A" >/dev/null; }
 
+# Wait until node N's wallet can spend at least MIN base units in the next
+# block: mature coinbases, not already spent by a pending payment (the
+# breakdown in getwalletinfo). On a network with maturity 100, a coinbase
+# mined at height 1 first becomes spendable at tip 100.
+wait_spendable() {
+    local n=$1 min=$2 got=0
+    for _ in $(seq 300); do
+        got=$(cli "$n" wallet balances | python3 -c "import json,sys; print(json.load(sys.stdin)['spendable'])")
+        [ "$got" -ge "$min" ] && return 0
+        sleep 0.2
+    done
+    fail "$n can spend $got, expected at least $min"
+}
+
 say "seed S, and A, B, C bootstrapping from it"
 start S --no-default-seeds
 for n in A B C; do start "$n" --seed "$(pin S)"; done
@@ -129,6 +143,7 @@ echo "D synced 10 blocks in ${SYNC}s"
 
 say "payment 1: A pays C 2 BQP, mined by B"
 for n in A B C D; do wait_peers "$n" 2; done
+wait_spendable A 200001000
 cli A send "$ADDR_C" 2.0 >/dev/null
 for _ in $(seq 100); do [ "$(info B mempool)" = 1 ] && break; sleep 0.2; done
 mine B 1
@@ -147,6 +162,7 @@ start A --max-outbound 0 --connect "$(pin B)"
 start D --max-outbound 0
 start C --max-outbound 0 --connect "$(pin D)"
 wait_peers A 1; wait_peers C 1
+wait_spendable A 300001000
 cli A wallet unlock 3600 >/dev/null
 PAY2=$(cli A send "$ADDR_C" 3.0)
 for _ in $(seq 100); do [ "$(info B mempool)" = 1 ] && break; sleep 0.2; done

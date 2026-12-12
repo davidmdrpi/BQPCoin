@@ -115,6 +115,7 @@ impl From<WalletError> for RpcError {
                 codes::WALLET_LOCKED,
                 "wallet locked: unlock it with walletpassphrase",
             ),
+            e @ WalletError::TooLarge { .. } => err(codes::WALLET, e.to_string()),
             e => err(codes::WALLET, format!("{e:?}")),
         }
     }
@@ -895,8 +896,13 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
         "getwalletinfo" => {
             let w = wallet();
             let wallet = w.get()?;
-            let (balance, pb) =
-                node.with_state(|s| (wallet.balance(&s.chain), wallet.policy_balance(&s.chain)));
+            let (balance, pb, b) = node.with_state(|s| {
+                (
+                    wallet.balance(&s.chain),
+                    wallet.policy_balance(&s.chain),
+                    wallet.balances(&s.chain, &|op| s.mempool.spends(op)),
+                )
+            });
             Ok(json!({
                 "locked": wallet.is_locked(),
                 "unlocked_for_secs": w.relock_at.map(|t| t.saturating_duration_since(Instant::now()).as_secs()),
@@ -904,6 +910,12 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
                 "fingerprint": to_hex(&wallet.fingerprint()),
                 "one_time_signing": wallet.has_signing_state(),
                 "balance": balance,
+                "balances": {
+                    "confirmed": b.confirmed,
+                    "spendable": b.spendable,
+                    "immature": b.immature,
+                    "reserved": b.reserved,
+                },
                 "policy_balance": {
                     "spendable": pb.spendable,
                     "locked": pb.locked,
@@ -927,14 +939,23 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
         "listunspent" => {
             let w = wallet();
             let wallet = w.get()?;
-            let coins = node.with_state(|s| wallet.spendable(&s.chain));
+            // Mature outputs, each marked if a pending transaction already
+            // spends it (send won't select those).
+            let coins = node.with_state(|s| {
+                wallet
+                    .spendable(&s.chain)
+                    .into_iter()
+                    .map(|(op, o)| (op, o, s.mempool.spends(&op)))
+                    .collect::<Vec<_>>()
+            });
             Ok(json!(
                 coins
                     .iter()
-                    .map(|(op, o)| json!({
+                    .map(|(op, o, reserved)| json!({
                         "outpoint": outpoint_str(op),
                         "value": o.value,
                         "address": o.address.to_string(),
+                        "reserved": reserved,
                     }))
                     .collect::<Vec<_>>()
             ))
@@ -1130,6 +1151,20 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
             let tx = ptx
                 .finalize()
                 .map_err(|e| err(codes::WALLET, format!("finalize: {e:?}")))?;
+            // The exact size, against the template budget, before it is
+            // returned or broadcast.
+            let (bytes, limit) = node.with_state(|s| {
+                (
+                    tx.serialized_size(),
+                    crate::miner::template_budget(s.chain.params()),
+                )
+            });
+            if bytes > limit {
+                return Err(err(
+                    codes::REJECTED,
+                    format!("{bytes} bytes, more than a block template's {limit}"),
+                ));
+            }
             let hex = to_hex(&tx.to_bytes());
             let txid = if broadcast {
                 submit(node, tx)?

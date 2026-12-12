@@ -555,3 +555,99 @@ fn the_client_refuses_amounts_without_a_unit() {
     child.wait().unwrap();
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Options a command doesn't take, and options given twice, are refused
+/// before anything connects: against a data directory with no node at all,
+/// the error is about the option, not the missing RPC.
+#[test]
+fn bad_option_combinations_fail_before_any_connection() {
+    let d = dir("options");
+    let run = |args: &[&str]| {
+        let out = Command::new(BIN)
+            .args(args)
+            .env("BQPCOIN_PASSPHRASE", "x")
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let datadir = d.to_str().unwrap();
+    let to = KeyPair::from_seed(SigScheme::SlhDsaShake128f, b"o")
+        .address()
+        .encode();
+    for (args, expect) in [
+        // A restore-only option on create would make a fresh wallet.
+        (
+            vec!["wallet", "create", "--seed-file", "seed.hex"],
+            "wallet create doesn't take --seed-file",
+        ),
+        (
+            vec!["wallet", "balance", "--keys", "3"],
+            "wallet balance doesn't take --keys",
+        ),
+        (
+            vec!["partial", "sign", "00", "--no-broadcast"],
+            "partial sign doesn't take --no-broadcast",
+        ),
+        (
+            vec!["descriptor", "list", "--fee", "1000base"],
+            "descriptor list doesn't take --fee",
+        ),
+        (
+            vec!["send", &to, "1.0", "--fee", "1000base", "--fee", "2000base"],
+            "--fee given twice",
+        ),
+        (
+            vec![
+                "partial",
+                "finalize",
+                "00",
+                "--no-broadcast",
+                "--no-broadcast",
+            ],
+            "--no-broadcast given twice",
+        ),
+    ] {
+        let mut full = args.clone();
+        full.extend(["--datadir", datadir]);
+        let (ok, err) = run(&full);
+        assert!(!ok && err.contains(expect), "{args:?}: {err}");
+        assert!(
+            !err.contains("cookie"),
+            "{args:?} reached the connection step: {err}"
+        );
+    }
+    // The standalone commands take only their own options, once.
+    for (args, expect) in [
+        (
+            vec!["keygen", "--blocks", "3"],
+            "keygen doesn't take \"--blocks\"",
+        ),
+        (
+            vec!["params", "--scheme", "128f"],
+            "params doesn't take \"--scheme\"",
+        ),
+        (
+            vec!["pow-quantum", "--evals", "2"],
+            "pow-quantum doesn't take \"--evals\"",
+        ),
+        (
+            vec!["demo", "--scheme", "128f", "--scheme", "192s"],
+            "--scheme given twice",
+        ),
+    ] {
+        let (ok, err) = run(&args);
+        assert!(!ok && err.contains(expect), "{args:?}: {err}");
+    }
+    // The node refuses a repeated single-value option before starting
+    // (repeatable --connect and --seed are fine).
+    let (ok, err) = run(&["node", "--listen", "127.0.0.1:0", "--listen", "127.0.0.1:1"]);
+    assert!(!ok && err.contains("--listen given twice"), "{err}");
+    assert!(
+        std::fs::read_dir(&d).unwrap().next().is_none(),
+        "nothing written"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
