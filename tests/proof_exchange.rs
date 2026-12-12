@@ -26,6 +26,14 @@ fn path() -> std::path::PathBuf {
         .into()
 }
 
+/// Written by `verify_proof` once every check has passed, so the script can
+/// tell a verification that ran from a filter that matched no test.
+fn marker() -> std::path::PathBuf {
+    let mut p = path().into_os_string();
+    p.push(".verified");
+    p.into()
+}
+
 /// Prove the fixture with this build and write the proof's bytes.
 #[test]
 #[ignore = "run by scripts/cross_build_proofs.sh"]
@@ -56,4 +64,5 @@ fn verify_proof() {
             .unwrap_or(false);
         assert!(!ok, "a flipped bit at byte {at} of {n} was accepted");
     }
+    std::fs::write(marker(), b"verified\n").unwrap();
 }

@@ -477,6 +477,33 @@ are clients of it.
   a second payment before the first confirms uses other coins instead of
   signing a conflict (which, for a stateful wallet, would spend a
   one-time leaf for nothing).
+* **Signing without the chain.** `send`, `sweeppolicy` and
+  `partialsign` hold the node's chain lock only to draft: select the
+  coins (or check a partial's inputs against the chain), lay the
+  transaction out and copy what signing needs (`ChainSnapshot`, bound to
+  the wallet that took it: the chain ID, the block template budget, and,
+  for each stateful key the signing may use, which of the leaves it could
+  take next the chain records). The signing state itself is read once,
+  before the chain lock (its read waits for the state's file lock), for
+  every key's next leaf; the snapshot under the lock only looks up the
+  chain. Without signing state no leaf is read and stateful keys sign
+  with their fallback; with it, a key reads from its next leaf until it
+  has as many unrecorded leaves as it could use, usually one lookup per
+  signature, instead of its whole tree (0.46 ms per hybrid key). A leaf outside what was read, as when another
+  instance reserved meanwhile, is never signed with: it stays consumed
+  and the signature falls back. The drafts are crate-private and carry
+  the partial transaction they checked, so the transaction signed is the
+  one checked, by the wallet that checked it: the same seed, and for a
+  payment each input's key the one the wallet would sign with (a wallet
+  restored from the seed under another scheme refuses it). The signatures, slow with
+  hash-based keys, are then made with the chain free, so blocks arrive
+  and the miner works meanwhile; the wallet stays held throughout, so
+  payments are still made one at a time. Admission checks the result
+  against the chain as it is then: an input spent while signing (a block,
+  or a conflict from elsewhere) is refused, and any one-time leaf it used
+  stays consumed. Measured on regtest (128f keys), the longest wait for
+  the chain lock during a 40-input `send` fell from 2.16 s, the whole
+  signing, to 52 ms, mostly admission verifying the 40 signatures.
 * **Methods.** Node: `getinfo`, `getblockcount`, `gettxoutsetinfo`, `stop` (a clean shutdown), `sendrawtransaction`, `getrawmempool`,
   `generatetoaddress` (regtest only). Wallet: `createwallet` (returns the
   seed once, to back up), `restorewallet` (seed, passphrase, scheme,

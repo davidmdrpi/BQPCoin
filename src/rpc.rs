@@ -239,7 +239,12 @@ struct Ctx {
     /// would otherwise wait for their timeout).
     streams: Mutex<std::collections::HashMap<u64, TcpStream>>,
     next_stream: std::sync::atomic::AtomicU64,
+    /// Tests only: run by each signing method right before its first
+    /// signature ([`RpcServer::set_signing_hook`]).
+    signing_hook: Mutex<Option<SigningHook>>,
 }
+
+pub use crate::wallet::SigningHook;
 
 /// A running JSON-RPC server; stops when shut down or dropped.
 pub struct RpcServer {
@@ -251,6 +256,15 @@ pub struct RpcServer {
 }
 
 impl RpcServer {
+    /// For tests: run `hook` in each signing method (`send`, `sweeppolicy`,
+    /// `partialsign`) inside the wallet's signer, right before its first
+    /// signature (after any one-time leaf is reserved), so a test can pause
+    /// signing there and show the chain is free meanwhile.
+    #[doc(hidden)]
+    pub fn set_signing_hook(&self, hook: Option<SigningHook>) {
+        *self.ctx.signing_hook.lock().unwrap() = hook;
+    }
+
     /// Serve `node` on `listen` (a loopback address), with the wallet and
     /// cookie in `data_dir`. `kdf` is the cost of new wallets' passphrase
     /// key derivation.
@@ -287,6 +301,7 @@ impl RpcServer {
             stop: AtomicBool::new(false),
             streams: Mutex::new(std::collections::HashMap::new()),
             next_stream: std::sync::atomic::AtomicU64::new(0),
+            signing_hook: Mutex::new(None),
         });
         let mut threads = vec![];
         let c = ctx.clone();
@@ -968,12 +983,26 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
             let fee = p.opt_u64(2, "fee")?.unwrap_or(DEFAULT_FEE);
             // The wallet stays locked (as a mutex) through submission, so
             // concurrent sends select coins one after the other, each seeing
-            // the pool's pending spends.
+            // the pool's pending spends. The chain is held only to draft:
+            // signing (slow with hash-based keys) runs without it, so blocks
+            // and mining go on meanwhile, and admission revalidates.
             let w = wallet();
             let wallet = w.get()?;
-            let tx = node.with_state(|s| {
-                wallet.pay_excluding(&s.chain, &|op| s.mempool.spends(op), to, amount, fee)
+            // The signing state is read before the chain lock: its read
+            // waits for the state's file lock.
+            let cursors = wallet.signing_cursors();
+            let mut draft = node.with_state(|s| {
+                wallet.draft_payment(
+                    &s.chain,
+                    &|op| s.mempool.spends(op),
+                    to,
+                    amount,
+                    fee,
+                    cursors.as_ref(),
+                )
             })?;
+            draft.set_hook(signing_hook(ctx));
+            let tx = wallet.sign_payment(draft)?;
             submit(node, tx)
         }
         "dumpseed" => Ok(json!(to_hex(&wallet().get()?.seed()?))),
@@ -1061,7 +1090,11 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
                     "a pending transaction already spends it",
                 ));
             }
-            let tx = node.with_state(|s| wallet.sweep_policy(&s.chain, op, to, fee))?;
+            let cursors = wallet.signing_cursors();
+            let mut draft =
+                node.with_state(|s| wallet.draft_sweep(&s.chain, op, to, fee, cursors.as_ref()))?;
+            draft.set_hook(signing_hook(ctx));
+            let tx = wallet.finish_sweep(draft)?;
             submit(node, tx)
         }
         "partialcreate" => {
@@ -1090,10 +1123,14 @@ fn dispatch(ctx: &Ctx, method: &str, p: &[Value]) -> Result<Value, RpcError> {
             Ok(json!(to_hex(&ptx.to_bytes())))
         }
         "partialsign" => {
-            let mut ptx = partial(p.str(0, "partial")?)?;
+            let ptx = partial(p.str(0, "partial")?)?;
             let w = wallet();
             let wallet = w.get()?;
-            let added = node.with_state(|s| wallet.sign_partial(&s.chain, &mut ptx))?;
+            let cursors = wallet.signing_cursors();
+            let mut draft =
+                node.with_state(|s| wallet.prepare_partial(&s.chain, ptx, cursors.as_ref()))?;
+            draft.set_hook(signing_hook(ctx));
+            let (ptx, added) = wallet.sign_partial_draft(draft)?;
             Ok(
                 json!({"hex": to_hex(&ptx.to_bytes()), "added": added, "complete": ptx.is_complete()}),
             )
@@ -1197,6 +1234,11 @@ fn keys_param(p: &Params, i: usize) -> Result<u32, RpcError> {
 fn discover(node: &Node, wallet: &mut Wallet, keys: u32) -> Result<u32, RpcError> {
     let funded = node.with_state(|s| s.chain.funded_addresses());
     Ok(wallet.discover(&|a| funded.contains(a), RESTORE_GAP, keys)?)
+}
+
+/// The tests' signing hook, if one is set.
+fn signing_hook(ctx: &Ctx) -> Option<SigningHook> {
+    ctx.signing_hook.lock().unwrap().clone()
 }
 
 fn submit(node: &Node, tx: Transaction) -> Result<Value, RpcError> {

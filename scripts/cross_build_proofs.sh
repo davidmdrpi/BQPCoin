@@ -8,12 +8,21 @@ dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 serial=(cargo test --locked --release --test proof_exchange)
 parallel=(cargo test --locked --release --features parallel --test proof_exchange)
+# One direction: the first build writes a proof, the second verifies it.
+# A test filter that matches nothing still exits 0, so each step must leave
+# its file: the proof, then the verifier's completion marker.
+exchange() {
+  local file=$1 writer=$2 reader=$3
+  local -n w=$writer r=$reader
+  BQPCOIN_PROOF_FILE="$file" "${w[@]}" -- --ignored --exact write_proof
+  [ -s "$file" ] || { echo "no proof written to $file" >&2; exit 1; }
+  BQPCOIN_PROOF_FILE="$file" "${r[@]}" -- --ignored --exact verify_proof
+  [ -f "$file.verified" ] || { echo "the verifier didn't run for $file" >&2; exit 1; }
+}
 echo "== serial proof, parallel verifier"
-BQPCOIN_PROOF_FILE="$dir/serial.bin" "${serial[@]}" -- --ignored --exact write_proof
-BQPCOIN_PROOF_FILE="$dir/serial.bin" "${parallel[@]}" -- --ignored --exact verify_proof
+exchange "$dir/serial.bin" serial parallel
 echo "== parallel proof, serial verifier"
-BQPCOIN_PROOF_FILE="$dir/parallel.bin" "${parallel[@]}" -- --ignored --exact write_proof
-BQPCOIN_PROOF_FILE="$dir/parallel.bin" "${serial[@]}" -- --ignored --exact verify_proof
+exchange "$dir/parallel.bin" parallel serial
 if cmp -s "$dir/serial.bin" "$dir/parallel.bin"; then
   echo "the two proofs are byte for byte equal: proofs should be randomised" >&2
   exit 1
